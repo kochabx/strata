@@ -2,7 +2,9 @@
 
 默认以 **hybrid 集群**部署 Agent DaemonSet、Server Deployment、ClusterIP Service、ConfigMap 和 Agent 内网 NetworkPolicy。Agent 用共享 PostgreSQL 注册租约，Server 通过租约发现 Agent，双方使用同一 S3 桶。PostgreSQL、S3 桶及 Secret 由部署环境提供。
 
-## 安装
+三种模式默认都使用名为 `strata` 的 Server Service。部署到 `strata` 命名空间时，集群内 MCP 地址为 `http://strata.strata.svc:8080/mcp`。在同一命名空间安装多个 release 时，为每个 release 设置不同的 `fullnameOverride`，或将其设为空字符串以按 release 名生成资源名。已有 release 若使用旧的默认资源名，可在升级时显式设置 `fullnameOverride: ""` 以保留这些名称。
+
+## Hybrid 模式安装
 
 1. 创建数据库和桶，使用与部署相同的数据库配置执行 `strata -c config.local.yaml admin migrate`，其中 `config.local.yaml` 使用 `mode: hybrid` 和相同数据库。
 2. 从 `examples/kubernetes/secret.example.yaml` 复制 Secret，填写凭证和令牌后创建到目标命名空间。所有 Agent / Server 共用 `CLUSTER_TOKEN`（至少 32 字符）。
@@ -36,10 +38,28 @@ server:
 kubectl create namespace strata
 kubectl -n strata apply -f secret.local.yaml
 helm upgrade --install strata ./charts -n strata -f values.local.yaml
-kubectl -n strata port-forward svc/strata-strata 8080:8080
+kubectl -n strata port-forward svc/strata 8080:8080
 ```
 
-默认从 Secret 注入 `DATABASE_PASSWORD`、`STORAGE_S3_BUCKET`、`STORAGE_S3_ACCESSKEY`、`STORAGE_S3_SECRETKEY`、`STORAGE_S3_KMS_KEY_ID`、`CLUSTER_TOKEN`、`API_TOKEN_OPS` 和 `API_TOKEN_AI`。S3 访问密钥留空时使用 AWS 默认凭证链。配置中的 `${…}` 由 Strata 在运行时展开，避免将凭证写入 ConfigMap。
+默认从 Secret 注入 `DATABASE_PASSWORD`、`STORAGE_S3_BUCKET`、`STORAGE_S3_ACCESSKEY`、`STORAGE_S3_SECRETKEY`、`STORAGE_S3_KMS_KEY_ID`、`CLUSTER_TOKEN`、`API_TOKEN` 和 `API_TOKEN_AI`。S3 访问密钥留空时使用 AWS 默认凭证链。配置中的 `${…}` 由 Strata 在运行时展开，避免将凭证写入 ConfigMap。
+
+## Online 模式安装
+
+Online 模式通过 Agent 查询在线文件，无需 PostgreSQL、S3 或数据库迁移。在目标命名空间创建 `existingSecret` 指定的 Secret，提供 `CLUSTER_TOKEN`（至少 32 字符）、`API_TOKEN` 和 `API_TOKEN_AI`。
+
+```yaml
+# values.online.yaml
+mode: online
+existingSecret: strata
+agent:
+  hostPath: /data/log # 替换为节点上的实际目录
+```
+
+```bash
+helm upgrade --install strata ./charts -n strata -f values.online.yaml
+```
+
+启用 Agent 时，Chart 创建名为 `<fullname>-agent-headless` 的 Headless Service。Server 启用集群且发现地址为空时，通过该 Service 的 DNS 记录发现同一 release 的 Agent Pod。可通过 `server.config.cluster.server.discovery.endpoints` 手动指定地址。使用 `agent.enabled: false` 只部署集群查询 Server 时，需要显式提供可达的 Agent 地址。跨 release 访问还需确保 Agent 的 NetworkPolicy 允许该 Server 访问 9090。
 
 ## 配置
 
@@ -50,7 +70,7 @@ kubectl -n strata port-forward svc/strata-strata 8080:8080
 | `image.repository` / `image.tag` / `image.pullPolicy` | 镜像配置，生产环境设置明确版本 |
 | `imagePullSecrets` | 镜像拉取 Secret 列表 |
 | `existingSecret` | 当前命名空间中已创建的环境变量 Secret |
-| `fullnameOverride` / `nameOverride` | 资源名称覆盖 |
+| `fullnameOverride` / `nameOverride` | 资源名称覆盖。默认 `fullnameOverride: strata`。设为空字符串可用 release 名作为资源名前缀 |
 | `mode` | 集群共用的运行模式，默认 `hybrid`。通过一个值设置两个角色的模式 |
 | `agent.enabled` / `server.enabled` | 独立启停两种角色 |
 | `agent.config` / `server.config` | 对应角色的 Strata 配置，Helm 合并映射、替换列表。部署模式由顶层 `mode` 决定 |

@@ -5,5 +5,5 @@ metadata:
   name: {{ include "strata.fullname" . }}-server
 data:
   config.yaml: |
-{{ include "strata.config" (dict "mode" .Values.mode "config" .Values.server.config) | indent 4 }}
+{{ include "strata.serverConfig" . | indent 4 }}
 {{- end }}

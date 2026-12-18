@@ -12,3 +12,24 @@
 {{- end -}}
 {{- mergeOverwrite (deepCopy .config) (dict "mode" $mode) | toYaml -}}
 {{- end -}}
+
+{{- define "strata.agentDiscoveryServiceName" -}}
+{{- printf "%s-agent-headless" (include "strata.fullname" .) -}}
+{{- end -}}
+
+{{- define "strata.agentSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "strata.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: agent
+{{- end -}}
+
+{{- define "strata.serverConfig" -}}
+{{- $config := deepCopy .Values.server.config -}}
+{{- if and (eq .Values.mode "online") .Values.agent.enabled
+    (dig "cluster" "enabled" false $config)
+    (not (dig "cluster" "server" "discovery" "endpoints" (list) $config)) -}}
+{{- $endpoint := printf "dns:///%s:9090" (include "strata.agentDiscoveryServiceName" .) -}}
+{{- $_ := mergeOverwrite $config (dict "cluster" (dict "server" (dict "discovery" (dict "endpoints" (list $endpoint))))) -}}
+{{- end -}}
+{{- include "strata.config" (dict "mode" .Values.mode "config" $config) -}}
+{{- end -}}

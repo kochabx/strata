@@ -1,6 +1,6 @@
 # Credentials come from an existing Secret; see README.md.
 nameOverride: ''
-fullnameOverride: ''
+fullnameOverride: strata
 # Shared by Agent and Server. Hybrid discovers Agent leases through PostgreSQL.
 mode: hybrid
 image:
@@ -120,8 +120,8 @@ server:
       auth:
         enabled: true
         tokens:
-        - name: ops
-          value: ${API_TOKEN_OPS}
+        - name: api
+          value: ${API_TOKEN}
           scopes: [api]
         - name: ai-readonly
           value: ${API_TOKEN_AI}
@@ -162,7 +162,7 @@ server:
         dialTimeout: 1s
         nodeTimeout: 5s
         discovery:
-          endpoints: [] # 在线模式使用静态地址或 dns:///host:port
+          endpoints: [] # online 模式默认发现同 release 的 Agent，也可手动指定地址
           ttl: 10s
     log:
       level: info

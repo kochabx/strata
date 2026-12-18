@@ -6,9 +6,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "strata.name" . }}
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: agent
+{{ include "strata.agentSelectorLabels" . | indent 6 }}
   policyTypes:
   - Ingress
   ingress:
