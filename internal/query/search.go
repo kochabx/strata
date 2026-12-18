@@ -78,6 +78,9 @@ const pageFiles = 10
 // file; NextCursor resumes exactly where the page stopped, inside a file when
 // needed.
 func (r *Router) Search(ctx context.Context, req SearchRequest) (SearchResult, error) {
+	if err := strata.PrincipalFrom(ctx).CheckSource(req.Filter.SourceName); err != nil {
+		return SearchResult{}, err
+	}
 	scope, scopeErr := r.scope(req.Scope)
 	if scopeErr != nil {
 		return SearchResult{}, scopeErr

@@ -5,12 +5,22 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/kochabx/strata/internal/content"
 	"github.com/kochabx/strata/internal/strata"
 )
 
 const compressionBufferSize = 1024 * 1024
+
+var compressionWriters = sync.Pool{New: func() any {
+	return bufio.NewWriterSize(io.Discard, compressionBufferSize)
+}}
+
+func releaseCompressionWriter(w *bufio.Writer) {
+	w.Reset(io.Discard)
+	compressionWriters.Put(w)
+}
 
 type zstdStream struct {
 	*io.PipeReader
@@ -31,9 +41,11 @@ func (s *zstdStream) Close() error {
 func NewSeekableStream(ctx context.Context, source io.Reader, level, frameSize int) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	pipeReader, pipeWriter := io.Pipe()
-	buffered := bufio.NewWriterSize(pipeWriter, compressionBufferSize)
+	buffered := compressionWriters.Get().(*bufio.Writer)
+	buffered.Reset(pipeWriter)
 	writer, err := content.NewSeekableWriter(buffered, level, frameSize)
 	if err != nil {
+		releaseCompressionWriter(buffered)
 		cancel()
 		_ = pipeReader.Close()
 		_ = pipeWriter.Close()
@@ -42,6 +54,7 @@ func NewSeekableStream(ctx context.Context, source io.Reader, level, frameSize i
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer releaseCompressionWriter(buffered)
 		stopCancellation := context.AfterFunc(ctx, func() {
 			_ = pipeWriter.CloseWithError(ctx.Err())
 		})

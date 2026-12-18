@@ -29,16 +29,6 @@ strata storage probe --source logs -o json > probe.jsonl
 
 需要刷新状态时运行 `strata storage probe --source logs`。它仅探测存在性，不验证完整内容校验和；`ok` 也不代表冷存储对象已经解冻。JSON 保留原始状态值，`storage check` 检查桶访问与生命周期权限，`storage reconcile` 报告数据库与远端清单差异。
 
-## 命令树
-
-```text
-服务命令  run · agent · server · mcp
-文件命令  push · pull · ls · search · cat
-系统命令  check · storage（status / check / apply / uploads / reconcile / probe / thaw）
-          admin（migrate / jobs / reclaim / nodes）
-全局选项  -c/--config · -d/--debug · -o/--output · -v/--version · -h/--help
-```
-
 ## 常用命令
 
 ```bash
@@ -77,7 +67,7 @@ strata -v              # 版本、提交与 Go 版本；-o json 输出结构化�
 `ls`、`search`、`cat` 统一查询**在线文件**（尚在本地磁盘，含增长中的日志）与**已归档文件**：
 
 ```bash
-# 在线文件与归档一起列出；内容已归档且大小一致的在线文件只显示归档
+# 在线文件与归档一起列出；在线文件与当前查询中的归档副本指纹一致时只显示归档
 strata ls --scope all --source logs
 strata ls --scope local --machine "$MACHINE_ID"
 
@@ -103,7 +93,7 @@ strata admin nodes
 - `ls` 默认范围为 online 的 `local`、archive 的 `archived`、hybrid 的 `all`。
 - `cat`、连续 `search` 和 `storage reconcile` 的 JSON 输出采用 JSONL。单次 `search --once -o json` 输出一个含 `window`、`files` 和可选 `next_cursor` 的对象。
 - 输出采用 grep 风格：`行号:` 为匹配行，`行号-` 为上下文，`--` 分隔不连续片段；`-o json` 输出完整结构。
-- 会查到归档时（`--scope` 为默认的 `all` 或 `archived`）必须给时间窗起点（`--range` 或 `--start`）或文件名正则（`-m`），否则报错，避免读遍某个来源的全部历史归档；只给 `--end` 不算。给了 `-m` 时只查归档；只查在线文件用 `--scope local`，不需要时间窗。HTTP 检索规则相同；MCP 的 `search_content` 在 `archive` 和 `hybrid` 模式要求 `since`，见 [MCP 日志查询](mcp.md)。
+- 会查到归档时（`--scope` 为默认的 `all` 或 `archived`）必须给时间窗起点（`--range` 或 `--start`）或文件名正则（`-m`），否则报错，避免读遍某个来源的全部历史归档；只给 `--end` 不算。给了 `-m` 时只查归档；只查在线文件用 `--scope local`，不需要时间窗。HTTP 检索规则相同；MCP 的 `search_content` 在 `archive` 和 `hybrid` 模式要求 `since`，见 [MCP 日志查询](api.md#mcp-日志查询)。
 - 同一页的文件并发扫描（`query.searchConcurrency`，默认 4），结果按文件顺序返回；单次请求内每个文件的扫描受 `query.scanChunkBytes` / `query.scanChunkTimeout` 约束，超出后以游标精确续扫，不遗漏、不重复。
 - 结果按 `query.redact` 脱敏：密钥类规则先脱敏再匹配，按原值搜不到；`searchable: true` 的规则（如手机号）可用完整原值按字面量命中，结果显示为 `138****5678` 之类的掩码，正则检索只匹配脱敏后的文本。本地配置模式下 `--raw` 可查看原文（不影响归档与 `pull`）。
 - 冷存储归档会在该文件结果中提示先执行 `strata storage thaw`。
@@ -162,29 +152,7 @@ CLI 显式传入的模式、解压选项只覆盖当前请求，不修改服务�
 
 ### 列宽与长字段
 
-列表每次输出时读取终端窗口宽度，按中英文、组合 emoji 的实际显示宽度对齐。列宽按内容需要分配，不将短字段强行撑满窗口；路径列使用剩余空间，窗口越宽，可显示的长路径越完整。
-
-| 设置 | 超出可用列宽时的行为 |
-| --- | --- |
-| 默认 | 表格的长路径用 `…` 截断，空间不足时切换为带标签的分行布局 |
-| `ls --no-truncate` | 使用带标签的分行布局，换行保留完整内容 |
-| `ls -o json` | 输出完整原始字段，不进行显示截断 |
-
-文本输出在交互终端自动适配色域，管道中默认无色。`NO_COLOR=1` 可关闭颜色，`FORCE_COLOR=1/2/3` 可指定 16 色、256 色或 Truecolor。`-o json` 保留结构化结果，`cat` 的文本模式直接输出日志行。
-
-窗口过窄或来源、分组过长时，自动切换为带标签的分行布局；分行布局换行保留完整字段。截断仅影响 CLI 展示，不修改数据库、对象键或恢复路径。
-
-无法读取终端宽度时使用 `COLUMNS`，否则回退到 80 列。调整窗口后重新执行命令即可按新宽度显示；命令不驻留监听窗口变化，也不处理终端高度。
-
-扫描的 `minIdle` 使用内容修改时间（mtime），元数据修改时间（ctime）单独保存。文件系统不提供创建时间时，新归档记录的创建时间使用 mtime 回退；
-
-时间筛选依据文件自身的时间：从创建到最后写入的区间与窗口有交集即命中（`ls`、`pull`、`storage thaw`、检索一致），例如 0 点创建、写到中午的日志，`--start 10:00 --end 11:00` 会命中；`--range` 不能与 `--start/--end` 同用。`pull` 与 `storage thaw` 不允许无筛选条件执行，也不接受 `--limit` 或 `--cursor`。
-
-逻辑文件由来源和归档名称确定，允许跨机器汇总；归档名称来自 `store.group` 映射或默认的原始相对路径。具体上传的幂等键由机器 ID、来源、归档名称和采样指纹共同确定。归档经过 `pending → uploaded → committed`；只有已提交的记录才参与查询和恢复。数据库租约每 30 秒续期，有效期 2 分钟；租约过期后可由后续归档接管，旧 worker 无法提交元数据。对象键由来源、归档名称、指纹及压缩方式确定；同键上传会覆盖已有对象。
-
-查重读取已保存的对象键，切换压缩配置不会改变历史记录的对象引用。已提交记录的对象缺失时，先上传并更新引用，再允许清理源文件。已持久化为 `uploaded` 的记录可在下次归档时继续提交，无需重新上传；`pending` 状态失败后重试会重新上传相同对象键。
-
-同步 `push` 的扫描、上传、数据库或取消错误返回非零退出码。上传失败、源文件变化或数据库保存失败时保留源文件，不自动删除远端对象；未被元数据引用的对象可通过 `storage reconcile` 核对。进程崩溃后的恢复由下一次扫描或手动 `push` 触发，不会在启动时自动遍历本地路径重放。
+交互终端按宽度展示结果。脚本处理长路径及内容时使用 `-o json` 获取完整字段。
 
 ### 冷存储解冻
 
@@ -210,51 +178,6 @@ strata pull --source logs --mode merge
 
 解冻可能产生费用。`GLACIER` 和 `DEEP_ARCHIVE` 的可下载副本会到期，原对象仍保留原存储类型；桶生命周期过期可能早于解冻副本到期。[AWS 解冻 API 说明](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RestoreObject.html)。兼容服务需要支持相应的 HeadObject / RestoreObject 语义。
 
-## 常用操作示例
-
-以下命令假设已配置 `logs` 来源，并完成数据库初始化；路径参数需位于该来源内。
-
-### 从预览到上传
-
-```bash
-strata push --source logs --dry-run
-strata push --source logs --dry-run -o json > preview.jsonl
-strata push --source logs
-strata push /data/log/crm/crm-123/request/app.log
-```
-
-### 按归档名称和时间查询
-
-```bash
-# 精确名称使用 store 映射后的名称
-strata ls --source logs --file crm-123/request/app.log
-strata ls --source logs --contains request --range 7d
-strata ls --source logs --match '\.log$' --start 2026-11-01 --end 2026-11-13
-strata ls --source logs --group crm-123 --no-truncate
-```
-
-### 分页导出
-
-```bash
-strata ls --source logs --limit 100 -o json > page-1.json
-# 将第一页返回的游标复制到下一次请求；其余筛选条件保持一致
-strata ls --source logs --limit 100 --cursor '<上一页返回的游标>' -o json > page-2.json
-```
-
-### 恢复最新版本、合并或保留压缩内容
-
-```bash
-strata pull --source logs --file crm-123/request/app.log
-strata pull --source logs --contains request --range 7d
-strata pull --source logs --file crm-123/request/app.log --mode merge
-strata pull --source logs --range 7d --decompress=false
-strata pull --source logs --range 7d -o json > restore.jsonl
-```
-
-精确名称也可能对应多个历史版本：默认恢复其中最新版本，`merge` 才会合并。若部分文件失败，命令返回非零退出码，已成功恢复的文件保留；检查错误后按相同条件重试。
-
-JSON 恢复失败摘要包含 `complete: false` 和 `error`；成功与跳过数量仍会输出。需要文件与目录同步确认时配置 `restore.durable: true`，具体行为见[恢复持久化](operations.md#恢复持久化)。
-
 ## 限制恢复临时空间
 
 ```yaml
@@ -269,3 +192,6 @@ strata -c config.local.yaml pull --source logs --range 7d
 ```
 
 该配置保留至少 1 GiB 可用空间，并将本次恢复的临时文件限制在 10 GiB。解压时下载的压缩文件与解压输出同时占用额度；合并时还需容纳累计输出及预取片段，应按实际文件规模设置上限。超限直接报错，不等待其他文件释放空间；降低并发或提高上限后可重试。已成功提交的文件保留，失败目标不会替换已有文件。
+
+
+使用 `strata --help` 查看命令树，使用 `strata <命令> --help` 查看参数。完整流程见[本地示例](../examples/local/README.md)。

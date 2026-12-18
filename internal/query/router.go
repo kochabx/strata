@@ -81,17 +81,19 @@ func (r *Router) startPhase(scope strata.Scope, filter strata.Filter) strata.Loc
 }
 
 // localFiles lists live files sorted by (machine, source, name).
-func (r *Router) localFiles(ctx context.Context, filter strata.Filter) ([]strata.FileInfo, []strata.NodeWarning, error) {
-	req := strata.LocalFilesRequest{Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange}
-	files, warnings, err := r.deps.Nodes.Files(ctx, filter.MachineID, req)
+func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope strata.Scope, after, snapshot string, limit int) (strata.NodeFileListing, error) {
+	req := strata.LocalFilesRequest{TrackSnapshot: true, Snapshot: snapshot, Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
+	req.AfterMachine, req.After, _ = strata.CutFileCursor(after)
+	req.Limit = limit
+	listing, err := r.deps.Nodes.Files(ctx, filter.MachineID, req)
 	if err != nil {
-		return nil, warnings, err
+		return listing, err
 	}
 	if window := filter.TimeRange; window.Start != 0 || window.End != 0 {
-		files = slices.DeleteFunc(files, func(f strata.FileInfo) bool { return !window.Overlaps(f.BirthTime, f.ModifyTime.Unix()) })
+		listing.Files = slices.DeleteFunc(listing.Files, func(f strata.FileInfo) bool { return !window.Overlaps(f.BirthTime, f.ModifyTime.Unix()) })
 	}
-	slices.SortFunc(files, func(a, b strata.FileInfo) int { return cmp.Compare(localKey(a), localKey(b)) })
-	return files, warnings, nil
+	slices.SortFunc(listing.Files, func(a, b strata.FileInfo) int { return cmp.Compare(localKey(a), localKey(b)) })
+	return listing, nil
 }
 
 // skipLocal returns the index of the first local file after the cursor.
@@ -172,8 +174,4 @@ func (r *Router) scope(scope strata.Scope) (strata.Scope, error) {
 		}
 	}
 	return strata.ParseScope(string(scope))
-}
-
-func (noArchives) LatestSizes(context.Context, []strata.FileKey) (map[strata.FileKey]int64, error) {
-	return nil, nil
 }

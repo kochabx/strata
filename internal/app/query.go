@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"io"
-	"iter"
 
 	"github.com/kochabx/strata/internal/cluster"
 	"github.com/kochabx/strata/internal/config"
@@ -68,17 +67,11 @@ func (o objectOpener) Open(ctx context.Context, key string) (io.ReadCloser, erro
 }
 
 // hotStore adapts the os.Root sandbox to the query port.
-type hotStore struct{ files *fs.HotFiles }
-
-func (h hotStore) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
-	return h.files.List(ctx, req)
-}
+type hotStore struct{ *fs.HotFiles }
 
 func (h hotStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
-	return h.files.Open(ctx, source, name)
+	return h.HotFiles.Open(ctx, source, name)
 }
-
-func (h hotStore) Sources() []string { return h.files.Sources() }
 
 func newLocal(id machineID, sources []config.Source, readBytesPerSecond int64) *query.Local {
 	return query.NewLocal(string(id), hotStore{fs.NewHotFiles(archiveSources(sources), readBytesPerSecond)})

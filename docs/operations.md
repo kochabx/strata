@@ -16,56 +16,6 @@
 
 Kubernetes 示例不自动执行数据库迁移。部署或升级前，请自行使用迁移账号执行 `strata admin migrate`，完成后再启动或更新 DaemonSet；应用可使用独立的低权限数据库账号。
 
-## 多节点运行：各自扫描本地目录
-
-### 部署模型与身份
-
-每个节点运行一个 Agent，只处理本节点来源目录，所有 Agent 连接同一个 PostgreSQL 数据库和 S3 桶。定时归档与磁盘压力检测在各节点独立执行；数据库租约保护同一归档记录的竞争，不负责分发扫描任务。不同节点需要各自执行本地扫描，无需全局归档 Leader 或集中任务队列。
-
-同一节点的同一来源目录应只运行一个扫描 Agent。进程内文件锁不能阻止另一个进程或外部程序修改源文件；归档记录租约也不等于跨进程的来源目录锁。该部署模型不涵盖多个节点扫描同一个共享目录的协调。
-
-机器标识按以下顺序获取，前一项不可读或为空时才尝试下一项：
-
-1. `/etc/machine-id`。
-2. `/sys/class/dmi/id/product_uuid`。
-3. 主机名。
-
-DaemonSet 已只读挂载宿主机 `/etc/machine-id`；其他容器部署也应挂载节点的稳定标识。部署前核对不同节点的标识不同，克隆机器尤其需要检查；更换 Pod、重启服务时保持同一节点标识稳定。程序尚无集群身份冲突检测和机器标识配置覆盖选项。变更标识会形成新的归档幂等身份，可能重复上传；历史回收记录仍要求原机器标识，不应通过修改标识绕过回收限制。
-
-来源名称在多个节点之间可以相同，但恢复归组规则需要提前确定：
-
-| 身份或操作 | 当前范围 |
-| --- | --- |
-| 上传查重与数据库租约 | 机器标识、来源名、归档名称和快速指纹共同确定 |
-| `ls`、`search`、`cat` 与 HTTP / MCP 查询 | 不默认限定本机；可用 `--machine` / `machine_id` 限定产生文件的节点 |
-| `pull --mode latest` | 按来源名与归档名称跨机器归组，每组选择已提交记录 ID 最大的版本 |
-| `pull --mode merge` | 按来源名与归档名称跨机器归组合并，可能包含不同节点的文件 |
-| `admin jobs list`、`admin reclaim list` | 默认汇总数据库记录，可通过 `--machine` 限定生产者 |
-| `admin reclaim retry` | 必须在原机器执行，并按当前来源规则重新验证本地文件 |
-
-例如，节点 A 和 B 都使用来源 `logs`，且文件都叫 `app.log`，两份文件可分别归档，但恢复时属于同一个逻辑文件。需要独立恢复时，为节点配置不同来源名，或通过 `store` 生成可区分的归档名称；`pull` 仍按来源名与归档名称跨机器归组，查询可用 `--machine` 区分。
-
-### 容量与负载
-
-`archive.workers`、缓冲区及读写限速在单实例内生效。扩容节点后，应同时评估数据库连接、元数据写入、S3 请求和网络带宽；配置相同上传限速的 N 个实例，其集群限速额度约为单实例的 N 倍，实际吞吐仍受磁盘、压缩和远端服务限制。
-
-数据库连接池直接使用当前 kit 版本的默认配置，不提供项目级连接池配置项：每实例最多 100 个打开连接、10 个空闲连接，连接最长使用 1 小时、空闲 10 分钟。连接按需建立，并非启动时立即建立全部连接；容量规划应包含所有 Agent、CLI、迁移和其他应用。
-
-### HTTP 查询与监控
-
-v2 中查询由无状态的 `strata server` Deployment 提供，Agent 只暴露监控端口与内网 RPC。Server Service 可以负载均衡只读查询。`GET /v1/status?job_id={id}` 优先读所在实例的内存快照，未命中时读取共享数据库中的任务审计。其他节点通常看到每 30 秒持久化一次的执行中进度；审计写入失败时可能更旧或暂时不可查。`stale` 表示超过 2 分钟未更新，不直接证明失败。需要最新内存进度时访问任务所在 Pod。
-
-`/ready` 检查当前实例的来源路径和数据库状态。Prometheus 应通过 Pod/端点发现逐个抓取 `/metrics`，不要只抓取会随机路由的 Service 地址；保留 `instance`、Pod 或节点标签，以区分各进程计数器和重启。
-
-| 指标 | 范围与汇总方式 |
-| --- | --- |
-| 归档任务、扫描、上传、失败和审计写失败计数 | 当前进程；按实例查看，集群速率使用各实例 `rate` 后求和 |
-| 最近归档成功时间、来源卷最小可用空间 | 当前实例；按节点告警，不用求和判断节点健康 |
-| `strata_pending_archives`、`strata_uploaded_uncommitted_archives`、`strata_expired_archive_leases`、`strata_reclaim_backlog` | 共享数据库全库范围；各实例重复采集，不能求和，使用固定代表实例或同一数据库实例间的 `max` 观察 |
-| `strata_runtime_disk_*`、`strata_runtime_database_*` | 各实例采集任务的状态与时间，应按实例判断陈旧数据和依赖故障 |
-
-使用 `max` 时仍需检查采集状态与成功时间，排除陈旧快照；它不能保证事务一致性，也不能减少数据库查询。每个实例每 15 秒采集磁盘并直接执行一次数据库统计查询，查询结果保留在本地供抓取使用。聚合查询同时统计未提交归档和回收积压；`idx_archives_runtime` 覆盖活跃归档字段，避免反复扫描已提交历史。各节点仍会重复执行统计，扩大规模前应评估查询和连接负载；若监控多套数据库，需用抓取标签区分后再聚合。
-
 ## AWS S3 与 IAM 授权
 
 以下示例适用于已创建的 AWS S3 通用桶。为 Strata 创建仅访问指定桶的自定义策略，无需绑定 `AmazonS3FullAccess`。将所有 `YOUR_BUCKET_NAME` 替换为 `storage.s3.bucket`，桶权限使用桶 ARN，对象权限使用带 `/*` 的对象 ARN。日常运行身份与存储管理身份可以分别授权。
@@ -263,133 +213,11 @@ ORDER BY c.relname, con.conname;
 
 `reconcile` 是只读核对，重新运行前先解决依赖错误。`probe` 会保存远端观测；403、网络错误和超时不会作为对象缺失写入。探测与核对都不删除源文件或远端对象。
 
-## 健康与监控
-
-- /health：进程存活，不依赖数据库或 S3。依赖故障不触发存活探针重启。
-- /ready：直接检查数据库运行所需表和字段及来源路径存在且为普通文件或目录；不证明 S3 上传凭证或 KMS 权限有效。
-- /metrics：Prometheus 格式，包含 Go/进程指标、归档统计、审计写失败、未提交归档、过期租约、回收积压和来源卷最小可用空间。
-
-source="" 表示未显式选择单一来源的任务（也可能使用路径筛选），其他 source 标签表示针对该来源执行的任务；不是每个文件的业务标签。进程计数器与最后成功时间在重启后归零。没有文件路径、对象键或 UUID 指标标签。strata_runtime_disk_collection_success=0 或 strata_runtime_database_collection_success=0 表示对应依赖尚未成功或最近采集失败；失败组保留上次成功值，其他组独立刷新。多节点指标范围与聚合方式见[多节点运行说明](#多节点运行各自扫描本地目录)。
-
-建议针对审计写失败、持续归档失败、回收失败和积压、过期租约、磁盘空间不足、就绪失败，以及长时间没有预期归档成功任务设置告警。
-
-## 回收审计与重试
-
-    strata admin jobs list --limit 100
-    strata admin jobs show <任务ID>
-    strata admin reclaim list --retryable
-    strata admin reclaim retry --dry-run --limit 100
-    strata admin reclaim retry --limit 100
-    strata admin reclaim retry --id <回收记录ID>
-    strata admin jobs prune --older-than 720h
-
-任务开始前和结束后保存摘要，执行中每 30 秒更新心跳。历史任务可跨进程和机器查询；未结束任务超过 2 分钟没有心跳时标记 stale，不能据此断言任务已经失败。
-
-归档后的删除先写入回收意图。意图保存失败则保留源文件；删除后结果保存失败则留下可重试意图，下一次重试会把已不存在的文件记录为 missing。重试只在原机器执行，遵守数据库租约与指数退避（1 分钟起，封顶 1024 分钟），重新验证当前规则、路径、采样指纹、已提交引用以及远端对象存在性。变化文件不删除，不计算全文件校验和。
-
-排除文件的异常回收结果单独持久化，但不进入归档回收重试队列；下一次扫描按当前 excludedMaxAge 再判断。成功或保留的排除文件只保存任务汇总。
-
-重试由显式命令触发，没有后台无限重试。归档扫描仍可通过幂等检查重新清理。admin jobs prune 仅删除旧的终态任务及已结束回收记录，保留待重试的归档清理；最短保留期为 24 小时。
-
-## 对象生命周期与核对
-
-所有上传都需要 s3:PutObjectTagging 权限。所有新对象带 strata-owner=strata，仅启用生命周期时额外带 strata-expire=true。storage apply 将本项目的过期规则调整到过期资格标签；执行前用 --dry-run 查看。现有规则与对象标签不自动重写。
-
-    strata storage probe --source files --timeout 10m
-    strata ls --source files
-    strata storage reconcile --prefix files/ --timeout 30m > reconcile.jsonl
-
-probe 通过 HEAD 检查所有匹配的已提交归档，保存观测时间和 S3 返回的生命周期到期时间。available 仅代表对象存在，不代表无需解冻；missing 代表明确的 404；如果对象缺失且之前记录的到期时间已过，则标记 expired。这是依据到期时间的分类，不证明删除一定由生命周期触发。403、超时或其他错误不标记缺失。对象引用或观测时间已变化时拒绝旧观测覆盖。ls 和 HTTP 展示最后观测值，不隐式执行远端请求。
-
-reconcile 是只读核对，不更新可用性或删除对象。清单先写入临时目录，按 2048 个键分块排序、最多 16 路合并；内存保存当前块和排序文件索引，不保留全部对象键。临时磁盘容量随核对范围增长，可通过 `--temp-dir` 指定父目录（未指定时遵循 TMPDIR）。默认最低剩余空间为 1 GiB、临时文件总量上限为 10 GiB；通过 `--min-free-bytes`、`--max-temp-bytes` 调整，0 关闭对应限制。预算包含归并输入和输出，超限停止核对，摘要 `tempPeakBytes` 报告临时文件峰值字节数。示例 /tmp 配额需按对象规模调整。正常结束会清理临时目录，强制终止可能留下临时文件。
-
-CLI 在终端中格式化显示差异，管道、重定向或 `-o json` 时逐行输出 JSON 事件，末尾输出汇总；汇总每种差异最多保留 100 个示例并提供总数。只有 complete=true 才表示完整核对。即使完整，它也不是事务快照；任何结果都不能直接作为自动删除指令。
-
-## 拉取结果输出
-
-`strata pull` 在每个文件实际提交成功后输出恢复路径，跳过已有文件时输出路径及跳过原因。成功后默认输出恢复文件数、跳过文件数、输出目录和耗时；未匹配到可恢复归档时明确提示。计数以实际提交的输出文件为准，`merge` 模式将多个历史版本合并为一个输出文件时计为一个恢复文件，`existing: skip` 跳过的已有文件单独计数。恢复失败仍返回错误和非零退出码，并输出“恢复未完成”摘要；此前已成功提交的文件仍会显示。失败 JSON 摘要保留计数，并包含 `complete: false` 和 `error`。`-o json` 逐行输出文件结果，最后输出汇总对象。
-
-```bash
-strata pull -f 1.txt
-# 已恢复： downloads/logs/1.txt
-# OK 恢复完成：恢复 1 个文件，跳过 0 个文件；输出目录：downloads；耗时：250 ms
-
-strata pull -f 1.txt -o json
-# {"path":"downloads/logs/1.txt","outcome":"restored"}
-# {"restored":1,"skipped":0,"output":"downloads","mode":"latest","elapsedMs":250}
-```
-
-## 查询与终端展示
-
-```bash
-# 来源与已保存的展示分组联合筛选
-strata ls --source logs --group demo
-
-# 默认按当前窗口宽度分配列宽并截断长字段
-strata ls --source logs
-
-# 排查完整路径；宽度不足时换行
-strata ls --source logs --no-truncate
-
-# 导出完整分页结果，包含下一页游标
-strata ls --source logs --group demo -o json > archives.json
-```
-
-`--group` 仅用于 `ls`，精确匹配数据库中的 `display_group`。分组在归档时保存，修改展示正则不会重算历史数据；分页时沿用相同来源、分组和其他筛选条件。空列表不代表本地没有文件，只代表数据库没有符合条件的已提交归档。
-
-默认按窗口宽度截断长字段。窗口变宽时允许长字段显示更多内容；短字段仍紧凑排列，不填满窗口。窄窗口自动分行，`--no-truncate` 保留完整字段；JSON 不截断。重定向文本时可用 `COLUMNS=120 strata ls -o text` 指定回退宽度。
-
-手动 `push` 和 `push --dry-run` 使用 `on-demand` 模式，跳过 `ready.minAge/minIdle`，但仍执行来源匹配、压缩与保留策略。定时扫描检查两种年龄条件；磁盘压力扫描检查 `minIdle`。不要将手动预览的候选列表当作定时扫描在同一时刻的候选列表。
-
-## 本地集成验证
-
-执行以下命令会通过 `examples/services/compose.yaml` 启动独立的 Compose 项目，等待就绪，运行全部测试（含 race），并在结束时清理容器和测试卷：
-
-```sh
-make test-integration
-```
-
-需要使用自行准备的专用测试服务时，同时设置以下两个变量，再执行同一命令；脚本不会管理这些外部服务：
-
-```sh
-export STRATA_TEST_POSTGRES_DSN='host=127.0.0.1 port=55439 user=postgres password=strata-test-only dbname=strata_test sslmode=disable'
-export STRATA_TEST_S3_ENDPOINT=http://127.0.0.1:58333
-make test-integration
-```
-
-普通 `make test` 不要求外部服务，会跳过未配置的集成测试。`make test-integration` 设置严格集成模式，缺少任一服务配置会失败。CI 执行 `make check` 和 `make test-integration`。
-
-测试使用专用数据库、独立 schema 和随机测试桶，并清理自身资源。S3 测试凭证仅用于隔离的兼容服务。覆盖真实上传、标签、下载、404、取消/读取失败及服务重建后回收重试。冷归档异步状态、期限和错误通过 SDK 响应测试验证，不向真实云端发起收费解冻请求。
-
-生产应定期演练 PostgreSQL 备份恢复，以及实际下载代表性文件。数据库结构不提供版本升级或降级脚本。
-
-## 数据库与对象标识
-
-数据库业务表为 `archives`、`archive_jobs` 和 `reclaim_records`。首次部署使用独立数据库或 schema，执行 `strata admin migrate` 创建当前结构；升级已有数据库时，执行同一命令应用新增的迁移版本。
-
-上传对象使用 `strata-owner=strata`，需要生命周期过期时添加 `strata-expire=true`，生命周期规则 ID 为 `strata-expiration`。下载使用数据库保存的对象键；核对通过对象标签识别没有数据库引用的 Strata 对象。
-
-## 查询期限与监控隔离
-
-`server.http.queryTimeout` 默认 60 秒，0 使用默认值，负数无效。期限应用于 `/v1/` 查询，通过 context 传递给数据库；超时返回 HTTP 504。正则表达式最多 1024 字节，其他筛选字段最多 4096 字节，游标仍受 256 字符限制。无效 PostgreSQL 正则返回 400，数据库故障仍返回 500。
-
-磁盘和数据库分别启动采集任务，每 15 秒刷新一次，互不等待；失败时仅保留该依赖上次成功值。每组提供 `strata_runtime_disk_*`、`strata_runtime_database_*` 下的 `collection_success`、`collection_timestamp_seconds` 和 `last_success_timestamp_seconds`。判断故障来源或陈旧数据时分别查看对应分组的成功状态和采集时间。
-
 ## 恢复持久化
 
 `restore.durable: true` 在原子提交前同步输出文件，提交后同步目标目录、各级父目录及临时目录；新建输出目录时也同步其父目录。覆盖、跳过策略的首次提交、直接下载、解压与合并均使用该流程。默认关闭，以保留原有吞吐；启用后会增加同步磁盘写入的开销。需要文件系统与存储设备正确支持同步语义，不提供整个恢复任务的事务保证。同步失败返回错误；若错误发生在原子提交后，目标文件可能已经可见，但尚未获得持久化确认，应检查后重试。
 
 对账数据库清单按 ID 分批读取，每批 256 条，处理回调前释放数据库连接。开始时固定最大 ID，排除后续新增记录；并发修复仍可能改变清单，它不是事务快照。
-
-## 来源路径与归档名称
-
-`display` 默认按 `match: '^([^/]+)/'`、`group: '${1}'` 提取相对路径第一层目录，根目录文件及单文件来源回退到来源名；`store` 默认从完整文件路径去除来源 `path` 前缀，保留其下目录和文件名；单文件来源使用文件名。存储、查询、恢复和合并始终使用 `store` 生成的归档名称，默认保留来源内目录结构。自定义规则不被默认值覆盖。
-
-`sources[].path` 可以是绝对目录路径或单个普通文件路径，自定义 `store.match` 匹配完整原始文件路径，不预先裁剪 `path`，`store.group` 映射为归档名称；`ls`、`pull`、`storage thaw`、`storage probe` 的名称筛选和恢复合并均使用该名称。未配置时使用默认映射，自定义正则未匹配时回退到原始相对名称。对象键由程序为映射后的文件名添加指纹和压缩后缀。
-
-多个文件映射到同一个归档名称，会进入同一个逻辑文件的版本历史；修改映射会影响后续归档的名称，不重写数据库已有记录。回收审计同时保留原始本地文件路径，重试时重新验证映射名称、指纹和已提交对象引用。
-
-完整配置与路径对照示例见 [来源路径对照示例](sources.md#默认路径映射示例)。排查名称问题时先执行 `strata push --source logs --dry-run -o json`，核对原始路径、展示分组、归档名称和对象键，再使用归档名称查询或恢复。
 
 ## 归档执行与磁盘停滞告警
 
@@ -404,3 +232,230 @@ make test-integration
 `admin jobs prune` 每次最多删除 500 条记录，每批独立提交；跳过其他事务锁定的记录。取消后已经完成的批次保留，后续可重跑处理剩余或之前被锁定的记录；pending/running 任务与需要重试的归档回收记录按原有规则保留。
 
 新增统计和清理索引通过 `strata admin migrate` 初始化；指标采集只查询业务表，不创建或写入缓存表。数据库结构仍由显式初始化管理，未完成初始化时就绪检查会报错。
+
+## 部署
+
+### 运行角色
+
+| 命令 | `online` | `archive` | `hybrid` |
+| --- | --- | --- | --- |
+| `run` | 本机热读、HTTP 和可选 MCP | 归档、调度、归档查询 | 本机热读、归档、调度和查询 |
+| `agent` | gRPC 热读和监控，须启用集群 | 归档、调度和监控 | 归档和监控，启用集群时提供 gRPC 热读并续约 |
+| `server` | 通过配置端点发现 Agent 并提供查询 | 查询归档 | 查询归档，启用集群时按数据库租约发现 Agent |
+
+使用归档前执行 `strata admin migrate`。用 `strata check --role` 检查目标角色的依赖。
+
+### 在线多节点部署
+
+[本地 Agent/Server 示例](../examples/local/README.md#agent-和-server)提供完整的角色配置、共享令牌及验证命令。部署到不同主机时，设置 Agent 的 `cluster.agent.address`，并将查询端点换成 Server 可达的地址。
+
+```yaml
+cluster:
+  enabled: true
+  token: ${CLUSTER_TOKEN}
+  server:
+    discovery:
+      endpoints:
+        - "10.0.0.5:9090"
+        - "dns:///strata-agent-headless.default.svc:9090"
+      ttl: 10s
+```
+
+静态地址和 Kubernetes Headless Service 地址可混用。Server 用 `AgentService.Info` 验证节点，按 `ttl` 刷新。纯在线部署无需数据库租约。
+
+### 机器标识
+
+不同节点必须具有不同且重启后稳定的机器标识。程序依次尝试 `/etc/machine-id`、`/sys/class/dmi/id/product_uuid`、主机名；DaemonSet 已只读挂载宿主机 `/etc/machine-id`。克隆节点需确认机器标识没有被复用。
+
+归档幂等身份包含机器标识，不同节点的同名文件可以分别归档；`ls`、`search`、`cat` 与 HTTP / MCP 均可用 `--machine` / `machine_id` 限定节点，`pull` 仍按来源名与归档名称跨机器归组。
+
+并发数与读写限速均按实例生效。Prometheus 应发现各 Pod 并逐个抓取；数据库积压属于全库指标，多副本值不能直接相加。
+
+### Kubernetes
+
+Helm Chart 默认部署 hybrid 集群。Agent DaemonSet 用共享 PostgreSQL 注册租约，Server Deployment 据此发现节点。安装及配置见 [Helm 指南](../charts/README.md)。
+
+直接使用清单时，从 [Secret 模板](../examples/kubernetes/secret.example.yaml) 创建本地副本，填写凭证和令牌后应用。完成数据库迁移，按节点实际路径调整挂载，再应用 [Agent 清单](../examples/kubernetes/agent.yaml) 和 [Server 清单](../examples/kubernetes/server.yaml)。可用 `kubectl port-forward svc/strata 8080:8080` 验证查询。
+
+# 在另一个终端执行，API_TOKEN 为 Secret 中的 API 令牌。
+export STRATA_SERVER=http://127.0.0.1:8080
+export STRATA_TOKEN="$API_TOKEN"
+strata admin nodes
+strata search ERROR -a files --range 1h
+```
+
+### Docker
+
+```bash
+docker build -t strata:latest .
+docker run -d \
+  --env DATABASE_PASSWORD \
+  --env AWS_ACCESS_KEY_ID \
+  --env AWS_SECRET_ACCESS_KEY \
+  -v "$PWD/config.local.yaml:/app/config.yaml:ro" \
+  -v /etc/machine-id:/etc/machine-id:ro \
+  -v /var/log/myapp:/var/log/myapp \
+  -p 8080:8080 \
+  strata:latest run
+```
+
+运行前执行 `strata admin migrate` 初始化数据库。容器中的 `sources[].path` 应与文件挂载路径一致；程序运行用户需有读取权限，启用本地删除时还需有父目录写入权限。
+
+
+
+## 保留策略与存储管理
+
+### 持久化审计、对象检查和监控
+
+部署或更新后先执行 `strata admin migrate`，再启动服务。任务和回收审计保存到 PostgreSQL，可使用以下命令查询：
+
+    strata admin migrate
+    strata admin jobs list
+    strata admin jobs show <任务ID>
+    strata admin reclaim list --retryable
+    strata admin reclaim retry --dry-run
+    strata admin reclaim retry --limit 100
+    strata storage probe --source backups --timeout 10m
+
+对象存在性与上传状态、解冻状态分别记录。HTTP 返回最后观测的 `available / missing / expired / unknown` 及检查时间；CLI 列表使用下表的简短标记。`available` 只代表存在。`storage probe` 要求至少一个过滤条件，检查所有匹配的已提交归档；只有明确的 404 才标记缺失，结合已观察的生命周期到期时间分类 expired，403 或网络故障不会误标。不会因一次核对差异自动删除对象或元数据。
+
+服务提供 /health、/ready、/metrics。部署清单、权限边界、审计退避、核对磁盘需求及 PostgreSQL/S3 集成测试步骤见 [运维文档](operations.md)。Kubernetes 示例关闭 OpenAPI，HTTP 仅面向受控内网，不自带认证。
+
+### 上传筛选与本地空间回收
+
+```yaml
+sources:
+  - name: logs
+    path: /data/log
+    match:
+      include:
+        - \.log$
+      exclude:
+        - (^|/)debug\.log$
+    retention:
+      archivedAction: delete
+      excludedMaxAge: 168h
+```
+
+规则使用正则表达式，`include` 为空表示全部，`exclude` 优先。始终匹配来源内完整相对路径，分隔符统一为 `/`；扫描、手动推送与预览使用同一套规则。
+
+| 文件情况 | 上传 | 本地删除行为 |
+|---|---|---|
+| 匹配上传规则 | 正常归档 | `retention.archivedAction: delete` 时，归档成功后删除 |
+| 匹配规则但上传失败 | 本次失败 | 保留，不因 `excludedMaxAge` 到期而删除 |
+| 不匹配上传规则 | 跳过指纹、压缩、上传和元数据写入 | `excludedMaxAge > 0` 时，按最后修改时间到期删除 |
+
+`retention.archivedAction` 只控制成功归档后的源文件：默认 `retain` 保留，`delete` 删除。`retention.excludedMaxAge` 独立控制不匹配上传规则的文件，默认 `0` 保留，正数表示按 mtime 到期删除；即使 `archivedAction: retain`，也可以单独启用排除文件清理。
+
+清理复用原有扫描调度，在下一轮执行；到期的排除文件不受上传专用年龄条件 `minAge/minIdle` 阻挡。磁盘压力模式仍遵守每批数量限制。不再默认忽略 `.zst`，需要保留或排除时在来源规则中明确配置。
+
+**手动 `push` 也可能删除到期的排除文件。** 来源规则同样适用于显式指定的单个文件。删除前检查文件类型、身份及变化，跳过符号链接和变化文件；进程内锁无法阻止外部写入，应针对已轮转、停止写入的文件配置清理。
+
+#### 回收结果追踪
+
+归档和空间回收分别统计：对象与元数据提交成功后，删除源文件失败不会增加归档的 `failed`，任务仍可完成。CLI 输出任务 ID、归档统计和回收摘要；HTTP 任务状态的 `stats.reclaim` 包含：
+
+| 字段 | 含义 |
+| --- | --- |
+| `deleted` | 已删除，包含归档后的源文件和到期的排除文件 |
+| `retained` | 按策略保留、未到期、非普通文件或锁占用 |
+| `changed` | 文件变化，保留源文件 |
+| `missing` | 源文件已不存在 |
+| `canceled` | 清理取消 |
+| `failed` | 检查、打开或删除失败 |
+| `issues` / `omitted` | 最多 32 条变化、取消、失败明细，以及超出上限的数量 |
+
+异常明细包含源路径、归档对象键（如有）、阶段 `archived/excluded`、原因、错误和时间。原有 `stats.deleted` 仍只统计到期的排除文件。每个回收结果写入结构化日志，通过 `task_id/file/object_key` 和 `reclaim_phase/reclaim_outcome/reclaim_reason` 关联；按策略保留和取消为 DEBUG，删除和已缺失为 INFO，变化和失败为 WARN。
+
+回收失败时保留源文件。归档后的删除先持久化回收意图，失败和中断记录可使用 `admin reclaim retry` 在原机器重试；遵守租约、退避及当前规则，重新检查采样指纹与远端对象。排除文件的异常单独持久化，由后续扫描按当前保留期重新判断。回收失败不改变归档成功状态，自动化需检查清理统计、审计和指标。
+
+任务摘要与回收审计持久化到 PostgreSQL，进程重启后可通过 `admin jobs`、`admin reclaim` 查询。进程内任务缓存最多保留 24 小时、1000 个终态；逐文件传输日志仍需由日志系统采集。`admin jobs prune` 用于清理旧审计，保留待重试的归档回收记录。
+
+### 远端生命周期
+
+本地 `retention` 与 S3 生命周期独立：前者删除源文件，后者由存储桶规则清理远端对象。
+
+```yaml
+storage:
+  s3:
+    lifecycle:
+      expirationDays: 90
+```
+
+```bash
+strata storage apply --dry-run
+strata storage apply
+strata storage status
+```
+
+`apply` 合并更新桶上的 `strata-expiration` 规则，保留其他规则。所有新对象带 `strata-owner=strata`，启用过期配置时额外带 `strata-expire=true`；过期规则仅匹配后者。核对仅识别 `strata-owner=strata`，现有对象的标签不自动重写。普通上传下载不读取或修改桶规则。
+
+保留天数从对象创建时间计算，清理异步执行。版本化桶仅过期当前版本，不清理历史版本；PostgreSQL 元数据不会随之删除。
+
+`expirationDays: 0` 表示不管理桶规则，新对象仅标记归属、没有过期资格标签；不会禁用或删除已有规则。要停止历史对象过期，需显式修改桶规则。变更前使用 `storage apply --dry-run` 查看；旧规则改为新过期标签后，只有旧归属标签的对象不会再匹配新规则。
+
+### 存储运维
+
+存储管理中的 `reconcile` 和 `probe` 需要数据库；其他操作只需要存储配置。全部存储管理命令不要求来源目录，默认超时 `2m`，可用 `--timeout` 调整。
+
+| 命令 | 用途 |
+|---|---|
+| `storage status` | 输出全部桶生命周期规则及 Strata 规则状态 |
+| `storage check` | 只读检查桶访问、生命周期读取权限；不验证写入、删除或 KMS 权限 |
+| `storage apply --dry-run` | 预览规则变更，不写桶 |
+| `storage apply` | 应用规则；已一致或未启用时明确提示无需修改 |
+| `storage uploads list` | 列出未完成分片上传 |
+| `storage uploads abort` | 终止指定或超过一定时长的分片上传，支持 `--dry-run` |
+| `storage reconcile` | 只读核对当前数据库和桶，不清理对象或元数据 |
+| `storage probe --source logs` | 探测匹配归档的对象是否存在，更新数据库中的观测状态 |
+
+`admin jobs`、`admin reclaim`、`status`、`check`、预览、分片操作和核对报告在终端中使用 Lip Gloss 格式化展示；管道和重定向自动保留 JSON，终端中可用 `-o json` 强制输出 JSON。`lifecycleState` 为 `in-sync`、`missing`、`drifted` 或 `unmanaged`；`unmanaged` 仅表示本地不管理规则，不代表桶规则已停用。
+
+#### 清理未完成分片上传
+
+```bash
+strata storage uploads list --prefix logs/ --older-than 24h
+
+# 指定单次上传
+strata storage uploads abort --key logs/app.log.zst --upload-id '<upload-id>' --dry-run
+
+# 批量预览；确认范围后去掉 --dry-run 执行
+strata storage uploads abort --prefix logs/ --older-than 24h --dry-run
+```
+
+必须提供完整的 `--key/--upload-id`，或正数 `--older-than`，两种方式不能混用。时间按上传开始时间计算，不代表上传已停止；批量操作可能影响其他应用的上传，应限制前缀并先预览。没有开始时间的上传不参与按时长筛选。部分失败会输出逐项结果并返回非零退出码；正在上传的分片可能需要停止上传方后再次检查。
+
+#### 核对数据库与对象
+
+```bash
+strata storage reconcile --prefix logs/ --timeout 10m
+```
+
+| 报告字段 | 含义 |
+|---|---|
+| `missingObjects` / `missingCount` | 缺失对象最多 100 个示例及总数，可能是生命周期正常过期 |
+| `unreferencedManagedObjects` / `unreferencedManagedCount` | 未引用归属对象最多 100 个示例及总数，仅作清理候选 |
+| `unmanagedObjects` | 没有数据库引用且未带 Strata 标签的对象数量 |
+| `complete` | 是否完成全部列表及标签读取；失败时为 `false` 并返回非零退出码 |
+
+历史未打标签但有数据库引用的对象仍参与核对。核对不检查历史版本或未完成分片，不会根据不完整列表推断缺失对象。
+
+结果不是事务快照，差异不能直接作为删除依据。核对包含上传中记录的对象引用。清单使用临时磁盘分块排序及最多 16 路合并，不在内存保存全部对象键；CLI 在终端中逐条显示差异，管道、重定向或指定 `-o json` 时输出完整差异 JSON Lines，末尾 `kind: summary` 的 `report` 中包含完整性、总数及每类最多 100 个示例。临时磁盘需求随范围增长，详见 [运维文档](operations.md)。
+
+#### 管理操作权限
+
+| 操作 | 所需 S3 权限 |
+|---|---|
+| 桶访问、对象列表 | `s3:ListBucket` |
+| 读取 / 应用生命周期 | `s3:GetLifecycleConfiguration` / `s3:PutLifecycleConfiguration` |
+| 所有上传对象的归属标签 | `s3:PutObjectTagging`，另需正常上传权限 |
+| 列出 / 终止分片上传 | `s3:ListBucketMultipartUploads` / `s3:AbortMultipartUpload` |
+| 读取对象标签用于核对 | `s3:GetObjectTagging` |
+
+此表仅列出管理操作及标签相关权限，不是归档、恢复、KMS 的完整权限清单。兼容存储需支持对应接口。
+
+### 对账临时空间
+
+对账临时空间默认保留 1 GiB 可用空间，并限制临时文件总量为 10 GiB（包括归并时同时存在的输入和输出）。使用 `storage reconcile --temp-dir /data/tmp --min-free-bytes 1073741824 --max-temp-bytes 10737418240` 调整；两个字节限制均可设为 `0` 关闭。超限会停止核对并清理本次临时目录，摘要 `tempPeakBytes` 表示实际写入文件的峰值字节数；磁盘可用空间检查不提供跨进程预留保证。
+
+监控参考[运行依赖指标](api.md#运行依赖指标)，首次部署参考[本地示例](../examples/local/README.md)。

@@ -57,28 +57,21 @@ type SearchContentResult struct {
 	Window   SearchWindow  `json:"window"`
 	Matches  []SearchMatch `json:"matches"`
 	Cursor   *string       `json:"cursor"`
-	HasMore  bool          `json:"has_more"`
 	Coverage string        `json:"coverage"`
 	Issues   []SearchIssue `json:"issues"`
 }
 
-// Coverage values: only a final page with complete coverage proves that the
-// query has no matches.
+// Coverage describes known gaps through the current page.
 const (
-	coveragePending  = "pending"  // more pages remain
-	coveragePartial  = "partial"  // a gap was found on this or an earlier page
-	coverageComplete = "complete" // every page scanned without a known gap
+	coveragePartial  = "partial"
+	coverageComplete = "complete"
 )
 
-func coverageOf(issues []SearchIssue, hasMore bool) string {
-	switch {
-	case len(issues) > 0:
+func coverageOf(issues []SearchIssue) string {
+	if len(issues) > 0 {
 		return coveragePartial
-	case hasMore:
-		return coveragePending
-	default:
-		return coverageComplete
 	}
+	return coverageComplete
 }
 
 // searchWindow formats the router's Unix-second window as UTC RFC 3339.
@@ -113,10 +106,9 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 				return result, err
 			}
 		}
-		result.HasMore = next != ""
-		result.Coverage = coverageOf(result.Issues, result.HasMore)
+		result.Coverage = coverageOf(result.Issues)
 		result.Cursor = nil
-		if result.HasMore {
+		if next != "" {
 			cursor := toolCursor{Position: next, Partial: result.Coverage == coveragePartial}
 			result.Cursor = new(cursor.encode())
 		}
@@ -135,8 +127,7 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 	// only by the included match bytes and the URL-safe cursor's length.
 	base := full
 	base.Matches = []SearchMatch{}
-	base.HasMore = true
-	base.Coverage = coverageOf(base.Issues, true)
+	base.Coverage = coverageOf(base.Issues)
 	base.Cursor = new("")
 	encoded, err = json.Marshal(base)
 	if err != nil {
@@ -195,20 +186,9 @@ func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResu
 	result := SearchContentResult{
 		Matches: []SearchMatch{},
 		Issues:  []SearchIssue{},
-		HasMore: page.NextCursor != "",
 	}
 
-	for _, warning := range page.Warnings {
-		code := "node_unavailable"
-		if warning.IncompleteFileList {
-			code = "file_list_incomplete"
-		}
-		result.Issues = append(result.Issues, SearchIssue{
-			Code:      code,
-			MachineID: warning.MachineID,
-			Message:   warning.Error,
-		})
-	}
+	result.Issues = append(result.Issues, fileListIssues(page.Warnings)...)
 	for _, file := range page.Files {
 		if file.Error != "" {
 			result.Issues = append(result.Issues, SearchIssue{
@@ -239,6 +219,21 @@ func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResu
 			Message: "An earlier page had incomplete coverage",
 		})
 	}
-	result.Coverage = coverageOf(result.Issues, result.HasMore)
 	return result, refs
+}
+
+func fileListIssues(warnings []strata.NodeWarning) []SearchIssue {
+	issues := make([]SearchIssue, 0, len(warnings))
+	for _, warning := range warnings {
+		code := "node_unavailable"
+		if warning.IncompleteFileList {
+			code = "file_list_incomplete"
+		}
+		issues = append(issues, SearchIssue{
+			Code:      code,
+			MachineID: warning.MachineID,
+			Message:   warning.Error,
+		})
+	}
+	return issues
 }

@@ -212,12 +212,12 @@ func checkClientNodes(ctx context.Context, client *cluster.Client, nodes []strat
 	results := make([]CheckResult, 0, len(nodes))
 	for _, node := range nodes {
 		result := CheckResult{Name: "cluster.node." + node.MachineID, Detail: node.AdvertiseURL}
-		_, warnings, err := client.Files(ctx, node.MachineID, strata.LocalFilesRequest{})
+		listing, err := client.Files(ctx, node.MachineID, strata.LocalFilesRequest{})
 		switch {
 		case err != nil:
 			result.Detail = err.Error()
-		case len(warnings) > 0:
-			result.Detail = warnings[0].Error
+		case len(listing.Warnings) > 0:
+			result.Detail = listing.Warnings[0].Error
 		default:
 			result.OK = true
 		}

@@ -9,7 +9,6 @@ import (
 
 // ArchiveReader reads committed archive metadata.
 type ArchiveReader interface {
-	LatestSizes(context.Context, []strata.FileKey) (map[strata.FileKey]int64, error)
 	Query(context.Context, strata.Filter, strata.PageRequest) (strata.Page, error)
 	FindByID(context.Context, int64) (*strata.File, error)
 }
@@ -29,7 +28,7 @@ type ObjectOpener interface {
 // LocalNodes serves this process in standalone mode.
 type Nodes interface {
 	Nodes(context.Context) ([]strata.NodeLease, error)
-	Files(ctx context.Context, machineID string, req strata.LocalFilesRequest) ([]strata.FileInfo, []strata.NodeWarning, error)
+	Files(ctx context.Context, machineID string, req strata.LocalFilesRequest) (strata.NodeFileListing, error)
 	Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error)
 	Read(ctx context.Context, machineID string, req strata.LocalReadRequest) (strata.ReadResult, error)
 }

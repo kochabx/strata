@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -37,14 +38,17 @@ type Frame struct {
 // SeekableWriter compresses into independent frames of FrameSize raw bytes and
 // appends a line index and a standard seek table when closed.
 type SeekableWriter struct {
-	w         io.Writer
-	encoder   *zstd.Encoder
-	frameSize int
-	buf       []byte
-	frames    []Frame
-	written   int64
-	closed    bool
+	w           io.Writer
+	encoder     *zstd.Encoder
+	encoderPool *sync.Pool
+	frameSize   int
+	buf         []byte
+	frames      []Frame
+	written     int64
+	closed      bool
 }
+
+var seekableEncoders [zstd.SpeedUltraCompression + 1]sync.Pool
 
 // NewSeekableWriter writes frames to w. level is the zstd level (1–22).
 func NewSeekableWriter(w io.Writer, level, frameSize int) (*SeekableWriter, error) {
@@ -54,15 +58,21 @@ func NewSeekableWriter(w io.Writer, level, frameSize int) (*SeekableWriter, erro
 	if frameSize > 1<<30 {
 		return nil, fmt.Errorf("frame size %d exceeds 1 GiB", frameSize)
 	}
-	encoder, err := zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithZeroFrames(true),
-	)
-	if err != nil {
-		return nil, err
+	encoderLevel := zstd.EncoderLevelFromZstd(level)
+	pool := &seekableEncoders[encoderLevel]
+	encoder, _ := pool.Get().(*zstd.Encoder)
+	if encoder == nil {
+		var err error
+		encoder, err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(encoderLevel),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithZeroFrames(true),
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return &SeekableWriter{w: w, encoder: encoder, frameSize: frameSize, buf: make([]byte, 0, frameSize)}, nil
+	return &SeekableWriter{w: w, encoder: encoder, encoderPool: pool, frameSize: frameSize}, nil
 }
 
 func (s *SeekableWriter) Write(p []byte) (int, error) {
@@ -72,6 +82,12 @@ func (s *SeekableWriter) Write(p []byte) (int, error) {
 	total := len(p)
 	for len(p) > 0 {
 		n := min(len(p), s.frameSize-len(s.buf))
+		// Small archives need only the bytes they actually contain.
+		if len(s.buf)+n > cap(s.buf) && len(s.buf)+n >= 64<<10 {
+			buf := make([]byte, len(s.buf), s.frameSize)
+			copy(buf, s.buf)
+			s.buf = buf
+		}
 		s.buf = append(s.buf, p[:n]...)
 		p = p[n:]
 		if len(s.buf) == s.frameSize {
@@ -115,7 +131,10 @@ func (s *SeekableWriter) Close() error {
 		return nil
 	}
 	s.closed = true
-	defer s.encoder.Close()
+	defer func() {
+		s.encoderPool.Put(s.encoder)
+		s.encoder = nil
+	}()
 	if err := s.flushFrame(); err != nil {
 		return err
 	}

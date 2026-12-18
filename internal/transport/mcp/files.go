@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
@@ -11,15 +12,10 @@ import (
 )
 
 type listFilesArgs struct {
-	Source           string `json:"source,omitzero" jsonschema:"Exact source name. Omit to search all sources with an unrestricted credential"`
-	Name             string `json:"name,omitzero" jsonschema:"Exact source-relative path"`
-	FilenameContains string `json:"filename_contains,omitzero" jsonschema:"File basename or path substring"`
-	Scope            string `json:"scope,omitzero" jsonschema:"all (default), local or archived, subject to deployment mode"`
-	MachineID        string `json:"machine_id,omitzero" jsonschema:"Exact producing machine ID"`
-	Since            string `json:"since,omitzero" jsonschema:"Optional start as a lookback or timestamp with timezone"`
-	Until            string `json:"until,omitzero" jsonschema:"Optional end as a lookback or timestamp with timezone"`
-	Limit            int    `json:"limit,omitzero" jsonschema:"Page size, defaults to 50"`
-	Cursor           string `json:"cursor,omitzero" jsonschema:"next_cursor from the previous page. Keep the filters the same; use absolute timestamps for a fixed window"`
+	fileFilters
+	Since  string `json:"since,omitzero" jsonschema:"Optional start as a lookback or timestamp with timezone"`
+	Limit  int    `json:"limit,omitzero" jsonschema:"Page size, defaults to 50"`
+	Cursor string `json:"cursor,omitzero" jsonschema:"cursor from the previous page. Keep the filters the same. The cursor keeps the original time window"`
 }
 
 type readFileArgs struct {
@@ -33,21 +29,37 @@ type readFileArgs struct {
 	Tail      int             `json:"tail,omitzero" jsonschema:"Read the last N lines. Use by itself instead of from and count"`
 }
 
+type listFilesResult struct {
+	Files    []strata.FileInfo `json:"files"`
+	Cursor   *string           `json:"cursor"`
+	Coverage string            `json:"coverage"`
+	Issues   []SearchIssue     `json:"issues"`
+}
+
+type readFileResult struct {
+	strata.ReadResult
+	NextFrom int64 `json:"next_from,omitzero"`
+}
+
 func (t *tools) registerFileTools(server *mcpsdk.Server) {
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "list_files",
-		Description: "Use first to find logs by filename, path, source or time. Lists available live and archived files, including empty files. Follow next_cursor for more and report warnings that limit coverage.",
+		Description: "Use first to find logs by filename, path, source or time. Lists available live and archived files, including empty files. Follow cursor for more. Use coverage to identify gaps and issues for their details.",
 		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, args listFilesArgs) (*mcpsdk.CallToolResult, query.FilesResult, error) {
-		var result query.FilesResult
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, args listFilesArgs) (*mcpsdk.CallToolResult, listFilesResult, error) {
+		var result listFilesResult
 		scope, filter, err := (filterArgs{
-			Source: args.Source, Name: args.Name, FilenameContains: args.FilenameContains,
-			Scope: args.Scope, MachineID: args.MachineID, Since: args.Since, Until: args.Until,
+			fileFilters: args.fileFilters, Since: args.Since,
 		}).filter(false)
 		if err != nil {
 			return nil, result, err
 		}
-		if err := t.principal(req.Extra).CheckSource(filter.SourceName); err != nil {
+		principal := t.principal(req.Extra)
+		if err := principal.CheckSource(filter.SourceName); err != nil {
+			return nil, result, err
+		}
+		token, err := decodeToolCursor(args.Cursor)
+		if err != nil {
 			return nil, result, err
 		}
 		limit := args.Limit
@@ -55,21 +67,39 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 			limit = 50
 		}
 		err = t.run(ctx, func(ctx context.Context) error {
-			result, err = t.reader.Files(ctx, query.FilesRequest{Scope: scope, Filter: filter, Limit: limit, Cursor: args.Cursor})
-			return err
+			ctx = strata.WithPrincipal(ctx, principal)
+			for {
+				page, err := t.reader.Files(ctx, query.FilesRequest{Scope: scope, Filter: filter, Limit: limit, Cursor: token.Position})
+				if err != nil {
+					return err
+				}
+				result = listFilesResult{Files: page.Files, Issues: fileListIssues(page.Warnings)}
+				if token.Partial {
+					result.Issues = append(result.Issues, SearchIssue{Code: "previous_page_incomplete", Message: "An earlier page had incomplete coverage"})
+				}
+				result.Coverage = coverageOf(result.Issues)
+				if page.NextCursor != "" {
+					result.Cursor = new((toolCursor{Position: page.NextCursor, Partial: len(result.Issues) > 0}).encode())
+				}
+				fits, err := t.fitsFileResult(result)
+				if err != nil || fits {
+					return err
+				}
+				if limit <= 1 || len(page.Files) <= 1 {
+					return fmt.Errorf("%w: file metadata exceeds the MCP response size limit", strata.ErrInvalidInput)
+				}
+				limit = max(1, len(page.Files)/2)
+			}
 		})
-		if err == nil {
-			err = t.checkFileResultSize(result, "limit")
-		}
 		return nil, result, err
 	})
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "read_file",
-		Description: "Read the head, tail or numbered lines of a known live or archived log with server redaction. Use list_files first if the exact path, machine or archive ID is unknown. Use search_content to find lines by keyword.",
+		Description: "Read the head, tail or numbered lines of a known live or archived log with server redaction. Use list_files first if the exact path, machine or archive ID is unknown. Continue with from set to next_from when next_from is present. Use search_content to find lines by keyword.",
 		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, args readFileArgs) (*mcpsdk.CallToolResult, strata.ReadResult, error) {
-		var result strata.ReadResult
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, args readFileArgs) (*mcpsdk.CallToolResult, readFileResult, error) {
+		var result readFileResult
 		principal := t.principal(req.Extra)
 		if err := principal.CheckSource(args.Source); err != nil {
 			return nil, result, err
@@ -85,17 +115,21 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 		if args.Tail > 0 && (args.From != 0 || args.Count != 0) {
 			return nil, result, fmt.Errorf("%w: use tail or from/count", strata.ErrInvalidInput)
 		}
-		if args.Count > 1000 || args.Tail > 1000 {
-			return nil, result, fmt.Errorf("%w: count and tail are limited to 1000 lines", strata.ErrInvalidInput)
+		if args.Count > query.MaxReadLines || args.Tail > query.MaxReadLines {
+			return nil, result, fmt.Errorf("%w: count and tail are limited to %d lines", strata.ErrInvalidInput, query.MaxReadLines)
 		}
 		if args.Count == 0 && args.Tail == 0 {
 			args.Count = 50
 		}
+		count := args.Count
+		if args.Tail == 0 && count > 0 && count < query.MaxReadLines {
+			count++
+		}
 		err := t.run(ctx, func(ctx context.Context) error {
 			var err error
-			result, err = t.reader.Read(ctx, query.ReadRequest{
+			result.ReadResult, err = t.reader.Read(strata.WithPrincipal(ctx, principal), query.ReadRequest{
 				ArchiveID: args.ArchiveID, Location: args.Location, MachineID: args.MachineID,
-				Source: args.Source, Name: args.Name, From: args.From, Count: args.Count, Tail: args.Tail,
+				Source: args.Source, Name: args.Name, From: args.From, Count: count, Tail: args.Tail,
 			})
 			return err
 		})
@@ -103,22 +137,61 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 			err = principal.CheckSource(result.File.Source)
 		}
 		if err == nil {
-			err = t.checkFileResultSize(result, "count or tail")
+			result, err = t.fitReadResult(result, args)
 		}
 		if err != nil {
-			return nil, strata.ReadResult{}, err
+			return nil, readFileResult{}, err
 		}
 		return nil, result, nil
 	})
 }
 
-func (t *tools) checkFileResultSize(result any, parameter string) error {
+func (t *tools) fitsFileResult(result any) (bool, error) {
 	data, err := json.Marshal(result)
-	if err != nil {
-		return err
+	return len(data) <= t.opts.MaxResultBytes, err
+}
+
+func (t *tools) fitReadResult(result readFileResult, args readFileArgs) (readFileResult, error) {
+	lines := result.Lines
+	available := len(lines)
+	if args.Tail == 0 {
+		available = min(available, args.Count)
 	}
-	if len(data) > t.opts.MaxResultBytes {
-		return fmt.Errorf("%w: result exceeds %d bytes; reduce %s", strata.ErrInvalidInput, t.opts.MaxResultBytes, parameter)
+	build := func(n int) readFileResult {
+		page := result
+		page.Lines = lines[:n]
+		more := n < len(lines) || (args.Tail == 0 && args.Count == query.MaxReadLines && n == args.Count)
+		if more && n > 0 {
+			page.NextFrom = lines[n-1].Number + 1
+		}
+		return page
 	}
-	return nil
+	for n := available; ; n = max(1, n/2) {
+		page := build(n)
+		fits, err := t.fitsFileResult(page)
+		if err != nil || fits {
+			return page, err
+		}
+		if n <= 1 {
+			break
+		}
+	}
+	if available > 0 {
+		page := build(1)
+		line := lines[0]
+		line.Truncated = true
+		for len(line.Text) > 0 {
+			end := len(line.Text) / 2
+			for end > 0 && !utf8.RuneStart(line.Text[end]) {
+				end--
+			}
+			line.Text = line.Text[:end]
+			page.Lines = []strata.TextLine{line}
+			fits, err := t.fitsFileResult(page)
+			if err != nil || fits {
+				return page, err
+			}
+		}
+	}
+	return readFileResult{}, fmt.Errorf("%w: file metadata exceeds the MCP response size limit", strata.ErrInvalidInput)
 }

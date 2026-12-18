@@ -128,7 +128,7 @@ func TestArchiveAssemblyReturnsNoRuntimeAfterStorageSetupFailure(t *testing.T) {
 		"read":      func(t *testing.T) { assertFailedAssembly(t, path, initializeReadRuntime) },
 		"push":      func(t *testing.T) { assertFailedAssembly(t, path, NewPushRuntime) },
 		"pull":      func(t *testing.T) { assertFailedAssembly(t, path, NewPullRuntime) },
-		"mcp":       func(t *testing.T) { assertFailedAssembly(t, path, initializeMCPRuntime) },
+		"mcp":       func(t *testing.T) { assertFailedAssembly(t, path, initializeQueryRouter) },
 		"reconcile": func(t *testing.T) { assertFailedAssembly(t, path, initializeReconcileRuntime) },
 		"thaw":      func(t *testing.T) { assertFailedAssembly(t, path, initializeThawRuntime) },
 		"verify":    func(t *testing.T) { assertFailedAssembly(t, path, initializeVerifyRuntime) },
@@ -145,5 +145,37 @@ func assertFailedAssembly[T any](t *testing.T, path string, initialize func(cont
 	}
 	if runtime != nil || cleanup != nil || err == nil || !strings.Contains(err.Error(), "load AWS configuration") {
 		t.Fatalf("expected storage setup failure, got runtime=%p cleanup=%t error=%v", runtime, cleanup != nil, err)
+	}
+}
+
+func TestOnlineRolesAssembleWithoutArchiveDependencies(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "strata.yaml")
+	body := "mode: online\n" +
+		"database: {port: -1}\nstorage: {s3: {storageClass: invalid}}\n" +
+		"archive: {shutdownTimeout: -1s}\n" +
+		"cluster:\n  enabled: true\n  token: " + strings.Repeat("t", 32) + "\n" +
+		"  server: {discovery: {endpoints: ['127.0.0.1:1']}}\n" +
+		"sources:\n  - name: logs\n    path: " + dir + "\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		initialize func(context.Context, string) (*kitapp.Application, func(), error)
+	}{
+		{"run", initializeApp},
+		{"agent", initializeAgent},
+		{"server", initializeServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			application, cleanup, err := tc.initialize(t.Context(), path)
+			if cleanup != nil {
+				t.Cleanup(cleanup)
+			}
+			if err != nil || application == nil || cleanup == nil {
+				t.Fatalf("online role did not assemble: %v", err)
+			}
+		})
 	}
 }

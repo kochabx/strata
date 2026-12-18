@@ -419,7 +419,7 @@ func TestPostgresSourceIdentityAndDisplayGroup(t *testing.T) {
 	}
 }
 
-func TestPostgresLatestSizes(t *testing.T) {
+func TestPostgresMatchingCopies(t *testing.T) {
 	repo := testRepository(t)
 	records := []fileRecord{
 		{MachineID: "host", SourceName: "logs", Name: "a.log", Fingerprint: "first", State: strata.ArchiveCommitted, Metadata: metadataRecord{BirthTime: 1, Size: 7}},
@@ -433,15 +433,16 @@ func TestPostgresLatestSizes(t *testing.T) {
 	if err := repo.db.WithContext(t.Context()).Create(&records).Error; err != nil {
 		t.Fatal(err)
 	}
-	key := strata.FileKey{MachineID: "host", Source: "logs", Name: "a.log"}
-	empty := strata.FileKey{MachineID: "other", Source: "logs", Name: "a.log"}
-	keys := make([]strata.FileKey, 502)
+	keys := make([]strata.ArchiveIdentity, 502)
 	for i := range keys {
-		keys[i] = strata.FileKey{MachineID: "missing", Source: "logs", Name: fmt.Sprint(i)}
+		keys[i] = strata.ArchiveIdentity{MachineID: "missing", SourceName: "logs", Name: fmt.Sprint(i), Fingerprint: "absent"}
 	}
-	keys[0], keys[501] = key, empty
-	sizes, err := repo.LatestSizes(t.Context(), keys)
-	if err != nil || len(sizes) != 2 || sizes[key] != 8 || sizes[empty] != 0 {
-		t.Fatalf("sizes=%v err=%v", sizes, err)
+	for i, record := range records {
+		keys[i] = strata.ArchiveIdentity{MachineID: record.MachineID, SourceName: record.SourceName, Name: record.Name, Fingerprint: record.Fingerprint}
+	}
+	keys[501] = keys[3]
+	copies, err := repo.MatchingCopies(t.Context(), strata.Filter{TimeRange: strata.TimeRange{Start: 2}}, keys)
+	if err != nil || len(copies) != 1 || !copies[keys[3]] {
+		t.Fatalf("copies=%v err=%v", copies, err)
 	}
 }

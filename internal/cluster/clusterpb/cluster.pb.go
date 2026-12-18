@@ -35,7 +35,8 @@ type FileInfo struct {
 	Size       int64                  `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
 	ModifyTime *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=modify_time,json=modifyTime,proto3" json:"modify_time,omitempty"`
 	// Creation time in Unix seconds (mtime when the filesystem has none).
-	BirthTime     int64 `protobuf:"varint,5,opt,name=birth_time,json=birthTime,proto3" json:"birth_time,omitempty"`
+	BirthTime     int64  `protobuf:"varint,5,opt,name=birth_time,json=birthTime,proto3" json:"birth_time,omitempty"`
+	Fingerprint   string `protobuf:"bytes,6,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -103,6 +104,13 @@ func (x *FileInfo) GetBirthTime() int64 {
 		return x.BirthTime
 	}
 	return 0
+}
+
+func (x *FileInfo) GetFingerprint() string {
+	if x != nil {
+		return x.Fingerprint
+	}
+	return ""
 }
 
 // RedactRule is a redaction rule decided by the server and applied on the
@@ -402,11 +410,17 @@ type ListFilesRequest struct {
 	Source string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
 	Name   string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	// Substring of the source-relative name.
-	Contains      string `protobuf:"bytes,3,opt,name=contains,proto3" json:"contains,omitempty"`
-	StartUnix     int64  `protobuf:"varint,4,opt,name=start_unix,json=startUnix,proto3" json:"start_unix,omitempty"`
-	EndUnix       int64  `protobuf:"varint,5,opt,name=end_unix,json=endUnix,proto3" json:"end_unix,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Contains  string `protobuf:"bytes,3,opt,name=contains,proto3" json:"contains,omitempty"`
+	StartUnix int64  `protobuf:"varint,4,opt,name=start_unix,json=startUnix,proto3" json:"start_unix,omitempty"`
+	EndUnix   int64  `protobuf:"varint,5,opt,name=end_unix,json=endUnix,proto3" json:"end_unix,omitempty"`
+	// Exclusive cursor from the previous Agent page.
+	After              []byte `protobuf:"bytes,6,opt,name=after,proto3" json:"after,omitempty"`
+	PageSize           uint32 `protobuf:"varint,7,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	IncludeFingerprint bool   `protobuf:"varint,8,opt,name=include_fingerprint,json=includeFingerprint,proto3" json:"include_fingerprint,omitempty"`
+	Snapshot           string `protobuf:"bytes,9,opt,name=snapshot,proto3" json:"snapshot,omitempty"`
+	TrackSnapshot      bool   `protobuf:"varint,10,opt,name=track_snapshot,json=trackSnapshot,proto3" json:"track_snapshot,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ListFilesRequest) Reset() {
@@ -474,11 +488,49 @@ func (x *ListFilesRequest) GetEndUnix() int64 {
 	return 0
 }
 
+func (x *ListFilesRequest) GetAfter() []byte {
+	if x != nil {
+		return x.After
+	}
+	return nil
+}
+
+func (x *ListFilesRequest) GetPageSize() uint32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListFilesRequest) GetIncludeFingerprint() bool {
+	if x != nil {
+		return x.IncludeFingerprint
+	}
+	return false
+}
+
+func (x *ListFilesRequest) GetSnapshot() string {
+	if x != nil {
+		return x.Snapshot
+	}
+	return ""
+}
+
+func (x *ListFilesRequest) GetTrackSnapshot() bool {
+	if x != nil {
+		return x.TrackSnapshot
+	}
+	return false
+}
+
 type ListFilesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Files         []*FileInfo            `protobuf:"bytes,1,rep,name=files,proto3" json:"files,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Files []*FileInfo            `protobuf:"bytes,1,rep,name=files,proto3" json:"files,omitempty"`
+	Next  []byte                 `protobuf:"bytes,2,opt,name=next,proto3" json:"next,omitempty"`
+	// Snapshot versions keyed by source for the files returned by this Agent.
+	SourceSnapshots map[string]string `protobuf:"bytes,3,rep,name=source_snapshots,json=sourceSnapshots,proto3" json:"source_snapshots,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ListFilesResponse) Reset() {
@@ -514,6 +566,20 @@ func (*ListFilesResponse) Descriptor() ([]byte, []int) {
 func (x *ListFilesResponse) GetFiles() []*FileInfo {
 	if x != nil {
 		return x.Files
+	}
+	return nil
+}
+
+func (x *ListFilesResponse) GetNext() []byte {
+	if x != nil {
+		return x.Next
+	}
+	return nil
+}
+
+func (x *ListFilesResponse) GetSourceSnapshots() map[string]string {
+	if x != nil {
+		return x.SourceSnapshots
 	}
 	return nil
 }
@@ -1080,7 +1146,7 @@ var File_cluster_v1_cluster_proto protoreflect.FileDescriptor
 const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\n" +
 	"\x18cluster/v1/cluster.proto\x12\n" +
-	"cluster.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xa6\x01\n" +
+	"cluster.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd8\x01\n" +
 	"\bFileInfo\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1088,7 +1154,8 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\vmodify_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"modifyTime\x12\x1d\n" +
 	"\n" +
-	"birth_time\x18\x05 \x01(\x03R\tbirthTime\"\xe5\x01\n" +
+	"birth_time\x18\x05 \x01(\x03R\tbirthTime\x12 \n" +
+	"\vfingerprint\x18\x06 \x01(\tR\vfingerprintJ\x04\b\a\x10\bR\bsnapshot\"\xe5\x01\n" +
 	"\n" +
 	"RedactRule\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
@@ -1114,16 +1181,27 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x1c\n" +
 	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x12,\n" +
 	"\x06before\x18\x04 \x03(\v2\x14.cluster.v1.TextLineR\x06before\x12*\n" +
-	"\x05after\x18\x05 \x03(\v2\x14.cluster.v1.TextLineR\x05after\"\x94\x01\n" +
+	"\x05after\x18\x05 \x03(\v2\x14.cluster.v1.TextLineR\x05after\"\xbb\x02\n" +
 	"\x10ListFilesRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
 	"\bcontains\x18\x03 \x01(\tR\bcontains\x12\x1d\n" +
 	"\n" +
 	"start_unix\x18\x04 \x01(\x03R\tstartUnix\x12\x19\n" +
-	"\bend_unix\x18\x05 \x01(\x03R\aendUnix\"?\n" +
+	"\bend_unix\x18\x05 \x01(\x03R\aendUnix\x12\x14\n" +
+	"\x05after\x18\x06 \x01(\fR\x05after\x12\x1b\n" +
+	"\tpage_size\x18\a \x01(\rR\bpageSize\x12/\n" +
+	"\x13include_fingerprint\x18\b \x01(\bR\x12includeFingerprint\x12\x1a\n" +
+	"\bsnapshot\x18\t \x01(\tR\bsnapshot\x12%\n" +
+	"\x0etrack_snapshot\x18\n" +
+	" \x01(\bR\rtrackSnapshot\"\xf6\x01\n" +
 	"\x11ListFilesResponse\x12*\n" +
-	"\x05files\x18\x01 \x03(\v2\x14.cluster.v1.FileInfoR\x05files\"\xe4\x02\n" +
+	"\x05files\x18\x01 \x03(\v2\x14.cluster.v1.FileInfoR\x05files\x12\x12\n" +
+	"\x04next\x18\x02 \x01(\fR\x04next\x12]\n" +
+	"\x10source_snapshots\x18\x03 \x03(\v22.cluster.v1.ListFilesResponse.SourceSnapshotsEntryR\x0fsourceSnapshots\x1aB\n" +
+	"\x14SourceSnapshotsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe4\x02\n" +
 	"\vScanRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1190,7 +1268,7 @@ func file_cluster_v1_cluster_proto_rawDescGZIP() []byte {
 	return file_cluster_v1_cluster_proto_rawDescData
 }
 
-var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_cluster_v1_cluster_proto_goTypes = []any{
 	(*FileInfo)(nil),              // 0: cluster.v1.FileInfo
 	(*RedactRule)(nil),            // 1: cluster.v1.RedactRule
@@ -1207,39 +1285,41 @@ var file_cluster_v1_cluster_proto_goTypes = []any{
 	(*FollowChunk)(nil),           // 12: cluster.v1.FollowChunk
 	(*InfoRequest)(nil),           // 13: cluster.v1.InfoRequest
 	(*InfoResponse)(nil),          // 14: cluster.v1.InfoResponse
-	(*timestamppb.Timestamp)(nil), // 15: google.protobuf.Timestamp
+	nil,                           // 15: cluster.v1.ListFilesResponse.SourceSnapshotsEntry
+	(*timestamppb.Timestamp)(nil), // 16: google.protobuf.Timestamp
 }
 var file_cluster_v1_cluster_proto_depIdxs = []int32{
-	15, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
+	16, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
 	3,  // 1: cluster.v1.Match.before:type_name -> cluster.v1.TextLine
 	3,  // 2: cluster.v1.Match.after:type_name -> cluster.v1.TextLine
 	0,  // 3: cluster.v1.ListFilesResponse.files:type_name -> cluster.v1.FileInfo
-	2,  // 4: cluster.v1.ScanRequest.start:type_name -> cluster.v1.ScanPosition
-	1,  // 5: cluster.v1.ScanRequest.redact:type_name -> cluster.v1.RedactRule
-	4,  // 6: cluster.v1.ScanResponse.hits:type_name -> cluster.v1.Match
-	2,  // 7: cluster.v1.ScanResponse.next:type_name -> cluster.v1.ScanPosition
-	1,  // 8: cluster.v1.ReadRequest.redact:type_name -> cluster.v1.RedactRule
-	0,  // 9: cluster.v1.ReadResponse.file:type_name -> cluster.v1.FileInfo
-	3,  // 10: cluster.v1.ReadResponse.lines:type_name -> cluster.v1.TextLine
-	2,  // 11: cluster.v1.FollowRequest.start:type_name -> cluster.v1.ScanPosition
-	1,  // 12: cluster.v1.FollowRequest.redact:type_name -> cluster.v1.RedactRule
-	3,  // 13: cluster.v1.FollowChunk.lines:type_name -> cluster.v1.TextLine
-	2,  // 14: cluster.v1.FollowChunk.next:type_name -> cluster.v1.ScanPosition
-	13, // 15: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
-	5,  // 16: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
-	7,  // 17: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
-	9,  // 18: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
-	11, // 19: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
-	14, // 20: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
-	6,  // 21: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
-	8,  // 22: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
-	10, // 23: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
-	12, // 24: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
-	20, // [20:25] is the sub-list for method output_type
-	15, // [15:20] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	15, // 4: cluster.v1.ListFilesResponse.source_snapshots:type_name -> cluster.v1.ListFilesResponse.SourceSnapshotsEntry
+	2,  // 5: cluster.v1.ScanRequest.start:type_name -> cluster.v1.ScanPosition
+	1,  // 6: cluster.v1.ScanRequest.redact:type_name -> cluster.v1.RedactRule
+	4,  // 7: cluster.v1.ScanResponse.hits:type_name -> cluster.v1.Match
+	2,  // 8: cluster.v1.ScanResponse.next:type_name -> cluster.v1.ScanPosition
+	1,  // 9: cluster.v1.ReadRequest.redact:type_name -> cluster.v1.RedactRule
+	0,  // 10: cluster.v1.ReadResponse.file:type_name -> cluster.v1.FileInfo
+	3,  // 11: cluster.v1.ReadResponse.lines:type_name -> cluster.v1.TextLine
+	2,  // 12: cluster.v1.FollowRequest.start:type_name -> cluster.v1.ScanPosition
+	1,  // 13: cluster.v1.FollowRequest.redact:type_name -> cluster.v1.RedactRule
+	3,  // 14: cluster.v1.FollowChunk.lines:type_name -> cluster.v1.TextLine
+	2,  // 15: cluster.v1.FollowChunk.next:type_name -> cluster.v1.ScanPosition
+	13, // 16: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
+	5,  // 17: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
+	7,  // 18: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
+	9,  // 19: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
+	11, // 20: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
+	14, // 21: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
+	6,  // 22: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
+	8,  // 23: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
+	10, // 24: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
+	12, // 25: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
+	21, // [21:26] is the sub-list for method output_type
+	16, // [16:21] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_cluster_v1_cluster_proto_init() }
@@ -1253,7 +1333,7 @@ func file_cluster_v1_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cluster_v1_cluster_proto_rawDesc), len(file_cluster_v1_cluster_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   15,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

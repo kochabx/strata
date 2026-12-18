@@ -28,17 +28,7 @@ printf 'INFO service started\nERROR request timed out\n' > "$STRATA_EXAMPLE_DIR/
 
 ## 文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [配置参考](docs/configuration.md) | 配置查找、环境变量、默认值、调度、压缩与限速 |
-| [来源与路径映射](docs/sources.md) | 目录与单文件、display/store、对象 key、多来源预览 |
-| [命令使用](docs/usage.md) | 上传、查询、在线与归档检索、远程模式、恢复、合并、冷存储解冻 |
-| [保留与存储管理](docs/storage.md) | 本地清理、审计重试、生命周期、分片清理与核对 |
-| [部署指南](docs/deployment.md) | run / agent / server 角色、Kubernetes、Docker |
-| [运维与故障处理](docs/operations.md) | IAM 权限、数据库、监控、故障排查与恢复演练 |
-| [MCP 日志查询](docs/mcp.md) | 配置 MCP 客户端，用 `search_content` 只读检索在线文件和归档 |
-| [HTTP API 与监控](docs/api.md) | 鉴权、查询与检索接口、指标和上传性能日志 |
-| [开发与架构](docs/development.md) | 项目结构、构建、检查与集成测试 |
+详见[文档导航](docs/README.md)，涵盖配置、CLI、HTTP、MCP、部署、运维与开发。
 
 根目录的 [config.yaml](config.yaml) 是最小在线配置。各模式和角色的详细配置见 [本地示例](examples/local/README.md)，部署与测试示例见 [examples/](examples/)。
 

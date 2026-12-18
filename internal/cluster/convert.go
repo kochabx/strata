@@ -9,7 +9,7 @@ import (
 // Conversions between the wire contract (clusterpb) and the shared model.
 
 func fileToPB(f strata.FileInfo) *pb.FileInfo {
-	out := &pb.FileInfo{Source: f.Source, Name: f.Name, Size: f.Size, BirthTime: f.BirthTime}
+	out := &pb.FileInfo{Source: f.Source, Name: f.Name, Size: f.Size, BirthTime: f.BirthTime, Fingerprint: f.Fingerprint}
 	if !f.ModifyTime.IsZero() {
 		out.ModifyTime = timestamppb.New(f.ModifyTime)
 	}
@@ -18,12 +18,13 @@ func fileToPB(f strata.FileInfo) *pb.FileInfo {
 
 func fileFromPB(f *pb.FileInfo, machineID string) strata.FileInfo {
 	out := strata.FileInfo{
-		Location:  strata.LocationLocal,
-		MachineID: machineID,
-		Source:    f.GetSource(),
-		Name:      f.GetName(),
-		Size:      f.GetSize(),
-		BirthTime: f.GetBirthTime(),
+		Location:    strata.LocationLocal,
+		MachineID:   machineID,
+		Source:      f.GetSource(),
+		Name:        f.GetName(),
+		Size:        f.GetSize(),
+		BirthTime:   f.GetBirthTime(),
+		Fingerprint: f.GetFingerprint(),
 	}
 	if f.GetModifyTime() != nil {
 		out.ModifyTime = f.GetModifyTime().AsTime()

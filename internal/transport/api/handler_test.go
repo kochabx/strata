@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
+	"github.com/kochabx/strata/internal/transport/mcp"
 )
 
 type fileListOverride struct {
@@ -185,5 +187,44 @@ func TestHTTPReadUsesConfiguredQueryDeadline(t *testing.T) {
 	response := do(handler, http.MethodGet, "/v1/files/read?source=api&name=a.log", "", "")
 	if response.Code != http.StatusGatewayTimeout {
 		t.Fatalf("code=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestFileListWarningFieldsByTransport(t *testing.T) {
+	warning := strata.NodeWarning{MachineID: "m2", Error: "directory unreadable", IncompleteFileList: true}
+	files := &fileListOverride{list: func(context.Context, query.FilesRequest) (query.FilesResult, error) {
+		return query.FilesResult{Files: []strata.FileInfo{}, Warnings: []strata.NodeWarning{warning}}, nil
+	}}
+	handler := NewHTTPServer(Config{
+		Auth:       AuthConfig{MCPCredentials: []Credential{{Token: shortcutToken, Principal: strata.Principal{Name: "mcp"}}}},
+		MCPHandler: mcp.HTTPHandler(mcp.New(files, mcp.Options{})),
+	}, NewFileHandler(files)).Handler()
+
+	httpResponse := do(handler, http.MethodGet, "/v1/files", "", "")
+	var httpBody struct {
+		Data query.FilesResult `json:"data"`
+	}
+	if err := json.Unmarshal(httpResponse.Body.Bytes(), &httpBody); err != nil || httpResponse.Code != http.StatusOK ||
+		len(httpBody.Data.Warnings) != 1 || httpBody.Data.Warnings[0] != warning {
+		t.Fatalf("HTTP status=%d body=%s err=%v", httpResponse.Code, httpResponse.Body, err)
+	}
+
+	mcpResponse := doMCP(handler, "Bearer "+shortcutToken, "tools/call", "list_files", `,"name":"list_files","arguments":{}`)
+	var mcpBody struct {
+		Result struct {
+			StructuredContent map[string]jsontext.Value `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(mcpResponse.Body.Bytes(), &mcpBody); err != nil || mcpResponse.Code != http.StatusOK {
+		t.Fatalf("MCP status=%d body=%s err=%v", mcpResponse.Code, mcpResponse.Body, err)
+	}
+	content := mcpBody.Result.StructuredContent
+	if _, exists := content["warnings"]; exists || string(content["coverage"]) != `"partial"` {
+		t.Fatalf("unexpected MCP coverage fields: %s", mcpResponse.Body)
+	}
+	var issues []mcp.SearchIssue
+	if err := json.Unmarshal(content["issues"], &issues); err != nil || len(issues) != 1 ||
+		issues[0].Code != "file_list_incomplete" || issues[0].MachineID != warning.MachineID || issues[0].Message != warning.Error {
+		t.Fatalf("unexpected MCP issues: %+v err=%v", issues, err)
 	}
 }

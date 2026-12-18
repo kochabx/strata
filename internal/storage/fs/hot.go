@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
 	"io"
 	iofs "io/fs"
 	"iter"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
+	"golang.org/x/sys/unix"
 )
 
 // HotFile is an open local file with its size frozen at open time, so reads
@@ -46,17 +46,22 @@ func (h *HotFile) Close() error { return h.file.Close() }
 // HotFiles serves read-only access to source trees through os.Root, which
 // rejects ".." and symlinks that escape the source directory.
 type HotFiles struct {
-	sources map[string]strata.SourceConfig
-	limiter *ByteLimiter
+	sources      map[string]strata.SourceConfig
+	limiter      *ByteLimiter
+	indexes      map[string]*hotIndex
+	now          func() time.Time
+	newDiskIndex func() (*hotDiskIndex, error)
 }
 
 // NewHotFiles serves the given sources; readBytesPerSecond 0 disables limiting.
 func NewHotFiles(sources []strata.SourceConfig, readBytesPerSecond int64) *HotFiles {
 	byName := make(map[string]strata.SourceConfig, len(sources))
+	indexes := make(map[string]*hotIndex, len(sources))
 	for _, source := range sources {
 		byName[source.Name] = source
+		indexes[source.Name] = &hotIndex{}
 	}
-	return &HotFiles{sources: byName, limiter: NewByteLimiter(readBytesPerSecond)}
+	return &HotFiles{sources: byName, limiter: NewByteLimiter(readBytesPerSecond), indexes: indexes, now: time.Now, newDiskIndex: newHotDiskIndex}
 }
 
 // Sources lists served source names.
@@ -86,14 +91,26 @@ func (h *HotFiles) openRoot(source string) (*os.Root, string, error) {
 	return root, filepath.Base(config.Path), err
 }
 
-// List iterates regular files of one source (or all sources when empty).
-func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+// List iterates regular files and optionally reports the version of each
+// source snapshot before yielding its files.
+func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest, snapshot func(source, version string)) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
+		if req.Snapshot != "" {
+			source, _, valid := strata.CutFileCursor(req.After)
+			if _, found := h.sources[source]; !valid || !found || req.Source != "" && req.Source != source {
+				yield(strata.FileInfo{}, strata.ErrFileSnapshotExpired)
+				return
+			}
+		}
 		for name := range h.sources {
 			if req.Source != "" && name != req.Source {
 				continue
 			}
-			if !h.listSource(ctx, name, req, yield) {
+			if req.TrackSnapshot || req.Snapshot != "" || req.Name == "" && req.Limit > 0 {
+				if !h.indexedSource(ctx, name, req, snapshot, yield) {
+					return
+				}
+			} else if !h.listSource(ctx, name, req, yield) {
 				return
 			}
 		}
@@ -103,6 +120,10 @@ func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest) iter.
 var errStop = errors.New("stop")
 
 func (h *HotFiles) listSource(ctx context.Context, source string, req strata.LocalFilesRequest, yield func(strata.FileInfo, error) bool) bool {
+	return h.listSourceWithWalk(ctx, source, req, yield, iofs.WalkDir)
+}
+
+func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req strata.LocalFilesRequest, yield func(strata.FileInfo, error) bool, walk func(iofs.FS, string, iofs.WalkDirFunc) error) bool {
 	root, single, err := h.openRoot(source)
 	if err != nil {
 		return yield(strata.FileInfo{}, err)
@@ -116,7 +137,7 @@ func (h *HotFiles) listSource(ctx context.Context, source string, req strata.Loc
 		}
 	}()
 	emit := func(name string) bool {
-		if !strings.Contains(name, req.Contains) {
+		if (req.After != "" && strata.LocalFileCursor(source, name) <= req.After) || !strings.Contains(name, req.Contains) {
 			return true
 		}
 		if err := ctx.Err(); err != nil {
@@ -167,7 +188,7 @@ func (h *HotFiles) listSource(ctx context.Context, source string, req strata.Loc
 	if req.Name != "" {
 		return emit(req.Name)
 	}
-	err = iofs.WalkDir(root.FS(), ".", func(name string, entry iofs.DirEntry, err error) error {
+	err = walk(root.FS(), ".", func(name string, entry iofs.DirEntry, err error) error {
 		if err != nil {
 			if !yield(strata.FileInfo{}, err) {
 				return errStop
@@ -255,4 +276,38 @@ func waitBytes(ctx context.Context, limiter *ByteLimiter, n int) error {
 		n -= step
 	}
 	return nil
+}
+
+// SnapshotFingerprint samples an open sandboxed file only if its listing
+// metadata still describes the same snapshot. Uncertain files remain visible.
+func (h *HotFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) string {
+	file, err := h.Open(ctx, f.Source, f.Name)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	var raw unix.Statx_t
+	stat := func() (*FileStat, error) {
+		err := unix.Statx(int(file.file.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &raw)
+		return fileStatFromStatx(raw), err
+	}
+	before, err := stat()
+	if err != nil || before.Size != f.Size || before.BirthTime != f.BirthTime || raw.Mtime.Sec != f.ModifyTime.Unix() || raw.Mtime.Nsec != uint32(f.ModifyTime.Nanosecond()) {
+		return ""
+	}
+	initial := raw
+	sourcePath := h.sources[f.Source].Path
+	if info, err := os.Stat(sourcePath); err == nil && info.IsDir() {
+		sourcePath = filepath.Join(sourcePath, filepath.FromSlash(f.Name))
+	}
+	sample := io.NewSectionReader(file, 0, f.Size)
+	fingerprint, err := fingerprintReader(sample, sourcePath, before)
+	if err != nil {
+		return ""
+	}
+	after, err := stat()
+	if err != nil || before.Size != after.Size || initial.Ctime != raw.Ctime || initial.Mtime != raw.Mtime {
+		return ""
+	}
+	return fingerprint
 }

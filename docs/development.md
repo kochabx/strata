@@ -45,7 +45,7 @@ grpcurl -plaintext -H "authorization: Bearer $CLUSTER_TOKEN" \
 STRATA_TEST_POSTGRES_DSN='host=localhost port=5432 user=postgres password=... dbname=strata_test sslmode=disable' go test -race ./...
 ```
 
-可使用 `go test -race ./...` 执行 race 检查。运行完整 PostgreSQL / S3 集成测试（含 race）使用 `make test-integration`，该命令通过 Docker 启动隔离服务并在结束后清理；详见[集成测试说明](operations.md#本地集成验证)。
+可使用 `go test -race ./...` 执行 race 检查。运行完整 PostgreSQL / S3 集成测试（含 race）使用 `make test-integration`，该命令通过 Docker 启动隔离服务并在结束后清理。
 
 ```text
 cmd/                         CLI 命令树：服务（run / agent / server / mcp）、文件（push / pull / ls / search / cat）、系统（check / storage / admin）
@@ -122,3 +122,92 @@ PostgreSQL 集成测试另覆盖两次统计查询之间数据变化的即时可
 `PreparedArchive.Source` 必须是处理阶段持有的源文件句柄，上传和回收不会因句柄缺失而重新按路径打开文件；未完成处理的输入直接返回错误。句柄及文件锁始终由 `PreparedArchive.Close` 统一释放。
 
 业务层共享类型放在 `internal/strata`。PostgreSQL 适配器依赖领域模型，接口实现断言由 `internal/app` 检查。恢复流程持有 `os.Root` 沙箱，通过注入的文件系统容量读取器检查临时空间。
+
+## 查询与归档性能基准
+
+以下为 Linux amd64、i9-12900K 的本地结果。各场景取三次运行的中位数，MB 使用十进制。
+
+| 场景 | 耗时，优化前 → 优化后 | 分配量，优化前 → 优化后 |
+| --- | --- | --- |
+| Agent 冷分页，10.5 万文件，首 512 条 | 283.58 → 161.77 ms | 113.99 → 74.21 MB/op |
+| gRPC 文件查询，8 个 Agent | 0.676 → 0.655 ms | 250.34 → 241.96 kB/op |
+| gRPC 文件查询，32 个 Agent | 1.734 → 1.596 ms | 669.97 → 653.49 kB/op |
+| 归档压缩，64 个 8 KiB 日志 | 51.01 → 2.92 ms | 315.43 → 4.14 MB/op |
+| 归档压缩，8 个 1 MiB 日志 | 16.34 → 5.97 ms | 173.19 → 31.49 MB/op |
+
+表中的 Agent 冷分页数据来自单次遍历优化。超容量目录的后续方案见下节。集群查询使用固定数量的 worker，按节点顺序合并结果。环回测试每节点返回一条记录，gRPC 缓冲是主要分配来源。压缩测试使用重复日志，测量本地归档管道，将上传输出写入丢弃流。CPU profile 中内存清零采样占比约从 32% 降到 21%。分配量为累计值，池中保留的内存由 Go GC 管理。
+
+PostgreSQL 的 20 万条归档样本中，深分页返回 101 条。复合游标比较把定位条件移入现有索引的 `Index Cond`。执行时间中位数从 32.042 ms 降到 0.056 ms，执行阶段访问的缓冲页从 5,695 降到 7。生产结果取决于数据分布、缓存与网络。
+
+```bash
+go test ./internal/storage/fs -run '^$' -bench 'BenchmarkAgentFiles/over-capacity' -benchmem -benchtime=3x -count=3
+go test ./internal/cluster -run '^$' -bench BenchmarkMultiNodeFiles -benchmem -benchtime=400ms -count=3 -cpuprofile=/tmp/strata-cluster.cpu -memprofile=/tmp/strata-cluster.mem
+go test ./internal/ingest -run '^$' -bench 'BenchmarkArchivePipeline/.*/compressed=true' -benchmem -benchtime=400ms -count=3 -cpuprofile=/tmp/strata-archive.cpu -memprofile=/tmp/strata-archive.mem
+```
+
+在隔离的 PostgreSQL 上设置 `STRATA_TEST_POSTGRES_DSN`，运行 `go test ./internal/storage/postgres -run '^TestArchiveCursorPlan$' -v` 查看两份 `EXPLAIN (ANALYZE, BUFFERS)`。
+
+
+### 超容量目录连续分页
+
+10.5 万个文件，每页 512 条。一次运行从冷启动翻到末页，共读 206 页。三次运行的中位数如下。
+
+| 指标 | 逐页扫描 | 磁盘索引 |
+| --- | ---: | ---: |
+| 整轮耗时 | 23.657 s | 0.245 s |
+| 整轮累计堆分配 | 8,805.55 MB | 117.25 MB |
+| 整轮分配次数 | 124,600,789 | 773,159 |
+| 快照占用磁盘 | 0 MB | 6.41 MB |
+
+构建时分批读取目录项，每个排序批次最多保留 10 万条记录及 16 MiB 文件名。超限时写入匿名临时文件，后续分页通过二分定位各个排序段并归并结果。每来源的磁盘预算为 512 MiB。临时文件无法创建、写入失败或超过预算时，回退到完整扫描。磁盘快照自创建保留两分钟，继续翻页会延长空闲期限。期间各请求共用快照，新文件在下次刷新后出现。活跃目录仍可能在扫描过程中变化。
+
+```bash
+go test ./internal/storage/fs -run '^$' -bench 'BenchmarkAgentFiles/over-capacity/continuous-pages$' -benchmem -benchtime=1x -count=3
+```
+
+#### 百万文件单层目录
+
+Linux amd64、i9-12900K，单层目录包含 100 万个不同的空文件。每个读者从冷启动开始完整读取 1,954 页，每页最多 512 条。每种并发度使用独立进程运行一次，逐条检查文件名与预期序号。
+
+| 并发读者 | 全部读者完成用时 | 进程峰值 RSS | 临时索引峰值占用 |
+| ---: | ---: | ---: | ---: |
+| 1 | 2.796 s | 35.40 MiB | 52.45 MiB |
+| 4 | 3.335 s | 35.68 MiB | 52.45 MiB |
+| 8 | 5.713 s | 35.64 MiB | 52.45 MiB |
+
+RSS 由 GNU `time` 记录，文件系统缓存不计入进程 RSS。索引占用每 10 ms 从 `/proc/self/fd` 开放文件的已分配块采样，同一 inode 仅计一次。测试目录与索引分别位于工作区文件系统和 `/tmp` tmpfs。复现时先在独立进程中创建 `log-0000000.log` 至 `log-0999999.log`，再运行：
+
+```bash
+go test -c -o /tmp/strata-flat.test ./internal/storage/fs
+STRATA_BENCH_FLAT_DIR=/path/to/flat STRATA_BENCH_READERS=8 \
+  /usr/bin/time -f 'peak_RSS_KiB=%M' /tmp/strata-flat.test \
+  -test.run='^$' -test.bench='^BenchmarkFlatMillionPages$' -test.benchtime=1x -test.benchmem
+```
+
+快照有效期间，增删文件不会改变现有页序。在线文件游标携带续页位置所属来源的快照版本。查询结果按 Agent 和来源共享版本，单条文件记录无需保留版本字段。版本过期、Agent 重启或快照被替换时，续页请求会明确要求去掉游标并从首页重查，以便读取变更后的文件集合。过期时关闭快照的所有者描述符，已借出的读者可继续读至当前请求完成。
+
+`TestHotDiskSnapshotExhaustsScratchFilesystem` 在隔离的 16 KiB tmpfs 上验证第一段写入成功、随后收到 `ENOSPC`。失败快照不发布，回退扫描交付全部候选，临时文件与已占用块均被释放。这个测试仅在 `STRATA_TEST_FULL_INDEX_DIR` 指向专用的空小文件系统时运行。
+
+#### 真实查询游标的百万文件对照
+
+`BenchmarkFlatMillionQueryPages` 使用同一个百万文件目录和 512 条页容量。每个读者通过 `Router.Files` 发起查询，并把服务返回的 `NextCursor` 原样交给下一页请求。查询基准走单机路径。Agent 重启用独立的真实 gRPC 进程测试。
+
+基线从隔离的源码副本还原快照绑定前的查询实现，两个版本编译同一份基准代码。各并发度交替运行前后版本三次，每次启动独立进程并从冷快照开始。表中使用各项的中位数。RSS 为进程峰值，磁盘为临时索引文件的峰值实际分配块，累计分配为整轮 Go 堆分配量。
+
+| 并发读者 | 整轮耗时，前 → 后 | 峰值 RSS，前 → 后 | 峰值磁盘占用，前 → 后 | 整轮累计分配，前 → 后 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.044 → 3.104 s | 36.52 → 37.05 MiB | 52.45 → 52.45 MiB | 1.286 → 1.509 GB |
+| 4 | 4.044 → 4.148 s | 35.58 → 36.25 MiB | 52.45 → 52.45 MiB | 3.816 → 4.704 GB |
+| 8 | 7.838 → 7.524 s | 37.36 → 37.17 MiB | 52.45 → 52.45 MiB | 7.202 → 8.982 GB |
+
+这组数据采于查询层改为按 Agent 和来源共享版本之前。所有读者在每轮都校验了完整文件序列。耗时差异约为 −4% 至 +3%，每组只有三次采样。累计分配增加约 17% 至 25%，各组峰值 RSS 中位数变化均小于 1 MiB。
+
+重启测试先获取首页，再关闭第一个 Agent 进程。第二个进程在同一地址监听，使用相同机器 ID 和新的实例 ID。旧游标在新 Agent 建立快照之前和之后都被拒绝，提示移除游标并从首页重查。首页重查会看到重启前的文件增删。
+
+```bash
+go test -c -o /tmp/strata-flat.test ./internal/storage/fs
+STRATA_BENCH_FLAT_DIR=/path/to/flat STRATA_BENCH_READERS=8 \
+  /usr/bin/time -f 'peak_RSS_KiB=%M' /tmp/strata-flat.test \
+  -test.run='^$' -test.bench='^BenchmarkFlatMillionQueryPages$' -test.benchtime=1x -test.benchmem
+go test -race ./internal/cluster -run '^TestFileCursorRejectsRestartedAgent$' -count=1
+```

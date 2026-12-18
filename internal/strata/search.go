@@ -98,10 +98,34 @@ type ReadResult struct {
 
 // LocalFilesRequest filters an agent's local file listing.
 type LocalFilesRequest struct {
-	TimeRange TimeRange
-	Source    string `json:"source,omitzero"`
-	Name      string `json:"name,omitzero"`
-	Contains  string `json:"contains,omitzero"`
+	IncludeFingerprint bool
+	TrackSnapshot      bool   // use a stable listing even when no page limit was supplied
+	Snapshot           string // expected version of the source named by After
+	AfterMachine       string // server-side lower bound for Agent fan-out
+	After              string // exclusive source and name key on AfterMachine
+	Limit              int
+	TimeRange          TimeRange
+	Source             string `json:"source,omitzero"`
+	Name               string `json:"name,omitzero"`
+	Contains           string `json:"contains,omitzero"`
+}
+
+// LocalFileListing is the result from one Agent. Versions are keyed by source.
+type LocalFileListing struct {
+	Files     []FileInfo
+	Snapshots map[string]string
+}
+
+// NodeFileListing combines Agent results. Snapshot versions are scoped to
+// each machine and source, independently of the number of files returned.
+type NodeFileListing struct {
+	Files     []FileInfo
+	Snapshots map[string]map[string]string
+	Warnings  []NodeWarning
+}
+
+func (r NodeFileListing) SnapshotOf(f FileInfo) string {
+	return r.Snapshots[f.MachineID][f.Source]
 }
 
 // NodeWarning reports a node that did not answer; results from other nodes

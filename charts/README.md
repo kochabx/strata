@@ -7,7 +7,7 @@
 ## Hybrid 模式安装
 
 1. 创建数据库和桶，使用与部署相同的数据库配置执行 `strata -c config.local.yaml admin migrate`，其中 `config.local.yaml` 使用 `mode: hybrid` 和相同数据库。
-2. 从 [Hybrid Secret 示例](../examples/kubernetes/secret.yaml) 复制 Secret，填写凭证和令牌后创建到目标命名空间。所有 Agent / Server 共用 `CLUSTER_TOKEN`（至少 32 字符）。
+2. 从 [Hybrid Secret 示例](../examples/kubernetes/secret.example.yaml) 复制 Secret，填写凭证和令牌后创建到目标命名空间。所有 Agent / Server 共用 `CLUSTER_TOKEN`（至少 32 字符）。
 3. 创建自己的 `values.local.yaml`，覆盖数据库地址、S3 区域、来源路径和镜像版本：
 
 ```yaml
@@ -45,7 +45,7 @@ kubectl -n strata port-forward svc/strata 8080:8080
 
 ## Online 模式安装
 
-Online 模式通过 Agent 查询在线文件，无需 PostgreSQL、S3 或数据库迁移。复制 [Online Secret 示例](../examples/kubernetes/secret.online.example.yaml)，分别填入至少 32 字符的 `CLUSTER_TOKEN` 和 `API_TOKEN`。保存为 `secret.online.local.yaml`，并应用到与 Chart 相同的命名空间。
+Online 模式通过 Agent 查询在线文件，无需 PostgreSQL、S3 或数据库迁移。从 [Secret 模板](../examples/kubernetes/secret.example.yaml) 复制 `CLUSTER_TOKEN` 和 `API_TOKEN` 两项，分别填入至少 32 字符的令牌。保存为 `secret.online.local.yaml`，并应用到与 Chart 相同的命名空间。
 
 ```yaml
 # values.online.yaml

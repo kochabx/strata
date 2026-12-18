@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -28,7 +29,7 @@ type HotFile interface {
 
 // HotStore reads local source trees inside their sandbox.
 type HotStore interface {
-	List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error]
+	List(ctx context.Context, req strata.LocalFilesRequest, snapshot func(source, version string)) iter.Seq2[strata.FileInfo, error]
 	Open(ctx context.Context, source, name string) (HotFile, error)
 	Sources() []string
 }
@@ -38,7 +39,7 @@ const (
 	defaultScanBytes   = 256 << 20
 	defaultScanTimeout = 30 * time.Second
 	maxLocalFiles      = 10000
-	maxReadLines       = 1000
+	MaxReadLines       = 1000
 
 	defaultSearchConcurrency = 4
 )
@@ -158,13 +159,24 @@ func (l *Local) matcher(m content.Matcher) (*content.Query, error) {
 }
 
 // Files lists local files sorted by source and name.
-func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) ([]strata.FileInfo, error) {
+func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
 	files := []strata.FileInfo{}
+	var page localFileHeap
 	var incomplete error
-	for file, err := range l.store.List(ctx, req) {
+	var snapshots map[string]string
+	recordSnapshot := func(source, version string) {
+		if snapshots == nil {
+			snapshots = make(map[string]string)
+		}
+		snapshots[source] = version
+	}
+	for file, err := range l.store.List(ctx, req, recordSnapshot) {
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return strata.LocalFileListing{}, ctx.Err()
+			}
+			if errors.Is(err, strata.ErrFileSnapshotExpired) {
+				return strata.LocalFileListing{}, err
 			}
 			incomplete = fmt.Errorf("%w: one or more paths could not be listed", strata.ErrIncompleteFileList)
 			continue
@@ -172,17 +184,39 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) ([]stra
 		if req.Name != "" && file.Name != req.Name || req.Contains != "" && !strings.Contains(file.Name, req.Contains) {
 			continue
 		}
-		if len(files) == maxLocalFiles {
+		if req.Limit == 0 && len(files) == maxLocalFiles {
 			incomplete = fmt.Errorf("%w: file limit reached", strata.ErrIncompleteFileList)
 			break
 		}
 		file.MachineID, file.Location = l.machineID, strata.LocationLocal
-		files = append(files, file)
+		if strata.LocalFileCursor(file.Source, file.Name) <= req.After {
+			continue
+		}
+		if req.Limit <= 0 || len(files) < req.Limit {
+			files = append(files, file)
+			continue
+		}
+		// Indexed listings already yield at most one page. Initialize a heap
+		// only when a streaming fallback actually exceeds the page size.
+		if page == nil {
+			page = localFileHeap(files)
+			heap.Init(&page)
+		}
+		page.keep(file)
 	}
-	slices.SortFunc(files, func(a, b strata.FileInfo) int {
-		return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.Name, b.Name))
-	})
-	return files, incomplete
+	if !slices.IsSortedFunc(files, compareLocalFiles) {
+		slices.SortFunc(files, compareLocalFiles)
+	}
+	if req.IncludeFingerprint {
+		if store, ok := l.store.(interface {
+			SnapshotFingerprint(context.Context, strata.FileInfo) string
+		}); ok {
+			for i := range files {
+				files[i].Fingerprint = store.SnapshotFingerprint(ctx, files[i])
+			}
+		}
+	}
+	return strata.LocalFileListing{Files: files, Snapshots: snapshots}, incomplete
 }
 
 // Scan scans one bounded slice of a local file starting at req.Start.
@@ -253,12 +287,12 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 
 func readLines(ctx context.Context, reader *content.Reader, from int64, count, tail int) ([]strata.TextLine, error) {
 	if tail > 0 {
-		return reader.Tail(ctx, min(tail, maxReadLines))
+		return reader.Tail(ctx, min(tail, MaxReadLines))
 	}
 	if count <= 0 {
 		count = 100
 	}
-	return reader.ReadLines(ctx, from, min(count, maxReadLines))
+	return reader.ReadLines(ctx, from, min(count, MaxReadLines))
 }
 
 // redactLines applies both stages: a read returns text for display only.
@@ -297,15 +331,35 @@ func (n *LocalNodes) Files(
 	ctx context.Context,
 	machineID string,
 	req strata.LocalFilesRequest,
-) ([]strata.FileInfo, []strata.NodeWarning, error) {
+) (strata.NodeFileListing, error) {
 	if n.check(machineID, req.Source) != nil {
-		return []strata.FileInfo{}, nil, nil
+		if req.Snapshot != "" {
+			return strata.NodeFileListing{}, strata.ErrFileSnapshotExpired
+		}
+		return strata.NodeFileListing{}, nil
 	}
-	files, err := n.local.Files(ctx, req)
+	if n.lease.MachineID < req.AfterMachine {
+		return strata.NodeFileListing{}, nil
+	}
+	if n.lease.MachineID != req.AfterMachine {
+		if req.Snapshot != "" {
+			return strata.NodeFileListing{}, strata.ErrFileSnapshotExpired
+		}
+		req.After = ""
+	}
+	if req.Limit == 0 {
+		req.Limit = -1 // Standalone queries have no RPC response limit.
+	}
+	page, err := n.local.Files(ctx, req)
+	result := strata.NodeFileListing{Files: page.Files}
+	if len(page.Snapshots) > 0 {
+		result.Snapshots = map[string]map[string]string{n.lease.MachineID: page.Snapshots}
+	}
 	if errors.Is(err, strata.ErrIncompleteFileList) {
-		return files, []strata.NodeWarning{{MachineID: n.lease.MachineID, Error: err.Error(), IncompleteFileList: true}}, nil
+		result.Warnings = []strata.NodeWarning{{MachineID: n.lease.MachineID, Error: err.Error(), IncompleteFileList: true}}
+		return result, nil
 	}
-	return files, nil, err
+	return result, err
 }
 
 func (n *LocalNodes) Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error) {

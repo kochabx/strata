@@ -77,6 +77,10 @@ export ARCHIVE_TIMEOUT=2h
 
 未知字段检查针对配置文件；环境变量仍仅覆盖当前命令使用的已知字段。来源数组中的默认值在加载后统一补齐，不覆盖显式 `0`、`false`，或 zstd 级别 `0`。
 
+### 查询脱敏
+
+在 `query.redact` 设置 `enabled: true` 并配置至少一条规则。内置规则包括 `bearer`、`kv_secret`、`aws_key`、`private_key`。自定义规则用 `name` 和 RE2 `pattern`，可按 `sources` 限定范围，再选择 `replacement` 或 `keepPrefix`、`keepSuffix`。脱敏影响查询输出，归档保留原始内容。仅对允许匹配原值的规则开启 `searchable`。
+
 ### 字节大小
 
 所有字节字段（`*Bytes`、`*BytesPerSecond`、`frameSize`、`maxBytes`）既可写整数，也可写带单位的字符串，配置文件、环境变量和默认值均适用：`1048576`、`512KiB`、`256MiB`、`1GiB`。`KiB`/`MiB`/`GiB`/`TiB`（也可写 `Ki`、`K` 等）按 1024 进位，`KB`/`MB`/`GB`/`TB` 按 1000 进位，单位不区分大小写，只接受整数。
@@ -131,99 +135,6 @@ archive:
 
 两个限速器在同一实例内由上传文件共享，不提供跨实例总限速；`0` 表示不限速。`archive.timeout` 从单文件开始压缩上传时计时，包含限速等待，`0` 表示不限制。若限速下所需时间超过超时，会中止本次上传；当前没有整文件自动重试或断点续传。`run` 的后续扫描会重新处理仍满足条件的源文件，手动 `push` 需重新执行。
 
-## 配置示例
-
-[本地运行示例](../examples/local/README.md)包含可直接加载的纯在线、Agent/Server 与混合模式配置，以及端到端验证步骤。
-
-### 脱敏与来源限制
-
-下面为 `api` 来源屏蔽内置密钥，并将手机号显示为 `138****5678`。只有自定义手机号规则允许用完整原值进行字面检索。
-
-```yaml
-query:
-  redact:
-    enabled: true
-    builtins: [bearer, kv_secret, aws_key, private_key]
-    rules:
-      - name: phone
-        pattern: '1[3-9]\d{9}'
-        sources: [api]
-        keepPrefix: 3
-        keepSuffix: 4
-        searchable: true
-```
-
-`sources` 为空时规则覆盖所有来源。前后保留长度也可应用于正则的 `(?P<value>...)` 分组。若改为整段替换，使用 `replacement`，默认 `[REDACTED]`，支持 `${1}` 引用分组。结果脱敏不修改归档对象和恢复文件。正则只匹配脱敏后的文本，`searchable` 不改变这条规则。
-
-### 仅做本地预览
-
-保存为 `preview.yaml`，将 `path` 改为实际存在的目录。预览不需要数据库或 S3 配置：
-
-```yaml
-sources:
-  - name: logs
-    path: /var/log/myapp
-    match:
-      include:
-        - '\.log$'
-    compression: 3
-log:
-  level: info
-```
-
-```bash
-strata -c preview.yaml push --dry-run -o json
-```
-
-### 兼容 S3 的存储服务
-
-以下片段合并进主配置文件；桶需提前创建：
-
-```yaml
-storage:
-  s3:
-    endpoint: http://localhost:9000
-    region: us-east-1
-    bucket: strata-logs
-    pathStyle: true
-    storageClass: STANDARD
-    accessKey: '${S3_ACCESS_KEY}'
-    secretKey: '${S3_SECRET_KEY}'
-```
-
-```bash
-export S3_ACCESS_KEY='replace-me'
-export S3_SECRET_KEY='replace-me'
-strata -c config.local.yaml storage check
-```
-
-### 恢复到指定目录并保留已有文件
-
-```yaml
-restore:
-  mode: latest
-  decompress: true
-  existing: skip
-  output: /data/restored
-  workers: 4
-  timeout: 2h
-  minFreeBytes: 1GiB
-  durable: true
-  maxTempBytes: 10GiB # 单次恢复临时文件上限；0 不限制
-```
-
-```bash
-strata -c config.local.yaml pull --source logs --range 7d
-```
-
-该配置在下载前跳过已有目标，并在提交时再次检查；`durable` 同步文件与目录，适用于需要持久化确认的恢复操作。
-
-### zstd 的流式处理与内存
-
-启用压缩时，文件通过 `io.Reader → zstd → io.Pipe → S3` 流式上传，不读取完整文件到内存。编码器和压缩输出缓冲按实际压缩级别复用，每次复用重置独立帧和错误状态；每个编码器单并发、使用 1 MiB 窗口；文件级并发由 `archive.workers.upload` 控制。恢复同样流式解压，解码器单并发、限制窗口为 8 MiB，并设置 64 MiB 解码内存选项；这些选项不是整个进程的总内存上限。
-
-对象 key 自动添加 `.zst`；数据库使用 `object_compressed` 布尔字段，HTTP 对象和预览使用 `compressed`，S3 用户元数据使用字符串 `compressed=true/false`。恢复依据保存的布尔字段解压，不根据文件名猜测。程序只支持本项目生成的 zstd 压缩对象，不提供旧 gzip 解码或旧数据库结构转换。
-
 ## 归档任务串行执行
 
 同一归档服务实例的定时归档、磁盘压力归档和手动归档共用一个执行槽。调用方等到可执行时创建 Job，并同步等待归档和最终审计写入完成。任务内部仍按 `archive.workers` 并发处理与上传文件。
@@ -239,3 +150,163 @@ strata -c config.local.yaml pull --source logs --range 7d
 各实例每 15 秒直接查询数据库统计，查询结果保留在 Pod 本地供指标抓取使用。读取失败会沿用本实例上次成功值并标记采集失败；通过 `strata_runtime_database_collection_success` 和 `strata_runtime_database_last_success_timestamp_seconds` 判断采集状态与数据是否陈旧。分批审计清理见[维护说明](operations.md#维护批次)。
 
 启用 `query.redact.enabled` 时至少配置一条内置或自定义规则。启用 `archive.schedule.push` 或 `archive.schedule.disk` 时，须填写五字段 cron 表达式或 `@every 1h` 等调度描述符。
+
+## 来源与路径映射
+
+来源 `name` 是全局逻辑命名空间，同一个配置文件内不能重复；多个机器可以使用相同来源名，并配置各自的本地 `path`。同一来源、同一归档名称的文件视为同一个逻辑文件（由 `store` 映射生成，默认使用来源内相对路径），各机器产生的归档都进入这个文件的版本历史。机器 ID 保留生产者信息，并用于每个生产者的归档幂等处理。
+
+每台机器的来源路径必须为绝对路径且互不重叠，`path` 可以指向普通文件或目录。目录来源递归扫描；文件来源只处理该文件，归档相对名称使用文件名。扫描仅发现普通文件（包含空文件），跳过符号链接和特殊文件；显式路径经过边界校验和内部目录别名归一化，避免同一文件重复处理。默认归档名称保留完整相对路径，可通过 `store.group` 映射，不要求文件名包含日期，也不要求第一层目录表示应用。
+
+例如启用 zstd、来源 `logs` 的目录路径为 `/data/log`，文件 `/data/log/myapp/pod/server.log` 保存为 `source=logs`、`name=myapp/pod/server.log`，对象键为 `logs/myapp/pod/<指纹>.server.log.zst`。查重使用数据库字段，不解析对象键。
+
+未配置 `display` 时，默认提取原始相对路径的第一层目录作为展示分组，根目录文件及单文件来源使用来源 `name`；未配置 `store` 时，默认从完整文件路径中去除来源 `path` 前缀。来源为 `logs`、目录路径为 `/data/log` 时，默认效果相当于：
+
+```yaml
+# 来源 name 为 logs、path 为 /data/log 时的目录默认效果；两个分组均可省略。
+display:
+  match: '^([^/]+)/'
+  group: '${1}'
+store:
+  match: '^/data/log/(.*)$'
+  group: '${1}'
+```
+
+存储、查询、恢复和合并统一使用 `store.group` 生成的归档名称。默认映射去除 `path` 前缀后保留其下目录结构；单文件来源保留文件名，因此默认效果与未引入 `store` 时一致。显式配置的展示或存储规则保持不变。
+
+`display.group` 单独配置时为固定分组；搭配 `display.match` 时，正则匹配来源内完整相对路径（分隔符 `/`），`group` 使用 `$1`、`$2` 或 `${1}` 替换捕获组。例如 `match: '^([^/]+)/([^/]+)/'` 配合 `group: '${1}_${2}'`，将 `nginx/prod/access.log` 分组为 `nginx_prod`。只取第一个匹配的捕获结果，不拼接未匹配的路径部分。
+
+展示规则的正则未匹配或替换结果为空时，分组回退到来源名。`display.match` 必须搭配非空 `group`，非法正则会在加载时拒绝。`display.group` 和 `store.group` 中的数字捕获组不参与环境变量展开；两个字段仍支持 `${ENV_VAR}`，其他字段保持标准 `os.ExpandEnv` 行为。展示分组在归档时保存，不改变相对路径、对象键或恢复路径，也不重写历史记录。
+
+## 默认路径映射示例
+
+对于文件 `/data/log/crm/crm-123/request/app.log`，来源名为 `logs`，省略 `display` 和 `store` 并启用 zstd 时：
+
+| `sources[].path` | 展示分组 | 归档名称（查询使用） | 对象 key |
+| --- | --- | --- | --- |
+| `/data/log` | `crm` | `crm/crm-123/request/app.log` | `logs/crm/crm-123/request/<指纹>.app.log.zst` |
+| `/data/log/crm` | `crm-123` | `crm-123/request/app.log` | `logs/crm-123/request/<指纹>.app.log.zst` |
+| `/data/log/crm/crm-123/request/app.log` | `logs` | `app.log` | `logs/<指纹>.app.log.zst` |
+
+恢复路径为 `<output>/<来源名>/<归档名称>`，自动解压后不保留程序添加的指纹和 `.zst` 后缀。未启用压缩时，对象 key 不添加 `.zst`。自定义 `store` 时，表中的归档名称及其派生路径随映射结果变化，展示分组仍按原始相对路径计算。
+
+### 展示分组示例
+
+用 `display.group: backups` 设置固定分组，或用 `display.match: '^([^/]+)/([^/]+)/'` 配合 `display.group: '${1}_${2}'` 将 `nginx/prod/access.log` 映射到 `nginx_prod`。上传筛选由来源的 `match.include` 和 `match.exclude` 控制。
+
+# 固定分组
+display:
+  group: backups
+```
+
+```yaml
+# 第一层目录：demo/app.log → demo；根目录 app.log → 来源名
+display:
+  match: '^([^/]+)/'
+  group: '$1'
+```
+
+```yaml
+# 前两层目录：nginx/prod/access.log → nginx_prod
+display:
+  match: '^([^/]+)/([^/]+)/'
+  group: '${1}_${2}'
+```
+
+`display.match` 用于提取展示分组；同级 `match.include/exclude` 用于决定文件是否上传，二者互不替代。`sources[].path` 支持绝对目录路径或单个普通文件路径。例如只归档 `/root/test/app.log`：
+
+```yaml
+sources:
+  - name: logs
+    path: /root/test/app.log
+```
+
+此时归档名称为 `app.log`，对象键为 `logs/<指纹>.app.log[.zst]`；包含、排除和展示正则均匹配该文件名，恢复到 `<output>/logs/app.log`。目录来源仍保留完整相对路径。
+
+### 存储路径与归档分组
+
+`store` 与 `display` 独立配置。`store.match` 匹配完整的原始文件路径（绝对路径），`store.group` 生成用于存储、查询、恢复和合并的完整相对名称，包含文件名。单文件来源同样匹配完整文件路径。
+
+```yaml
+sources:
+  - name: logs
+    path: /data/log
+    display:
+      match: '^([^/]+)/'
+      group: '$1'
+    store:
+      match: '^/data/log/([^/]+)/([^/]+)/(.*)$'
+      group: '${2}/${1}/${3}'
+    compression: 3
+```
+
+文件 `/data/log/crm/pod/app.log` 的展示分组为 `crm`，归档名称为 `pod/crm/app.log`，对象键为 `logs/pod/crm/<指纹>.app.log.zst`。查询使用 `--file pod/crm/app.log`，恢复到 `<output>/logs/pod/crm/app.log`。文件指纹仍通过原始文件采样生成，不受名称映射影响；指纹和压缩后缀由程序添加，不写入模板。
+
+对于 `path: /data/log`，只去掉其中第一层目录可以使用 `match: '^/data/log/[^/]+/(.*)$'`、`group: '$1'`。自定义规则不会先裁剪 `path`：例如扫描 `/data/log/crm`，仍可用 `match: '^/data/log/(.*)$'` 保留 `crm` 这一层。仅设置 `store.group` 时使用固定归档名称；省略 `store` 时应用默认映射，自定义正则未匹配时回退到原始相对路径。映射结果必须是非空、安全的相对文件路径，不允许绝对路径、反斜杠或 `..` 路径段。
+
+不同原始文件映射到相同的来源和归档名称时，共享同一版本历史：`latest` 选择最大已提交 ID，`merge` 按现有版本顺序合并。包含/排除规则和 `display` 始终基于原始相对路径；回收操作仍针对原始本地文件，并验证映射名称及指纹。
+
+来源文件或目录统一通过 `sources[].path` 配置。
+
+### 多来源与预览
+
+各来源独立配置筛选、压缩与回收。手动 `push` 跳过 `ready.minAge` 和 `ready.minIdle`，定时扫描检查两项，磁盘压力扫描检查 `minIdle` 并按批次选择文件。排除文件的到期回收独立于上传年龄条件。
+
+用 `strata push --source backups --dry-run -o json` 核对匹配、归档名称、采样指纹、候选对象键与回收条件。预览仅读取本地状态，正式执行会重新验证源文件与远端对象。显式路径必须属于配置中的来源，重叠输入路径会合并。
+
+## 文件筛选规则
+
+保留 `match` 分组，使用 Go 正则表达式匹配来源内的原始相对路径。路径分隔符为 `/`，单文件来源匹配文件名；`store` 映射不会改变筛选输入。
+
+```yaml
+sources:
+  - name: logs
+    path: /root/test
+    match:
+      include: []
+      exclude: []
+```
+
+两个列表为空表示不限制文件名，也可省略整个 `match`。不默认排除 `.zst`：它可能就是需要归档的源文件，且程序不会在来源目录生成压缩产物。
+
+只上传 `.log`、排除调试日志的示例：
+
+```yaml
+sources:
+  - name: logs
+    path: /root/test
+    match:
+      include:
+        - '\.log$'
+      exclude:
+        - '(^|/)debug\.log$'
+```
+
+命中任意排除规则即不上传，排除优先于包含；包含列表非空时，至少命中一条包含规则才上传。这些规则是正则，不支持将 `*.log` 当作 glob 通配符使用。排除文件的本地清理由 `retention.excludedMaxAge` 独立控制，默认 `0` 保留。
+
+`match` 决定文件是否参与归档；`display.match` 提取展示分组；`store.match` 映射归档名称，三者职责独立。
+
+## 来源默认值与显式关闭
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ready.minAge` | `1h` | 定时扫描要求的最小文件年龄；`0` 关闭此年龄限制 |
+| `ready.minIdle` | `24h` | 自动扫描要求的最小未修改时长；`0` 关闭此限制 |
+| `compression` | `0` | `0` 上传原始内容，`1–22` 指定 zstd 压缩等级 |
+| `retention.archivedAction` | `retain` | 保留本地已归档文件 |
+| `retention.excludedMaxAge` | `0` | 保留被排除文件 |
+
+例如，关闭自动扫描的年龄限制，同时启用 zstd：
+
+```yaml
+sources:
+  - name: logs
+    path: /root/test
+    ready:
+      minAge: 0
+      minIdle: 0
+    compression: 3
+```
+
+显式 `0` 不会被默认值覆盖。手动 `push` 及其预览始终跳过这两个年龄条件。
+
+完整配置见[本地示例](../examples/local/README.md)。

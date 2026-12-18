@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"slices"
 	"time"
 
@@ -50,7 +51,7 @@ func ServeStdio(ctx context.Context, server *mcpsdk.Server) error {
 const searchUseCases = "Search Strata-managed logs to investigate incidents, look up a request ID or trace ID, find errors or timeouts, or retrieve surrounding log lines. "
 
 const searchUsage = "Supply one body matcher. Use text for a case-sensitive substring or regex for per-line RE2, including (?i) for case-insensitive matching. " +
-	"Use before_lines and after_lines for context. With has_more, pass cursor with the same search arguments. " +
+	"Use before_lines and after_lines for context. When cursor is non-null, pass it with the same search arguments. " +
 	"Zero matching lines do not establish that a file is absent. Searchable masked fields can be matched with their full original value using text. Returned lines show the masked value."
 
 // serverInstructions is returned by server/discover.
@@ -58,7 +59,7 @@ const serverInstructions = `Choose the tool by intent: list_files finds files, r
 
 - Respect source permissions. Use strata://sources when available to discover accessible sources and nodes.
 - Use dates from the request or filename to select the time window. For broad searches, cover the available live and archived logs.
-- Qualify empty results when warnings, issues or unread pages limit coverage. Cold archives may require operator thawing.
+- Coverage complete means no gaps have been found through the current page. Coverage partial means a gap was found on this or an earlier page. Follow any non-null cursor for more results. Report no matches only after all pages returned zero matches and the final coverage is complete. Cold archives may require operator thawing.
 - Server policy may redact log contents.`
 
 func New(reader Reader, opts Options) *mcpsdk.Server {
@@ -81,17 +82,19 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 			searchUsage,
 		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
 	}
+	schema, err := jsonschema.For[searchArgs](nil)
+	if err != nil {
+		panic(err)
+	}
+	schema.Properties["max_matches"].Description = fmt.Sprintf(
+		"Matches returned per call across all files, 1 to %d, defaults to %d. Output size is limited to %d bytes. A non-null cursor continues the search.",
+		query.MaxMatchesLimit, query.DefaultMaxMatches, opts.MaxResultBytes,
+	)
+	searchTool.InputSchema = schema
 	if opts.OnlineOnly {
-		// Keep the archival schema's required time bound and expose it as
-		// optional on the online-only server.
-		schema, err := jsonschema.For[searchArgs](nil)
-		if err != nil {
-			panic(err)
-		}
 		schema.Required = slices.DeleteFunc(schema.Required, func(field string) bool { return field == "since" })
 		schema.Properties["since"].Description = "Optional start of the search window, as a lookback such as 24h or an RFC 3339 timestamp."
 		schema.Properties["scope"].Description = "local or all searches online files."
-		searchTool.InputSchema = schema
 		searchTool.Description = searchUseCases +
 			"Searches live files. Use optional since to narrow the search to a time window. " +
 			searchUsage
@@ -111,7 +114,7 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		}
 		var page query.SearchResult
 		err = t.run(ctx, func(ctx context.Context) error {
-			page, err = reader.Search(ctx, query.SearchRequest{
+			page, err = reader.Search(strata.WithPrincipal(ctx, t.principal(req.Extra)), query.SearchRequest{
 				Scope: scope, Filter: filter, Text: args.Text, Regex: args.Regex,
 				Before: args.BeforeLines, After: args.AfterLines,
 				MaxMatches: args.MaxMatches, Cursor: token.Position,

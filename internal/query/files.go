@@ -2,6 +2,9 @@ package query
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json/v2"
 	"fmt"
 	"slices"
 
@@ -27,6 +30,9 @@ type FilesResult struct {
 
 // Files lists live files first, then archives, with one resumable cursor.
 func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, error) {
+	if err := strata.PrincipalFrom(ctx).CheckSource(req.Filter.SourceName); err != nil {
+		return FilesResult{}, err
+	}
 	scope, scopeErr := r.scope(req.Scope)
 	if scopeErr != nil {
 		return FilesResult{}, scopeErr
@@ -49,6 +55,18 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 	if c.Phase != "" && !req.Scope.Includes(c.Phase) {
 		return FilesResult{}, fmt.Errorf("%w: cursor belongs to a different scope", strata.ErrInvalidInput)
 	}
+	binding := filesBinding(req)
+	if c.Query != "" {
+		if c.Query != binding {
+			return FilesResult{}, fmt.Errorf("%w: cursor belongs to a different file listing", strata.ErrInvalidInput)
+		}
+		req.Filter.TimeRange = strata.TimeRange{Start: c.Start, End: c.End}
+	}
+	encodePage := func(next cursor) string {
+		next.Query = binding
+		next.Start, next.End = req.Filter.TimeRange.Start, req.Filter.TimeRange.End
+		return next.encode()
+	}
 	if c.Phase == "" {
 		c.Phase = r.startPhase(req.Scope, req.Filter)
 	}
@@ -57,21 +75,24 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 		if r.deps.Nodes == nil {
 			return result, fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
 		}
-		files, warnings, err := r.localFiles(ctx, req.Filter)
+		nodeLimit := 0
+		if !req.Scope.Includes(strata.LocationArchived) || !r.ArchivesEnabled() {
+			nodeLimit = limit + 1
+		}
+		listing, err := r.localFiles(ctx, req.Filter, req.Scope, c.After, c.Snapshot, nodeLimit)
 		if err != nil {
 			return result, err
 		}
-		result.Warnings = warnings
-		for batch := range slices.Chunk(files[skipLocal(files, c):], max(limit*2, 64)) {
-			sizes := r.latestSizes(ctx, req.Scope, batch, &result.Warnings)
+		result.Warnings = listing.Warnings
+		for batch := range slices.Chunk(listing.Files[skipLocal(listing.Files, c):], max(limit*2, 64)) {
+			copies := r.archivedCopies(ctx, req.Scope, req.Filter, batch, &result.Warnings)
 			for _, f := range batch {
 				if len(result.Files) == limit {
-					result.NextCursor = cursor{Phase: strata.LocationLocal, After: c.After}.encode()
+					result.NextCursor = encodePage(cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot})
 					return result, nil
 				}
-				c.After = localKey(f)
-				size, ok := sizes[fileKey(f)]
-				if !ok || size != f.Size {
+				c.After, c.Snapshot = localKey(f), listing.SnapshotOf(f)
+				if !copies[archiveIdentity(f)] {
 					result.Files = append(result.Files, f)
 				}
 			}
@@ -86,7 +107,7 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 	}
 	remaining := limit - len(result.Files)
 	if remaining == 0 {
-		result.NextCursor = c.encode()
+		result.NextCursor = encodePage(c)
 		return result, nil
 	}
 	page, err := r.archives().Query(ctx, req.Filter, strata.PageRequest{Limit: remaining, Cursor: c.Archive})
@@ -97,27 +118,48 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 		result.Files = append(result.Files, FileInfoOf(f))
 	}
 	if page.NextCursor != "" {
-		result.NextCursor = cursor{Phase: strata.LocationArchived, Archive: page.NextCursor}.encode()
+		result.NextCursor = encodePage(cursor{Phase: strata.LocationArchived, Archive: page.NextCursor})
 	}
 	return result, nil
 }
 
-func fileKey(f strata.FileInfo) strata.FileKey {
-	return strata.FileKey{MachineID: f.MachineID, Source: f.Source, Name: f.Name}
+func archiveIdentity(f strata.FileInfo) strata.ArchiveIdentity {
+	return strata.ArchiveIdentity{MachineID: f.MachineID, SourceName: f.Source, Name: f.Name, Fingerprint: f.Fingerprint}
 }
 
-func (r *Router) latestSizes(ctx context.Context, scope strata.Scope, files []strata.FileInfo, warnings *[]strata.NodeWarning) map[strata.FileKey]int64 {
-	if len(files) == 0 || !scope.Includes(strata.LocationArchived) || !r.ArchivesEnabled() {
+func (r *Router) archivedCopies(ctx context.Context, scope strata.Scope, filter strata.Filter, files []strata.FileInfo, warnings *[]strata.NodeWarning) map[strata.ArchiveIdentity]bool {
+	repo, ok := r.deps.Archives.(interface {
+		MatchingCopies(context.Context, strata.Filter, []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error)
+	})
+	if !ok || !scope.Includes(strata.LocationArchived) {
 		return nil
 	}
-	keys := make([]strata.FileKey, len(files))
-	for i, f := range files {
-		keys[i] = fileKey(f)
+	var identities []strata.ArchiveIdentity
+	for _, file := range files {
+		if file.Fingerprint != "" {
+			identities = append(identities, archiveIdentity(file))
+		}
 	}
-	sizes, err := r.deps.Archives.LatestSizes(ctx, keys)
+	if len(identities) == 0 {
+		return nil
+	}
+	copies, err := repo.MatchingCopies(ctx, filter, identities)
 	if err != nil {
-		*warnings = append(*warnings, strata.NodeWarning{Error: fmt.Sprintf("look up archive sizes: %v", err)})
+		*warnings = append(*warnings, strata.NodeWarning{Error: fmt.Sprintf("look up matching archives: %v", err)})
 		return nil
 	}
-	return sizes
+	return copies
+}
+
+// filesBinding excludes the time window because relative bounds are parsed on
+// each request. The cursor carries the original bounds for the listing.
+func filesBinding(req FilesRequest) string {
+	filter := req.Filter
+	filter.TimeRange = strata.TimeRange{}
+	data, _ := json.Marshal(struct {
+		Scope  strata.Scope
+		Filter strata.Filter
+	}{req.Scope, filter})
+	sum := sha256.Sum256(data)
+	return "files:" + base64.RawURLEncoding.EncodeToString(sum[:12])
 }

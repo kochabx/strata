@@ -49,7 +49,7 @@ func (f *fakeReader) Search(_ context.Context, req query.SearchRequest) (query.S
 }
 
 // fileResume is a router cursor that restarts archive 7.
-var fileResume = base64.RawURLEncoding.EncodeToString([]byte(`{"p":"archived","f":"7"}`))
+var fileResume = base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"archived","f":"7"}`))
 
 // routerCursor unwraps the router cursor from a tool cursor.
 func routerCursor(t *testing.T, cursor *string) string {
@@ -155,7 +155,7 @@ func TestSearchContentSupersedesSearchArchived(t *testing.T) {
 	if result.Window.Since != "2026-12-03T12:00:00Z" || result.Window.Until != "" {
 		t.Fatalf("window=%+v", result.Window)
 	}
-	if result.Cursor == nil || !result.HasMore || result.Coverage != "partial" || len(result.Issues) != 1 || result.Matches[0].ArchiveID != 7 || len(result.Matches[0].Before) != 1 {
+	if result.Cursor == nil || result.Coverage != "partial" || len(result.Issues) != 1 || result.Matches[0].ArchiveID != 7 || len(result.Matches[0].Before) != 1 {
 		t.Fatalf("result=%+v", result)
 	}
 	if text := errorText(call(t, session, "search_content", map[string]any{"source": "api", "scope": "nowhere", "text": "x", "since": "1h"}, nil)); !strings.Contains(text, "scope") {
@@ -241,7 +241,7 @@ func TestOutputBudgetResumesAfterLastReturnedMatch(t *testing.T) {
 	if result := call(t, session, "search_content", map[string]any{"text": "x", "source": "api", "since": "1h"}, &page); result.IsError {
 		t.Fatal(errorText(result))
 	}
-	if len(page.Matches) != 1 || len(page.Matches[0].Before) != 1 || !page.HasMore || page.Coverage != "partial" {
+	if len(page.Matches) != 1 || len(page.Matches[0].Before) != 1 || page.Cursor == nil || page.Coverage != "partial" {
 		t.Fatalf("page: %+v", page)
 	}
 	want, err := query.ResumeAfter(fileResume, 3)
@@ -347,16 +347,17 @@ func TestDiscoverSendsInstructions(t *testing.T) {
 }
 
 func TestSearchCoverageAfterEarlierGap(t *testing.T) {
-	first, _ := formatSearchPage(query.SearchResult{
+	tool := &tools{opts: Options{MaxResultBytes: defaultMaxResultBytes}}
+	first, err := tool.renderSearchPage(query.SearchResult{
 		NextCursor: "next",
 		Warnings:   []strata.NodeWarning{{MachineID: "m2", Error: "timeout"}},
 	}, false)
-	if !first.HasMore || first.Coverage != "partial" {
+	if err != nil || first.Cursor == nil || first.Coverage != "partial" {
 		t.Fatalf("first page: %+v", first)
 	}
 	priorGap := first.Coverage == "partial"
-	last, _ := formatSearchPage(query.SearchResult{}, priorGap)
-	if last.HasMore || last.Cursor != nil || last.Coverage != "partial" || len(last.Matches) != 0 {
+	last, err := tool.renderSearchPage(query.SearchResult{}, priorGap)
+	if err != nil || last.Cursor != nil || last.Coverage != "partial" || len(last.Matches) != 0 {
 		t.Fatalf("last page: %+v", last)
 	}
 }
@@ -452,5 +453,13 @@ func TestFileTools(t *testing.T) {
 	}
 	if text := errorText(call(t, session, "read_file", map[string]any{"archive_id": 7, "source": "secret"}, nil)); !strings.Contains(text, "allowed sources: api") {
 		t.Fatalf("read_file: %s", text)
+	}
+}
+
+func TestSearchCoverageCompleteWithContinuation(t *testing.T) {
+	tool := &tools{opts: Options{MaxResultBytes: defaultMaxResultBytes}}
+	result, err := tool.renderSearchPage(query.SearchResult{NextCursor: "next"}, false)
+	if err != nil || result.Coverage != coverageComplete || result.Cursor == nil {
+		t.Fatalf("gap-free page with a continuation: %+v, %v", result, err)
 	}
 }

@@ -276,11 +276,11 @@ func buildApplication(
 	)
 }
 
-// newRunApplication: `strata run`, agent and server in one process.
 var databaseKey = cx.NewKey[*kitdb.Client]("db")
 var archiveServiceKey = cx.NewKey[*ingest.Service]("archive-service")
 
-func newRunApplication(
+// newArchiveWorkerApplication registers the shared lifecycle for run and agent.
+func newArchiveWorkerApplication(
 	cfg config.Archive,
 	db *kitdb.Client,
 	metrics *runtimeMetrics,
@@ -290,25 +290,6 @@ func newRunApplication(
 	server *kithttp.Server,
 ) (*kitapp.Application, error) {
 	return buildApplication(cfg.ShutdownTimeout, server,
-		supply("db", db),
-		supply("runtime-metrics", metrics),
-		supply("archive-service", service),
-		supply("scheduler", scheduler, cx.DependsOn(databaseKey, archiveServiceKey)),
-		supply("cluster-agent", agent, cx.DependsOn(databaseKey, archiveServiceKey)),
-	)
-}
-
-// newAgentApplication: `strata agent`, the node data plane.
-func newAgentApplication(
-	cfg *config.AgentConfig,
-	db *kitdb.Client,
-	metrics *runtimeMetrics,
-	service *ingest.Service,
-	scheduler *scheduler.Scheduler,
-	agent *clusterAgent,
-	server *kithttp.Server,
-) (*kitapp.Application, error) {
-	return buildApplication(cfg.Archive.ShutdownTimeout, server,
 		supply("db", db),
 		supply("runtime-metrics", metrics),
 		supply("archive-service", service),
@@ -331,7 +312,7 @@ func newServerApplication(
 	)
 }
 
-func newOnlineRunApplication(metrics *runtimeMetrics, agent *clusterAgent, server *kithttp.Server) (*kitapp.Application, error) {
+func newOnlineWorkerApplication(metrics *runtimeMetrics, agent *clusterAgent, server *kithttp.Server) (*kitapp.Application, error) {
 	return buildApplication(0, server, supply("runtime-metrics", metrics), supply("cluster-agent", agent))
 }
 

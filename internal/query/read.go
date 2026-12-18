@@ -54,12 +54,16 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	if req.From < 0 || req.Count < 0 || req.Tail < 0 {
 		return strata.ReadResult{}, fmt.Errorf("%w: from, count and tail must not be negative", strata.ErrInvalidInput)
 	}
+	principal := strata.PrincipalFrom(ctx)
 	if req.ArchiveID > 0 {
 		f, err := r.archives().FindByID(ctx, req.ArchiveID)
 		if err != nil {
 			return strata.ReadResult{}, err
 		}
 		file := FileInfoOf(f)
+		if err := principal.CheckSource(file.Source); err != nil {
+			return strata.ReadResult{}, err
+		}
 		if req.Source != "" && req.Source != file.Source {
 			return strata.ReadResult{}, fmt.Errorf("%w: archive ID %d in source %q", strata.ErrNotFound, req.ArchiveID, req.Source)
 		}
@@ -67,6 +71,9 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	}
 	if req.Source == "" || req.Name == "" {
 		return strata.ReadResult{}, fmt.Errorf("%w: supply an archive ID, or source and name", strata.ErrInvalidInput)
+	}
+	if err := principal.CheckSource(req.Source); err != nil {
+		return strata.ReadResult{}, err
 	}
 	if req.Location != strata.LocationArchived && r.deps.Nodes != nil {
 		result, err := r.readLocal(ctx, req)

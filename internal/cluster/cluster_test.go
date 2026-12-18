@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
+	"iter"
 	"net"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	pb "github.com/kochabx/strata/internal/cluster/clusterpb"
+	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -29,12 +32,12 @@ type fakeLocal struct {
 	calls int
 }
 
-func (f *fakeLocal) Files(ctx context.Context, req strata.LocalFilesRequest) ([]strata.FileInfo, error) {
+func (f *fakeLocal) Files(ctx context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
 	f.mu.Lock()
 	f.calls++
 	f.mu.Unlock()
 	modified := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	return []strata.FileInfo{{Source: cmpOr(req.Source, "api"), Name: f.name, Size: 3, ModifyTime: modified}}, nil
+	return strata.LocalFileListing{Files: []strata.FileInfo{{Source: cmpOr(req.Source, "api"), Name: f.name, Size: 3, ModifyTime: modified}}}, nil
 }
 
 func (f *fakeLocal) Scan(_ context.Context, req strata.LocalScanRequest) (strata.ScanResult, error) {
@@ -79,7 +82,7 @@ type staticNodes []strata.NodeLease
 func (n staticNodes) ListActiveNodes(context.Context) ([]strata.NodeLease, error) { return n, nil }
 
 // agent starts a real agent gRPC server on a loopback port.
-func agent(t *testing.T, local Local, mutate ...func(*ServerConfig)) string {
+func agent(t testing.TB, local Local, mutate ...func(*ServerConfig)) string {
 	t.Helper()
 	cfg := ServerConfig{Address: "127.0.0.1:0", Token: token}
 	for _, m := range mutate {
@@ -126,7 +129,8 @@ func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
 	}
 	client := newClient(t, ClientConfig{Token: token}, nodes)
 	start := time.Now()
-	files, warnings, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"})
+	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"})
+	files, warnings := listing.Files, listing.Warnings
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,12 +147,14 @@ func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
 		t.Fatal("node without the source was called")
 	}
 	// The dead node is skipped during the cooldown, then retried.
-	_, warnings, _ = client.Files(t.Context(), "m-dead", strata.LocalFilesRequest{})
+	listing, _ = client.Files(t.Context(), "m-dead", strata.LocalFilesRequest{})
+	warnings = listing.Warnings
 	if len(warnings) != 1 || !strings.Contains(warnings[0].Error, ErrNodeCoolingDown.Error()) {
 		t.Fatalf("expected cooldown, warnings=%+v", warnings)
 	}
 	client.breaker.now = func() time.Time { return time.Now().Add(time.Minute) }
-	_, warnings, _ = client.Files(t.Context(), "m-dead", strata.LocalFilesRequest{})
+	listing, _ = client.Files(t.Context(), "m-dead", strata.LocalFilesRequest{})
+	warnings = listing.Warnings
 	if len(warnings) != 1 || strings.Contains(warnings[0].Error, ErrNodeCoolingDown.Error()) {
 		t.Fatalf("cooldown not lifted, warnings=%+v", warnings)
 	}
@@ -361,5 +367,167 @@ func TestNodeSnapshotSharesRegistryLookup(t *testing.T) {
 	}
 	if lister.calls != 1 {
 		t.Fatalf("registry calls=%d", lister.calls)
+	}
+}
+
+type largeFileStore struct{ query.HotStore }
+
+func (largeFileStore) List(_ context.Context, _ strata.LocalFilesRequest, _ func(string, string)) iter.Seq2[strata.FileInfo, error] {
+	return func(yield func(strata.FileInfo, error) bool) {
+		for i := 10024; i >= 0; i-- {
+			if !yield(strata.FileInfo{Source: "api", Name: fmt.Sprintf("%05d.log", i)}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestAgentFilePagesCoverMoreThanLegacyLimit(t *testing.T) {
+	local := query.NewLocal("m1", largeFileStore{})
+	nodes := staticNodes{{MachineID: "m1", InstanceID: "1", AdvertiseURL: agent(t, local), Sources: []string{"api"}}}
+	client := newClient(t, ClientConfig{Token: token}, nodes)
+	listing, err := client.Files(t.Context(), "m1", strata.LocalFilesRequest{Source: "api"})
+	files, warnings := listing.Files, listing.Warnings
+	if err != nil || len(warnings) != 0 || len(files) != 10025 {
+		t.Fatalf("listed %d files with warnings %v: %v", len(files), warnings, err)
+	}
+	for i, file := range files {
+		if want := fmt.Sprintf("%05d.log", i); file.Name != want {
+			t.Fatalf("file %d = %q, want %q", i, file.Name, want)
+		}
+	}
+}
+
+func TestFileContinuationSkipsEarlierNodesAndBoundsTransfers(t *testing.T) {
+	earlier := &fakeLocal{name: "old.log"}
+	active := query.NewLocal("m2", largeFileStore{})
+	nodes := staticNodes{
+		{MachineID: "m1", InstanceID: "1", AdvertiseURL: agent(t, earlier), Sources: []string{"api"}},
+		{MachineID: "m2", InstanceID: "1", AdvertiseURL: agent(t, active), Sources: []string{"api"}},
+	}
+	client := newClient(t, ClientConfig{Token: token}, nodes)
+	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{
+		Source: "api", AfterMachine: "m2", After: "api\x0000999.log", Limit: 2,
+	})
+	files, warnings := listing.Files, listing.Warnings
+	if err != nil || len(warnings) != 0 || len(files) != 2 || files[0].Name != "01000.log" || files[1].Name != "01001.log" {
+		t.Fatalf("files=%v warnings=%v err=%v", files, warnings, err)
+	}
+	earlier.mu.Lock()
+	defer earlier.mu.Unlock()
+	if earlier.calls != 0 {
+		t.Fatalf("completed node received %d calls", earlier.calls)
+	}
+}
+
+type snapshotAgent struct {
+	fakeLocal
+	version string
+}
+
+func (f *snapshotAgent) Files(_ context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+	version := cmpOr(f.version, "snapshot-v1")
+	switch req.After {
+	case "":
+		return strata.LocalFileListing{Files: []strata.FileInfo{
+			{Source: "api", Name: "a.log"},
+			{Source: "api", Name: "b.log"},
+		}, Snapshots: map[string]string{"api": version}}, nil
+	case "api\x00a.log":
+		if req.Snapshot == version {
+			return strata.LocalFileListing{}, strata.ErrFileSnapshotExpired
+		}
+	}
+	return strata.LocalFileListing{}, fmt.Errorf("unexpected cursor position %q, version %q", req.After, req.Snapshot)
+}
+
+func TestFileSnapshotExpirationPropagatesThroughGRPC(t *testing.T) {
+	addr := agent(t, &snapshotAgent{})
+	client, err := NewClient(ClientConfig{Token: token}, staticNodes{
+		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: addr, Sources: []string{"api"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{Nodes: client})
+	req := query.FilesRequest{Limit: 1, Filter: strata.Filter{SourceName: "api"}}
+	first, err := router.Files(t.Context(), req)
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("first page: %+v, %v", first, err)
+	}
+	req.Cursor = first.NextCursor
+	if next, err := router.Files(t.Context(), req); !errors.Is(err, strata.ErrFileSnapshotExpired) || len(next.Files) != 0 || len(next.Warnings) != 0 {
+		t.Fatalf("expired snapshot became a partial result: %+v, %v", next, err)
+	}
+}
+
+type sourceSnapshotAgent struct{ fakeLocal }
+
+func (f *sourceSnapshotAgent) Files(_ context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+	if req.After != "" {
+		if req.After != strata.LocalFileCursor("logs", "a.log") || req.Snapshot != "logs-version" {
+			return strata.LocalFileListing{}, fmt.Errorf("unexpected continuation %q with snapshot %q", req.After, req.Snapshot)
+		}
+		return strata.LocalFileListing{Files: []strata.FileInfo{{Source: "logs", Name: "b.log"}}, Snapshots: map[string]string{"logs": "logs-version"}}, nil
+	}
+	files := make([]strata.FileInfo, 0, fileListPageSize+1)
+	for i := range fileListPageSize - 1 {
+		files = append(files, strata.FileInfo{Source: "api", Name: fmt.Sprintf("%03d.log", i)})
+	}
+	return strata.LocalFileListing{Files: append(files,
+		strata.FileInfo{Source: "logs", Name: "a.log"},
+		strata.FileInfo{Source: "logs", Name: "b.log"},
+	), Snapshots: map[string]string{"api": "api-version", "logs": "logs-version"}}, nil
+}
+
+func TestListFilesSourceSnapshots(t *testing.T) {
+	local := &sourceSnapshotAgent{}
+	svc := agentService{local: local}
+	page, err := svc.ListFiles(t.Context(), &pb.ListFilesRequest{PageSize: fileListPageSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := page.GetSourceSnapshots()
+	if len(page.GetFiles()) != fileListPageSize || len(versions) != 2 ||
+		versions["api"] != "api-version" || versions["logs"] != "logs-version" {
+		t.Fatalf("files=%d, source snapshots=%v", len(page.GetFiles()), versions)
+	}
+
+	addr := agent(t, local)
+	client, err := NewClient(ClientConfig{Token: token}, staticNodes{
+		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: addr, Sources: []string{"api", "logs"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	listing, err := client.Files(t.Context(), "m1", strata.LocalFilesRequest{TrackSnapshot: true})
+	files, warnings := listing.Files, listing.Warnings
+	if err != nil || len(warnings) != 0 || len(files) != fileListPageSize+1 {
+		t.Fatalf("files=%d, warnings=%v, error=%v", len(files), warnings, err)
+	}
+	for _, f := range files {
+		if listing.SnapshotOf(f) != versions[f.Source] {
+			t.Fatalf("%s/%s snapshot=%q, want %q", f.Source, f.Name, listing.SnapshotOf(f), versions[f.Source])
+		}
+	}
+}
+
+func TestFileSnapshotsAreScopedByAgentAndSource(t *testing.T) {
+	nodes := staticNodes{
+		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: agent(t, &snapshotAgent{version: "v1"}), Sources: []string{"api"}},
+		{MachineID: "m2", InstanceID: "i2", AdvertiseURL: agent(t, &snapshotAgent{version: "v2"}), Sources: []string{"api"}},
+	}
+	client := newClient(t, ClientConfig{Token: token}, nodes)
+	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{TrackSnapshot: true})
+	if err != nil || len(listing.Warnings) != 0 || len(listing.Files) != 4 || len(listing.Snapshots) != 2 {
+		t.Fatalf("listing=%+v err=%v", listing, err)
+	}
+	want := map[string]string{"m1": "v1", "m2": "v2"}
+	for _, f := range listing.Files {
+		if got := listing.SnapshotOf(f); got != want[f.MachineID] {
+			t.Fatalf("%s/%s snapshot %q, want %q", f.MachineID, f.Source, got, want[f.MachineID])
+		}
 	}
 }

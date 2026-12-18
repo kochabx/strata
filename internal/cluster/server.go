@@ -24,7 +24,7 @@ import (
 
 // Local executes hot reads on this agent, inside the source sandbox.
 type Local interface {
-	Files(context.Context, strata.LocalFilesRequest) ([]strata.FileInfo, error)
+	Files(context.Context, strata.LocalFilesRequest) (strata.LocalFileListing, error)
 	Scan(context.Context, strata.LocalScanRequest) (strata.ScanResult, error)
 	Read(context.Context, strata.LocalReadRequest) (strata.ReadResult, error)
 }
@@ -143,23 +143,48 @@ func (s agentService) Info(context.Context, *pb.InfoRequest) (*pb.InfoResponse, 
 	return s.info, nil
 }
 
-const fileListWarningTrailer = "strata-file-list-warning"
+const (
+	fileListWarningTrailer = "strata-file-list-warning"
+	fileListPageSize       = 512
+)
 
 func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (*pb.ListFilesResponse, error) {
-	files, err := s.local.Files(ctx, strata.LocalFilesRequest{
+	request := strata.LocalFilesRequest{
 		Source:    req.GetSource(),
 		Name:      req.GetName(),
 		Contains:  req.GetContains(),
 		TimeRange: strata.TimeRange{Start: req.GetStartUnix(), End: req.GetEndUnix()},
-	})
+	}
+	request.After = string(req.GetAfter())
+	request.Snapshot = req.GetSnapshot()
+	request.TrackSnapshot = req.GetTrackSnapshot()
+	request.IncludeFingerprint = req.GetIncludeFingerprint()
+	pageSize := int(min(req.GetPageSize(), fileListPageSize))
+	if pageSize > 0 {
+		request.Limit = pageSize + 1
+	}
+	page, err := s.local.Files(ctx, request)
+	files := page.Files
+	var next []byte
+	if pageSize > 0 && len(files) > pageSize {
+		files = files[:pageSize]
+		last := files[len(files)-1]
+		next = []byte(strata.LocalFileCursor(last.Source, last.Name))
+	}
 	if errors.Is(err, strata.ErrIncompleteFileList) {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(fileListWarningTrailer, err.Error()))
 	} else if err != nil {
 		return nil, toFault(err)
 	}
-	out := &pb.ListFilesResponse{Files: make([]*pb.FileInfo, len(files))}
+	out := &pb.ListFilesResponse{Files: make([]*pb.FileInfo, len(files)), Next: next}
 	for i, f := range files {
 		out.Files[i] = fileToPB(f)
+		if version := page.Snapshots[f.Source]; version != "" {
+			if out.SourceSnapshots == nil {
+				out.SourceSnapshots = make(map[string]string)
+			}
+			out.SourceSnapshots[f.Source] = version
+		}
 	}
 	return out, nil
 }
@@ -187,6 +212,8 @@ func toFault(err error) error {
 	switch {
 	case errors.Is(err, strata.ErrNotFound):
 		return fault.NotFound(message)
+	case errors.Is(err, strata.ErrFileSnapshotExpired):
+		return status.Error(codes.FailedPrecondition, message)
 	case errors.Is(err, strata.ErrInvalidInput):
 		return fault.InvalidArgument(message)
 	case errors.Is(err, context.DeadlineExceeded):

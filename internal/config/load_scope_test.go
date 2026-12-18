@@ -225,3 +225,65 @@ func TestAgentLoadsWithoutServerMCP(t *testing.T) {
 		t.Fatalf("source path = %q", cfg.Sources[0].Path)
 	}
 }
+
+func TestSharedConfigSnapshotPreservesRoleSettings(t *testing.T) {
+	t.Setenv("CLUSTER_TOKEN", strings.Repeat("t", 32))
+	path := writeSettings(t, `
+mode: hybrid
+server:
+  http: {address: ":18080"}
+database: {password: test-only}
+storage:
+  s3: {bucket: archives}
+cluster:
+  enabled: true
+  server:
+    discovery:
+      endpoints: ["dns:///strata-agent:9090"]
+query: {readBytesPerSecond: 4MiB}
+archive:
+  schedule:
+    push: {enabled: true, interval: "@every 1h"}
+restore: {decompress: false}
+sources:
+  - name: logs
+    path: /tmp
+    display: {match: "^(.*)$", group: "${1}"}
+`)
+	ctx, err := WithSnapshot(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := Load(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := LoadAgent(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := LoadServer(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore, err := LoadRestore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Mode != agent.Mode || run.Mode != server.Mode ||
+		run.Server.HTTP != agent.Server.HTTP || run.Server.HTTP != server.Server.HTTP ||
+		run.Query.ReadBytesPerSecond.Int64() != 4<<20 ||
+		agent.Query.ReadBytesPerSecond != run.Query.ReadBytesPerSecond ||
+		server.Query.ReadBytesPerSecond != run.Query.ReadBytesPerSecond {
+		t.Fatal("shared role settings diverged")
+	}
+	if run.Cluster.Token != strings.Repeat("t", 32) || agent.Cluster.Token != run.Cluster.Token || server.Cluster.Token != run.Cluster.Token {
+		t.Fatal("environment override diverged across roles")
+	}
+	if run.Database.Port != 5432 || server.Storage.S3.Region != "us-east-1" ||
+		agent.Archive.Schedule.Push.Interval != "@every 1h" || run.Restore.DecompressEnabled() ||
+		restore.Restore.DecompressEnabled() || run.Sources[0].Display.Group != "${1}" ||
+		agent.Sources[0].Display != run.Sources[0].Display {
+		t.Fatal("defaults, explicit false or capture mapping changed")
+	}
+}

@@ -12,6 +12,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// A row comparison lets PostgreSQL seek on both columns of the ordered index.
+const archiveCursorSQL = "(meta_birth_time, id) < (?, ?)"
+
 func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page strata.PageRequest) (strata.Page, error) {
 	if err := page.Validate(); err != nil {
 		return strata.Page{}, err
@@ -22,7 +25,7 @@ func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page str
 	}
 	cursor, _ := strata.DecodeCursor(page.Cursor)
 	if cursor != nil {
-		q = q.Where("(meta_birth_time < ? OR (meta_birth_time = ? AND id < ?))", cursor.BirthTime, cursor.BirthTime, cursor.ID)
+		q = q.Where(archiveCursorSQL, cursor.BirthTime, cursor.ID)
 	}
 	var records []fileRecord
 	limit := page.EffectiveLimit()
@@ -118,33 +121,27 @@ func queryError(ctx context.Context, err error) error {
 	return err
 }
 
-// LatestSizes reads the newest committed size for each requested identity.
-func (d *Repository) LatestSizes(ctx context.Context, keys []strata.FileKey) (map[strata.FileKey]int64, error) {
-	sizes := make(map[strata.FileKey]int64, len(keys))
+// MatchingCopies finds committed copies that are also visible in the current query.
+func (d *Repository) MatchingCopies(ctx context.Context, filter strata.Filter, keys []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error) {
+	found := make(map[strata.ArchiveIdentity]bool)
 	for batch := range slices.Chunk(keys, 500) {
-		identities := make([][]any, 0, len(batch))
+		tuples := make([][]any, 0, len(batch))
 		for _, key := range batch {
-			identities = append(identities, []any{key.MachineID, key.Source, key.Name})
+			tuples = append(tuples, []any{key.MachineID, key.SourceName, key.Name, key.Fingerprint})
 		}
-		var rows []struct {
-			MachineID  string
-			SourceName string
-			Name       string
-			Size       int64
-		}
-		q, err := d.filtered(ctx, strata.Filter{})
+		q, err := d.filtered(ctx, filter)
 		if err != nil {
 			return nil, err
 		}
-		err = q.Select("DISTINCT ON (machine_id, source_name, name) machine_id, source_name, name, meta_size AS size").
-			Where("(machine_id, source_name, name) IN ?", identities).
-			Order("machine_id, source_name, name, meta_birth_time DESC, id DESC").Find(&rows).Error
+		var rows []strata.ArchiveIdentity
+		err = q.Distinct("machine_id", "source_name", "name", "fingerprint").
+			Where("(machine_id, source_name, name, fingerprint) IN ?", tuples).Find(&rows).Error
 		if err != nil {
 			return nil, queryError(ctx, err)
 		}
 		for _, row := range rows {
-			sizes[strata.FileKey{MachineID: row.MachineID, Source: row.SourceName, Name: row.Name}] = row.Size
+			found[row] = true
 		}
 	}
-	return sizes, nil
+	return found, nil
 }

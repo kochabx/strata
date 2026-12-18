@@ -13,20 +13,25 @@ import (
 // A search cursor is self-contained so any server replica can continue it:
 // it freezes the time window and binds the query by hash.
 type cursor struct {
-	Phase   strata.Location     `json:"p"`
-	After   string              `json:"k,omitzero"` // local: key of the last finished file
-	Archive string              `json:"a,omitzero"` // archived: page cursor after the last finished file
-	File    string              `json:"f,omitzero"` // file still being scanned
-	Pos     strata.ScanPosition `json:"o,omitzero"`
-	Skip    int64               `json:"l,omitzero"` // File: drop matches at or before this line
-	Start   int64               `json:"ws,omitzero"`
-	End     int64               `json:"we,omitzero"`
-	Query   string              `json:"q,omitzero"` // searchHash of the request
+	Version      int                 `json:"v"`
+	Snapshot     string              `json:"s,omitzero"`
+	FileSnapshot string              `json:"fs,omitzero"`
+	Phase        strata.Location     `json:"p"`
+	After        string              `json:"k,omitzero"` // local: key of the last finished file
+	Archive      string              `json:"a,omitzero"` // archived: page cursor after the last finished file
+	File         string              `json:"f,omitzero"` // file still being scanned
+	Pos          strata.ScanPosition `json:"o,omitzero"`
+	Skip         int64               `json:"l,omitzero"` // File: drop matches at or before this line
+	Start        int64               `json:"ws,omitzero"`
+	End          int64               `json:"we,omitzero"`
+	Query        string              `json:"q,omitzero"` // searchHash of the request
 }
 
 const maxCursorBytes = 2048
+const cursorVersion = 1
 
 func (c cursor) encode() string {
+	c.Version = cursorVersion
 	data, _ := json.Marshal(c)
 	return base64.RawURLEncoding.EncodeToString(data)
 }
@@ -44,6 +49,9 @@ func decodeCursor(value string) (cursor, error) {
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		return c, invalid
 	}
+	if c.Version != cursorVersion {
+		return c, strata.ErrFileSnapshotExpired
+	}
 	switch c.Phase {
 	case strata.LocationLocal, strata.LocationArchived:
 	default:
@@ -60,4 +68,6 @@ func decodeCursor(value string) (cursor, error) {
 	return c, nil
 }
 
-func localKey(f strata.FileInfo) string { return f.MachineID + "\x00" + f.Source + "\x00" + f.Name }
+func localKey(f strata.FileInfo) string {
+	return strata.LocalFileCursor(f.MachineID, strata.LocalFileCursor(f.Source, f.Name))
+}

@@ -59,26 +59,31 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 	}); ok {
 		ctx = nodes.WithNodeSnapshot(ctx)
 	}
-	files, warnings, err := r.localFiles(ctx, req.Filter)
+	listing, err := r.localFiles(ctx, req.Filter, req.Scope, c.After, c.Snapshot, 0)
 	if err != nil {
 		return nil, err
 	}
-	result.Warnings = warnings
-	rest := files[skipLocal(files, c):]
+	result.Warnings = listing.Warnings
+	rest := listing.Files[skipLocal(listing.Files, c):]
+	if c.FileSnapshot != "" && !slices.ContainsFunc(rest, func(f strata.FileInfo) bool {
+		return localKey(f) == c.File && listing.SnapshotOf(f) == c.FileSnapshot
+	}) {
+		return nil, strata.ErrFileSnapshotExpired
+	}
 	var jobs []*scanJob
 	next := 0
-	var sizes map[strata.FileKey]int64
+	var copies map[strata.ArchiveIdentity]bool
 	for ; next < len(rest) && len(jobs) < page.files; next++ {
 		if next%64 == 0 {
-			sizes = r.latestSizes(ctx, req.Scope, rest[next:min(next+64, len(rest))], &result.Warnings)
+			copies = r.archivedCopies(ctx, req.Scope, req.Filter, rest[next:min(next+64, len(rest))], &result.Warnings)
 		}
 		f := rest[next]
 		key := localKey(f)
-		if size, ok := sizes[fileKey(f)]; ok && size == f.Size {
-			c.After = key
+		if copies[archiveIdentity(f)] {
+			c.After, c.Snapshot = key, listing.SnapshotOf(f)
 			continue
 		}
-		at := cursor{Phase: strata.LocationLocal, After: c.After, File: key}
+		at := cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot, File: key, FileSnapshot: listing.SnapshotOf(f)}
 		if key == c.File {
 			at.Pos, at.Skip = c.Pos, c.Skip
 		}
@@ -90,7 +95,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 				return skipped(scan, err, at.Skip)
 			},
 		})
-		c.After = key
+		c.After, c.Snapshot = key, listing.SnapshotOf(f)
 	}
 	page.files -= len(jobs)
 	resume, err := r.runPage(ctx, jobs, page, result)
@@ -98,7 +103,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 		return resume, err
 	}
 	if next < len(rest) {
-		return &cursor{Phase: strata.LocationLocal, After: c.After}, nil
+		return &cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot}, nil
 	}
 	return nil, nil
 }

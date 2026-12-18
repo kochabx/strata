@@ -63,6 +63,6 @@ func investigatePrompt(symptom, source, since string) string {
 	return fmt.Sprintf(`Investigate this problem in the logs: %s
 
 1. %s %s Call search_content with a literal or regex. Request context lines for error investigation; omit them for an exact lookup.
-2. While has_more is true, pass cursor with the same arguments. Report any coverage issues.
+2. While cursor is non-null, pass it with the same arguments. Report any coverage issues.
 3. Summarize the evidence with file names and matching excerpts.`, symptom, scope, window)
 }

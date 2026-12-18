@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,7 +65,7 @@ func NewClient(cfg ClientConfig, nodes NodeLister) (*Client, error) {
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 8
 	}
-	cfg.Cooldown = cmp.Or(cfg.Cooldown, 15*time.Second)
+	cfg.Cooldown = cmp.Or(cfg.Cooldown, defaultNodeCooldown)
 	dial, err := dialOptions(cfg)
 	if err != nil {
 		return nil, err
@@ -127,108 +128,152 @@ func (b bearer) GetRequestMetadata(context.Context, ...string) (map[string]strin
 
 func (b bearer) RequireTransportSecurity() bool { return false }
 
-// Nodes lists live agents.
-func (c *Client) Nodes(ctx context.Context) ([]strata.NodeLease, error) {
-	return c.nodes.ListActiveNodes(ctx)
-}
-
-type nodeSnapshotKey struct{}
-
-type nodeSnapshot struct {
-	owner *Client
-	once  sync.Once
-	nodes []strata.NodeLease
-	err   error
-}
-
-// WithNodeSnapshot shares one registry lookup across RPCs in a query page.
-func (c *Client) WithNodeSnapshot(ctx context.Context) context.Context {
-	return context.WithValue(ctx, nodeSnapshotKey{}, &nodeSnapshot{owner: c})
-}
-
-func (c *Client) activeNodes(ctx context.Context) ([]strata.NodeLease, error) {
-	snapshot, _ := ctx.Value(nodeSnapshotKey{}).(*nodeSnapshot)
-	if snapshot == nil || snapshot.owner != c {
-		return c.nodes.ListActiveNodes(ctx)
-	}
-	snapshot.once.Do(func() {
-		snapshot.nodes, snapshot.err = c.nodes.ListActiveNodes(ctx)
-	})
-	return snapshot.nodes, snapshot.err
-}
-
-// Targets selects live agents, optionally by machine, pruned to those that
-// serve source.
-func (c *Client) Targets(ctx context.Context, machineID, source string) ([]strata.NodeLease, error) {
-	nodes, err := c.activeNodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	// Filter into a fresh slice: the lister may hand out a shared, cached slice.
-	targets := make([]strata.NodeLease, 0, len(nodes))
-	for _, n := range nodes {
-		if (machineID == "" || n.MachineID == machineID) && n.Serves(source) {
-			targets = append(targets, n)
-		}
-	}
-	return targets, nil
-}
-
 // Files lists local files across agents. Unreachable agents become warnings.
 func (c *Client) Files(
 	ctx context.Context,
 	machineID string,
 	req strata.LocalFilesRequest,
-) ([]strata.FileInfo, []strata.NodeWarning, error) {
+) (strata.NodeFileListing, error) {
 	nodes, err := c.Targets(ctx, machineID, req.Source)
 	if err != nil {
-		return nil, nil, err
+		return strata.NodeFileListing{}, err
 	}
-	request := &pb.ListFilesRequest{Source: req.Source, Name: req.Name, Contains: req.Contains, StartUnix: req.TimeRange.Start, EndUnix: req.TimeRange.End}
+	if req.Snapshot != "" && !slices.ContainsFunc(nodes, func(node strata.NodeLease) bool {
+		return node.MachineID == req.AfterMachine
+	}) {
+		return strata.NodeFileListing{}, strata.ErrFileSnapshotExpired
+	}
 	type answer struct {
-		files []strata.FileInfo
-		warn  *strata.NodeWarning
+		err       error
+		files     []strata.FileInfo
+		snapshots map[string]string
+		warn      *strata.NodeWarning
 	}
 	answers := make([]answer, len(nodes))
-	sem := make(chan struct{}, c.cfg.Concurrency)
 	var wg sync.WaitGroup
-	for i, node := range nodes {
-		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: ctx.Err().Error()}
+	var nextNode atomic.Int64
+	fetch := func(i int, node strata.NodeLease) {
+		if err := ctx.Err(); err != nil {
+			if req.Snapshot != "" && node.MachineID == req.AfterMachine {
+				answers[i].err = err
 				return
+			}
+			answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error()}
+			return
+		}
+		request := &pb.ListFilesRequest{
+			Source: req.Source, Name: req.Name, Contains: req.Contains,
+			StartUnix: req.TimeRange.Start, EndUnix: req.TimeRange.End,
+			PageSize: fileListPageSize, IncludeFingerprint: req.IncludeFingerprint, TrackSnapshot: req.TrackSnapshot,
+		}
+		after := ""
+		if node.MachineID == req.AfterMachine {
+			after = req.After
+			request.Snapshot = req.Snapshot
+		}
+		for {
+			if req.Limit > 0 {
+				request.PageSize = uint32(min(fileListPageSize, req.Limit-len(answers[i].files)))
 			}
 			var resp *pb.ListFilesResponse
 			var trailer metadata.MD
 			err := c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) (err error) {
+				request.After = []byte(after)
 				resp, err = agent.ListFiles(ctx, request, grpc.Trailer(&trailer))
 				return err
 			})
 			if err != nil {
-				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error()}
+				if request.Snapshot != "" || errors.Is(err, strata.ErrFileSnapshotExpired) {
+					answers[i].err = err
+					return
+				}
+				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error(), IncompleteFileList: after != ""}
 				return
 			}
 			if warnings := trailer.Get(fileListWarningTrailer); len(warnings) > 0 {
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: warnings[0], IncompleteFileList: true}
 			}
 			for _, f := range resp.GetFiles() {
-				answers[i].files = append(answers[i].files, fileFromPB(f, node.MachineID))
+				if strata.LocalFileCursor(f.GetSource(), f.GetName()) <= after {
+					continue
+				}
+				file := fileFromPB(f, node.MachineID)
+				version := resp.GetSourceSnapshots()[file.Source]
+				if version == "" && (req.TrackSnapshot || request.Snapshot != "") {
+					answers[i].err = fmt.Errorf("node %s: file listing for source %q has no snapshot version", node.MachineID, file.Source)
+					return
+				}
+				if previous := answers[i].snapshots[file.Source]; previous != "" && previous != version {
+					answers[i].err = strata.ErrFileSnapshotExpired
+					return
+				}
+				if version != "" {
+					if answers[i].snapshots == nil {
+						answers[i].snapshots = make(map[string]string)
+					}
+					answers[i].snapshots[file.Source] = version
+				}
+				answers[i].files = append(answers[i].files, file)
+				if req.Limit > 0 && len(answers[i].files) == req.Limit {
+					return
+				}
+			}
+			next := string(resp.GetNext())
+			if next == "" {
+				return
+			}
+			if next <= after {
+				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: "agent returned a non-advancing file cursor", IncompleteFileList: true}
+				return
+			}
+			after = next
+			source, _, valid := strata.CutFileCursor(next)
+			if !valid || len(resp.GetFiles()) == 0 {
+				answers[i].err = strata.ErrFileSnapshotExpired
+				return
+			}
+			request.Snapshot = resp.GetSourceSnapshots()[source]
+		}
+	}
+	for range min(c.cfg.Concurrency, len(nodes)) {
+		wg.Go(func() {
+			for {
+				i := int(nextNode.Add(1) - 1)
+				if i >= len(nodes) {
+					return
+				}
+				node := nodes[i]
+				if node.MachineID >= req.AfterMachine {
+					fetch(i, node)
+				}
 			}
 		})
 	}
 	wg.Wait()
-	var files []strata.FileInfo
-	var warnings []strata.NodeWarning
+	total := 0
 	for _, a := range answers {
-		files = append(files, a.files...)
+		if a.err != nil {
+			return strata.NodeFileListing{}, a.err
+		}
+		total += len(a.files)
+	}
+	var result strata.NodeFileListing
+	if total > 0 {
+		result.Files = make([]strata.FileInfo, 0, total)
+	}
+	for i, a := range answers {
+		result.Files = append(result.Files, a.files...)
+		if len(a.snapshots) > 0 {
+			if result.Snapshots == nil {
+				result.Snapshots = make(map[string]map[string]string)
+			}
+			result.Snapshots[nodes[i].MachineID] = a.snapshots
+		}
 		if a.warn != nil {
-			warnings = append(warnings, *a.warn)
+			result.Warnings = append(result.Warnings, *a.warn)
 		}
 	}
-	return files, warnings, nil
+	return result, nil
 }
 
 // Scan asks one agent to scan one of its local files.
@@ -263,70 +308,6 @@ func (c *Client) Read(ctx context.Context, machineID string, req strata.LocalRea
 		return err
 	})
 	return result, err
-}
-
-func (c *Client) node(ctx context.Context, machineID string) (strata.NodeLease, error) {
-	nodes, err := c.Targets(ctx, machineID, "")
-	if err != nil {
-		return strata.NodeLease{}, err
-	}
-	if len(nodes) == 0 {
-		return strata.NodeLease{}, fmt.Errorf("%w: no live agent for machine %q", strata.ErrNotFound, machineID)
-	}
-	return nodes[0], nil
-}
-
-// ErrNodeCoolingDown is returned while a recently unreachable node is skipped.
-var ErrNodeCoolingDown = errors.New("node recently unreachable; skipped during cooldown")
-
-func breakerKey(node strata.NodeLease) string { return node.MachineID + "/" + node.InstanceID }
-
-type cooldownBreaker struct {
-	mu       sync.Mutex
-	cooldown time.Duration
-	now      func() time.Time
-	failing  map[string]time.Time
-}
-
-func newCooldownBreaker(cooldown time.Duration) *cooldownBreaker {
-	return &cooldownBreaker{now: time.Now, cooldown: cmp.Or(cooldown, 15*time.Second), failing: make(map[string]time.Time)}
-}
-
-func (c *Client) failureKey(node strata.NodeLease) string {
-	if _, ok := c.nodes.(*EndpointDiscovery); ok {
-		return node.AdvertiseURL
-	}
-	return breakerKey(node)
-}
-
-func (b *cooldownBreaker) coolingDown(key string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	failed, ok := b.failing[key]
-	if !ok {
-		return false
-	}
-	if b.now().Sub(failed) >= b.cooldown {
-		delete(b.failing, key)
-		return false
-	}
-	return true
-}
-
-// recordFailure opens the breaker when the node itself is unreachable.
-func (b *cooldownBreaker) recordFailure(failureKey string, err error, parentCtx, nodeCtx context.Context) {
-	if status.Code(err) != codes.Unavailable && !(parentCtx.Err() == nil && errors.Is(nodeCtx.Err(), context.DeadlineExceeded)) {
-		return
-	}
-	b.mu.Lock()
-	now := b.now()
-	for key, failed := range b.failing {
-		if now.Sub(failed) >= b.cooldown {
-			delete(b.failing, key)
-		}
-	}
-	b.failing[failureKey] = now
-	b.mu.Unlock()
 }
 
 // conn returns the shared connection to a node instance. A new instance of
@@ -392,6 +373,8 @@ func fromStatus(node strata.NodeLease, err error) error {
 	switch st.Code() {
 	case codes.NotFound:
 		return fmt.Errorf("%w: %s", strata.ErrNotFound, st.Message())
+	case codes.FailedPrecondition:
+		return strata.ErrFileSnapshotExpired
 	case codes.InvalidArgument:
 		return fmt.Errorf("%w: %s", strata.ErrInvalidInput, st.Message())
 	case codes.DeadlineExceeded:

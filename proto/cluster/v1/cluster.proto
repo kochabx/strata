@@ -33,6 +33,9 @@ message FileInfo {
   google.protobuf.Timestamp modify_time = 4;
   // Creation time in Unix seconds (mtime when the filesystem has none).
   int64 birth_time = 5;
+  string fingerprint = 6;
+  reserved 7;
+  reserved "snapshot";
 }
 
 // RedactRule is a redaction rule decided by the server and applied on the
@@ -85,10 +88,19 @@ message ListFilesRequest {
   string contains = 3;
   int64 start_unix = 4;
   int64 end_unix = 5;
+  // Exclusive cursor from the previous Agent page.
+  bytes after = 6;
+  uint32 page_size = 7;
+  bool include_fingerprint = 8;
+  string snapshot = 9;
+  bool track_snapshot = 10;
 }
 
 message ListFilesResponse {
   repeated FileInfo files = 1;
+  bytes next = 2;
+  // Snapshot versions keyed by source for the files returned by this Agent.
+  map<string, string> source_snapshots = 3;
 }
 
 message ScanRequest {

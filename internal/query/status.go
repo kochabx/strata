@@ -61,6 +61,9 @@ func (r *Router) CheckStatus(ctx context.Context, req StatusRequest) (StatusResu
 		if err != nil {
 			return result, err
 		}
+		if err := strata.PrincipalFrom(ctx).CheckSource(f.SourceName); err != nil {
+			return result, err
+		}
 		status := &ArchiveStatus{File: FileInfoOf(f), Availability: f.Object.Availability, CheckedAt: f.Object.CheckedAt}
 		if r.deps.Thaw != nil {
 			thaw, err := r.deps.Thaw.ThawStatus(ctx, f.Object.Key)

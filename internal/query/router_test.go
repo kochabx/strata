@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/storage/fs"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -98,7 +99,7 @@ func (d dirStore) Sources() []string {
 	})
 }
 
-func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest, _ func(string, string)) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		for name, dir := range d {
 			if req.Source != "" && name != req.Source {
@@ -116,6 +117,13 @@ func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest) iter.Seq
 			}
 		}
 	}
+}
+
+func (d dirStore) SnapshotFingerprint(_ context.Context, f strata.FileInfo) string {
+	path := filepath.Join(d[f.Source], f.Name)
+	stat, _ := fs.Stat(path)
+	fingerprint, _ := fs.Fingerprint(path, stat)
+	return fingerprint
 }
 
 type osHotFile struct {
@@ -191,7 +199,9 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 		{ID: 3, MachineID: "m1", SourceName: "api", Name: "app.log", Metadata: strata.FileMetadata{Size: 5, BirthTime: 50},
 			Object: strata.ArchivedObject{Key: "k/missing", Size: 5}},
 	}}
-	nodes := NewLocalNodes(NewLocal("m1", dirStore{"api": dir}))
+	store := dirStore{"api": dir}
+	archives.files[1].Fingerprint = store.SnapshotFingerprint(t.Context(), strata.FileInfo{Source: "api", Name: "same.log"})
+	nodes := NewLocalNodes(NewLocal("m1", store))
 	return &fixture{
 		router:   NewRouter(cfg, Deps{Archives: archives, Objects: objects, Nodes: nodes}),
 		dir:      dir,
@@ -212,7 +222,7 @@ func TestFilesScopesAndHotColdDedup(t *testing.T) {
 	f := newFixture(t, Config{})
 	ctx := t.Context()
 	for scope, want := range map[strata.Scope][]string{
-		// same.log is live with the archived size: only the archive is shown.
+		// same.log matches the archived fingerprint: only the archive is shown.
 		// app.log grew past its archived copy: the live file stays visible.
 		strata.ScopeAll:      {"local:app.log", "archived:same.log", "archived:old.log", "archived:app.log"},
 		strata.ScopeLocal:    {"local:app.log", "local:same.log"},
@@ -584,12 +594,12 @@ func TestSearchResumeAfterSkipsReturnedMatches(t *testing.T) {
 
 type incompleteStore struct{ dirStore }
 
-func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest, _ func(string, string)) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		if !yield(strata.FileInfo{}, errors.New("directory not readable")) {
 			return
 		}
-		s.dirStore.List(ctx, req)(yield)
+		s.dirStore.List(ctx, req, nil)(yield)
 	}
 }
 
@@ -659,18 +669,14 @@ func TestSearchMaxMatchesIsPerCallTotal(t *testing.T) {
 	}
 }
 
-func (m *memArchives) LatestSizes(ctx context.Context, keys []strata.FileKey) (map[strata.FileKey]int64, error) {
-	sizes := make(map[strata.FileKey]int64)
-	for _, key := range keys {
-		page, err := m.Query(ctx, strata.Filter{MachineID: key.MachineID, SourceName: key.Source, Name: key.Name}, strata.PageRequest{Limit: 1})
-		if err != nil {
-			return nil, err
-		}
-		if len(page.Files) > 0 {
-			sizes[key] = page.Files[0].Metadata.Size
+func (m *memArchives) MatchingCopies(_ context.Context, filter strata.Filter, keys []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error) {
+	found := make(map[strata.ArchiveIdentity]bool)
+	for _, file := range m.files {
+		if filter.TimeRange.Overlaps(file.Metadata.BirthTime, file.Metadata.ModifyTime) && slices.Contains(keys, file.Identity()) {
+			found[file.Identity()] = true
 		}
 	}
-	return sizes, nil
+	return found, nil
 }
 
 type measuredArchives struct {
@@ -678,9 +684,9 @@ type measuredArchives struct {
 	batches []int
 }
 
-func (m *measuredArchives) LatestSizes(ctx context.Context, keys []strata.FileKey) (map[strata.FileKey]int64, error) {
+func (m *measuredArchives) MatchingCopies(ctx context.Context, filter strata.Filter, keys []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error) {
 	m.batches = append(m.batches, len(keys))
-	return m.memArchives.LatestSizes(ctx, keys)
+	return m.memArchives.MatchingCopies(ctx, filter, keys)
 }
 
 func TestFilesDeduplicatesWithOneBatch(t *testing.T) {
@@ -723,5 +729,69 @@ func TestRouterModeScopes(t *testing.T) {
 	}
 	if _, err := archive.Read(t.Context(), ReadRequest{Location: strata.LocationLocal}); !errors.Is(err, errOnlineDisabled) {
 		t.Fatalf("read: %v", err)
+	}
+}
+
+func TestRestrictedArchiveReadChecksSourceBeforeOpeningObject(t *testing.T) {
+	objects := &memObjects{data: map[string][]byte{"secret.log": []byte("secret\n")}}
+	router := NewRouter(Config{Mode: strata.ModeArchive}, Deps{
+		Archives: &memArchives{files: []*strata.File{{
+			ID: 1, SourceName: "secret", Name: "secret.log",
+			Object: strata.ArchivedObject{Key: "secret.log", Size: 7},
+		}}},
+		Objects: objects,
+	})
+	ctx := strata.WithPrincipal(t.Context(), &strata.Principal{AllowedSources: []string{"allowed"}})
+	_, err := router.Read(ctx, ReadRequest{ArchiveID: 1})
+	if !errors.Is(err, strata.ErrForbidden) || objects.reads.Load() != 0 {
+		t.Fatalf("read returned %v with %d object reads", err, objects.reads.Load())
+	}
+}
+
+func TestFilesCursorKeepsOriginalWindow(t *testing.T) {
+	f := newFixture(t, Config{})
+	req := FilesRequest{Scope: strata.ScopeLocal, Limit: 1}
+	first, err := f.router.Files(t.Context(), req)
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("first page: %+v, %v", first, err)
+	}
+	req.Cursor = first.NextCursor
+	req.Filter.TimeRange.Start = time.Now().Add(time.Hour).Unix()
+	second, err := f.router.Files(t.Context(), req)
+	if err != nil || len(second.Files) != 1 || second.Files[0].Name != "same.log" {
+		t.Fatalf("second page: %+v, %v", second, err)
+	}
+	req.Filter.SourceName = "another"
+	if _, err := f.router.Files(t.Context(), req); !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("changed filter: %v", err)
+	}
+}
+
+func TestSameSizeChangedLogRemainsVisible(t *testing.T) {
+	f := newFixture(t, Config{})
+	if err := os.WriteFile(filepath.Join(f.dir, "same.log"), []byte("ERROR altered content!\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeAll, Filter: strata.Filter{Name: "same.log"}})
+	if err != nil || !slices.Contains(names(result.Files), "local:same.log") {
+		t.Fatalf("changed file hidden: %+v, %v", result, err)
+	}
+	search, err := f.router.Search(t.Context(), SearchRequest{
+		Scope: strata.ScopeAll, Text: "altered", Filter: strata.Filter{
+			Name: "same.log", TimeRange: strata.TimeRange{Start: 1},
+		},
+	})
+	if err != nil || len(search.Files) == 0 || search.Files[0].Location != strata.LocationLocal || len(search.Files[0].Matches) != 1 {
+		t.Fatalf("changed log content hidden: %+v, %v", search, err)
+	}
+}
+
+func TestArchiveOutsideWindowDoesNotHideLiveFile(t *testing.T) {
+	f := newFixture(t, Config{})
+	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeAll, Filter: strata.Filter{
+		Name: "same.log", TimeRange: strata.TimeRange{Start: 201},
+	}})
+	if err != nil || !slices.Contains(names(result.Files), "local:same.log") {
+		t.Fatalf("live file hidden by archive outside query: %+v, %v", result, err)
 	}
 }
