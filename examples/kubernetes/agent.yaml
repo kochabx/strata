@@ -1,7 +1,7 @@
 # Agent DaemonSet: one strata agent per node archives local files and serves
 # hot reads to strata server over the internal port 9090. Deploy server.yaml for
 # the query API and MCP. Build/load strata:local for local use; use an immutable
-# registry tag/digest in production. Create Secret strata (secret.example.yaml)
+# registry tag/digest in production. Create Secret strata (secret.yaml)
 # and run `strata admin migrate` before deployment.
 apiVersion: v1
 kind: ConfigMap

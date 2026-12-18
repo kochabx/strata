@@ -7,7 +7,7 @@
 ## Hybrid 模式安装
 
 1. 创建数据库和桶，使用与部署相同的数据库配置执行 `strata -c config.local.yaml admin migrate`，其中 `config.local.yaml` 使用 `mode: hybrid` 和相同数据库。
-2. 从 `examples/kubernetes/secret.example.yaml` 复制 Secret，填写凭证和令牌后创建到目标命名空间。所有 Agent / Server 共用 `CLUSTER_TOKEN`（至少 32 字符）。
+2. 从 [Hybrid Secret 示例](../examples/kubernetes/secret.yaml) 复制 Secret，填写凭证和令牌后创建到目标命名空间。所有 Agent / Server 共用 `CLUSTER_TOKEN`（至少 32 字符）。
 3. 创建自己的 `values.local.yaml`，覆盖数据库地址、S3 区域、来源路径和镜像版本：
 
 ```yaml
@@ -41,11 +41,11 @@ helm upgrade --install strata ./charts -n strata -f values.local.yaml
 kubectl -n strata port-forward svc/strata 8080:8080
 ```
 
-默认从 Secret 注入 `DATABASE_PASSWORD`、`STORAGE_S3_BUCKET`、`STORAGE_S3_ACCESSKEY`、`STORAGE_S3_SECRETKEY`、`STORAGE_S3_KMS_KEY_ID`、`CLUSTER_TOKEN`、`API_TOKEN` 和 `API_TOKEN_AI`。S3 访问密钥留空时使用 AWS 默认凭证链。配置中的 `${…}` 由 Strata 在运行时展开，避免将凭证写入 ConfigMap。
+默认从 Secret 注入 `DATABASE_PASSWORD`、`STORAGE_S3_BUCKET`、`STORAGE_S3_ACCESSKEY`、`STORAGE_S3_SECRETKEY`、`STORAGE_S3_KMS_KEY_ID`、`CLUSTER_TOKEN` 和 `API_TOKEN`。S3 访问密钥留空时使用 AWS 默认凭证链。配置中的 `${…}` 由 Strata 在运行时展开，避免将凭证写入 ConfigMap。
 
 ## Online 模式安装
 
-Online 模式通过 Agent 查询在线文件，无需 PostgreSQL、S3 或数据库迁移。在目标命名空间创建 `existingSecret` 指定的 Secret，提供 `CLUSTER_TOKEN`（至少 32 字符）、`API_TOKEN` 和 `API_TOKEN_AI`。
+Online 模式通过 Agent 查询在线文件，无需 PostgreSQL、S3 或数据库迁移。复制 [Online Secret 示例](../examples/kubernetes/secret.online.example.yaml)，分别填入至少 32 字符的 `CLUSTER_TOKEN` 和 `API_TOKEN`。保存为 `secret.online.local.yaml`，并应用到与 Chart 相同的命名空间。
 
 ```yaml
 # values.online.yaml
@@ -56,10 +56,34 @@ agent:
 ```
 
 ```bash
+kubectl -n strata apply -f secret.online.local.yaml
 helm upgrade --install strata ./charts -n strata -f values.online.yaml
 ```
 
 启用 Agent 时，Chart 创建名为 `<fullname>-agent-headless` 的 Headless Service。Server 启用集群且发现地址为空时，通过该 Service 的 DNS 记录发现同一 release 的 Agent Pod。可通过 `server.config.cluster.server.discovery.endpoints` 手动指定地址。使用 `agent.enabled: false` 只部署集群查询 Server 时，需要显式提供可达的 Agent 地址。跨 release 访问还需确保 Agent 的 NetworkPolicy 允许该 Server 访问 9090。
+
+## API 和 MCP 令牌
+
+默认使用 `API_TOKEN` 访问 HTTP API 和 MCP，Airlock 的上游 Bearer token 也使用该值。默认令牌可访问所有已配置来源。
+
+需要给 Airlock 单独的只读查询令牌时，在 Secret 中添加 `API_TOKEN_AI`，并在 values 中替换整个令牌列表：
+
+```yaml
+server:
+  config:
+    server:
+      auth:
+        tokens:
+        - name: api
+          value: ${API_TOKEN}
+          scopes: [api]
+        - name: ai-readonly
+          value: ${API_TOKEN_AI}
+          scopes: [mcp]
+          allowedSources: [files]
+```
+
+此时 Airlock 使用 `API_TOKEN_AI`。此前使用独立 MCP 令牌的部署可在升级前应用此覆盖。
 
 ## 配置
 

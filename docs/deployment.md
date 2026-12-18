@@ -56,7 +56,8 @@ Helm Chart 默认以 hybrid 模式部署 Agent DaemonSet 和 Server Deployment�
 
 | 文件 | 内容 |
 | --- | --- |
-| [secret.example.yaml](../examples/kubernetes/secret.example.yaml) | 数据库、S3 凭证，`CLUSTER_TOKEN` 与 API 令牌 |
+| [secret.yaml](../examples/kubernetes/secret.yaml) | 数据库、S3 凭证，`CLUSTER_TOKEN` 与 API 令牌 |
+| [secret.online.example.yaml](../examples/kubernetes/secret.online.example.yaml) | Helm online 模式所需的 `CLUSTER_TOKEN` 和 `API_TOKEN` |
 | [agent.yaml](../examples/kubernetes/agent.yaml) | Agent ConfigMap、DaemonSet（`strata agent`，端口 8080 监控 / 9090 内网 RPC）及只允许 Server 访问 9090 的 NetworkPolicy |
 | [server.yaml](../examples/kubernetes/server.yaml) | Server ConfigMap（鉴权、MCP、脱敏、帧缓存）、Deployment（2 副本，无宿主机挂载）与 Service `strata` |
 
@@ -74,9 +75,9 @@ kubectl logs -f ds/strata-agent
 ```bash
 kubectl port-forward svc/strata 8080:8080
 
-# 在另一个终端执行，API_TOKEN_OPS 为 Secret 中的 API 令牌。
+# 在另一个终端执行，API_TOKEN 为 Secret 中的 API 令牌。
 export STRATA_SERVER=http://127.0.0.1:8080
-export STRATA_TOKEN="$API_TOKEN_OPS"
+export STRATA_TOKEN="$API_TOKEN"
 strata admin nodes
 strata search ERROR -a files --range 1h
 ```

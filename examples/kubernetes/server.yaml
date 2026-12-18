@@ -1,6 +1,6 @@
 # Server Deployment: stateless query API, MCP and hot/cold search. It needs no
 # host mounts and can run several replicas. Uses Secret strata
-# (secret.example.yaml); CLUSTER_TOKEN must match the agents.
+# (secret.yaml); CLUSTER_TOKEN must match the agents.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,13 +17,9 @@ data:
       auth:
         enabled: true
         tokens:
-          - name: ops
-            value: ${API_TOKEN_OPS}
-            scopes: [api]
-          - name: ai-readonly
-            value: ${API_TOKEN_AI}
-            allowedSources: [files]
-            scopes: [mcp] # MCP only; omit scopes for api only
+          - name: api
+            value: ${API_TOKEN}
+            scopes: [api, mcp]
     database:
       host: postgres
       port: 5432
