@@ -117,33 +117,3 @@ server:
 helm lint charts
 helm template strata charts -f values.local.yaml
 ```
-
-## 接入 Airlock MCP Gateway
-
-启用 `mcpGateway.enabled: true` 后，Chart 创建 HTTPRoute，将 Gateway 的
-`/strata/mcp` 重写为 Strata Server 的 `/mcp`。Server 入站 NetworkPolicy 仅放行
-该 Gateway 的 Envoy 代理访问 HTTP 端口。直接访问 Server 的 CLI、脚本和监控如需保留，
-须为实际调用方配置额外入站规则。
-
-部署到 `devops` 前，将 `devops` 加入现有 `mcp-gateway/mcp` Gateway 的
-`mcp-https` listener 的 `allowedRoutes.namespaces` 选择器，保留已有命名空间。
-确认 HTTPRoute 的 `Accepted` 和 `ResolvedRefs` 均为 `True`。
-
-```yaml
-# 合并到部署 values
-mode: online
-mcpGateway:
-  enabled: true
-```
-
-在 Airlock 安装 Streamable HTTP 上游，复用现有 MCP Gateway 的 CA 和客户端证书。
-将 Strata 令牌注入 Airlock 进程的 `STRATA_MCP_TOKEN`，默认使用 Strata 的
-`API_TOKEN`，配置独立 MCP 令牌时使用对应凭据。
-
-```yaml
-upstreams:
-  strata:
-    transport: http
-    endpoint: https://mcp.mcp-gateway.svc.cluster.local/strata/mcp
-    secretRef: "env:STRATA_MCP_TOKEN"
-```

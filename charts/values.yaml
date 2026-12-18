@@ -185,13 +185,3 @@ server:
       drop:
       - ALL
   replicaCount: 2
-
-# Opt in to the shared Envoy MCP Gateway and restrict Server ingress to its proxy.
-mcpGateway:
-  enabled: false
-  name: mcp
-  namespace: mcp-gateway
-  listener: mcp-https
-  hostname: mcp.mcp-gateway.svc.cluster.local
-  proxyNamespace: envoy-gateway-system
-  path: /strata/mcp
