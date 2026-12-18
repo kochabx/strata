@@ -117,3 +117,5 @@ server:
 helm lint charts
 helm template strata charts -f values.local.yaml
 ```
+
+通过 Airlock 和 Envoy Gateway 接入 MCP，见 [Kubernetes 接入示例](../examples/kubernetes/README.md)。

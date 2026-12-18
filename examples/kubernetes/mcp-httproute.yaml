@@ -1,0 +1,28 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: strata-mcp
+  namespace: devops
+spec:
+  parentRefs:
+    - name: mcp
+      namespace: mcp-gateway
+      sectionName: mcp-https
+  hostnames:
+    - mcp.mcp-gateway.svc.cluster.local
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /strata/mcp
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /mcp
+      backendRefs:
+        - name: strata
+          port: 8080
+      timeouts:
+        request: 300s

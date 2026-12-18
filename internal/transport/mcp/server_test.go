@@ -20,6 +20,14 @@ type fakeReader struct {
 	search query.SearchRequest
 }
 
+func (f *fakeReader) Files(_ context.Context, req query.FilesRequest) (query.FilesResult, error) {
+	return query.FilesResult{Files: []strata.FileInfo{{Source: req.Filter.SourceName, Name: req.Filter.Contains, Location: strata.LocationLocal}}}, nil
+}
+
+func (f *fakeReader) Read(_ context.Context, req query.ReadRequest) (strata.ReadResult, error) {
+	return strata.ReadResult{File: strata.FileInfo{Source: req.Source, Name: req.Name, ID: req.ArchiveID}}, nil
+}
+
 func (f *fakeReader) Search(_ context.Context, req query.SearchRequest) (query.SearchResult, error) {
 	f.search = req
 	if _, err := (strataMatcher{req}).check(); err != nil {
@@ -126,7 +134,7 @@ func TestToolSetIsReadOnlyByDefault(t *testing.T) {
 		}
 	}
 	// Status and thaw are CLI operations, never agent tools.
-	if got := strings.Join(names, ","); got != "search_content" {
+	if got := strings.Join(names, ","); got != "list_files,read_file,search_content" {
 		t.Fatalf("tools=%s", got)
 	}
 }
@@ -331,7 +339,7 @@ func TestDiscoverSendsInstructions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"case-sensitive", "(?i)", "has_more", "138****5678"} {
+	for _, want := range []string{"list_files", "read_file", "search_content", "source permissions", "redact"} {
 		if !strings.Contains(result.Instructions, want) {
 			t.Fatalf("instructions missing %q:\n%s", want, result.Instructions)
 		}
@@ -427,5 +435,22 @@ func TestOnlineToolSearchWithoutTimeWindow(t *testing.T) {
 	result := call(t, session, "search_content", map[string]any{"text": "hello"}, nil)
 	if result.IsError || reader.search.Filter.TimeRange.Start != 0 || reader.search.Text != "hello" {
 		t.Fatalf("search=%+v error=%s", reader.search, errorText(result))
+	}
+}
+
+func TestFileTools(t *testing.T) {
+	session := connect(t, New(&fakeReader{}, Options{Principal: &strata.Principal{AllowedSources: []string{"api"}}}))
+	var files query.FilesResult
+	call(t, session, "list_files", map[string]any{"source": "api", "filename_contains": "empty.log"}, &files)
+	if len(files.Files) != 1 || files.Files[0].Name != "empty.log" || files.Files[0].Size != 0 {
+		t.Fatalf("files = %+v", files)
+	}
+	var read strata.ReadResult
+	call(t, session, "read_file", map[string]any{"source": "api", "name": "empty.log", "tail": 10}, &read)
+	if read.File.Name != "empty.log" || len(read.Lines) != 0 {
+		t.Fatalf("read = %+v", read)
+	}
+	if text := errorText(call(t, session, "read_file", map[string]any{"archive_id": 7, "source": "secret"}, nil)); !strings.Contains(text, "allowed sources: api") {
+		t.Fatalf("read_file: %s", text)
 	}
 }

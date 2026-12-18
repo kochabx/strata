@@ -59,7 +59,11 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 		if err != nil {
 			return strata.ReadResult{}, err
 		}
-		return r.readArchived(ctx, FileInfoOf(f), req)
+		file := FileInfoOf(f)
+		if req.Source != "" && req.Source != file.Source {
+			return strata.ReadResult{}, fmt.Errorf("%w: archive ID %d in source %q", strata.ErrNotFound, req.ArchiveID, req.Source)
+		}
+		return r.readArchived(ctx, file, req)
 	}
 	if req.Source == "" || req.Name == "" {
 		return strata.ReadResult{}, fmt.Errorf("%w: supply an archive ID, or source and name", strata.ErrInvalidInput)

@@ -17,6 +17,8 @@ import (
 
 // Reader is the unified hot/cold read path.
 type Reader interface {
+	Files(context.Context, query.FilesRequest) (query.FilesResult, error)
+	Read(context.Context, query.ReadRequest) (strata.ReadResult, error)
 	Search(context.Context, query.SearchRequest) (query.SearchResult, error)
 	ListNodes(context.Context) ([]strata.NodeLease, error)
 }
@@ -47,17 +49,17 @@ func ServeStdio(ctx context.Context, server *mcpsdk.Server) error {
 
 const searchUseCases = "Search Strata-managed logs to investigate incidents, look up a request ID or trace ID, find errors or timeouts, or retrieve surrounding log lines. "
 
-const searchUsage = "Supply exactly one of text (case-sensitive substring) or regex (RE2, per line). " +
-	"Use before_lines and after_lines for context. When has_more is true, pass cursor with the same search arguments."
+const searchUsage = "Supply one body matcher. Use text for a case-sensitive substring or regex for per-line RE2, including (?i) for case-insensitive matching. " +
+	"Use before_lines and after_lines for context. With has_more, pass cursor with the same search arguments. " +
+	"Zero matching lines do not establish that a file is absent. Searchable masked fields can be matched with their full original value using text. Returned lines show the masked value."
 
 // serverInstructions is returned by server/discover.
-const serverInstructions = `Use search_content when the user needs evidence from Strata-managed logs.
+const serverInstructions = `Choose the tool by intent: list_files finds files, read_file views a known file, and search_content finds matching lines.
 
-- source is the exact configured log collection name. Use filename_contains for a service name that appears in its filenames. Use filename_pattern only for archive searches because it excludes live files.
-- With an unrestricted credential, omit source to search across collections. With a restricted credential, specify an allowed source. If needed, read strata://sources when available or use the allowed names listed in a source permission error.
-- Use text for a case-sensitive literal search, or regex with (?i) for case-insensitive searches and explicit boundaries for exact identifiers. For precise lookups, omit context lines. The result's window shows the time range used to select files. Widen an inferred window if needed.
-- Follow has_more until the search is exhausted. Report no matches only if all pages have zero matches and final coverage is complete. Report any issues that limited coverage. Archives in cold storage require an operator to thaw them with strata storage thaw.
-- Results may be redacted by server policy. Secrets such as passwords and tokens are masked before matching. Fields marked searchable by policy, such as phone numbers, can be found by searching the complete original value with text. Returned lines still show the masked form, e.g. 138****5678.`
+- Respect source permissions. Use strata://sources when available to discover accessible sources and nodes.
+- Use dates from the request or filename to select the time window. For broad searches, cover the available live and archived logs.
+- Qualify empty results when warnings, issues or unread pages limit coverage. Cold archives may require operator thawing.
+- Server policy may redact log contents.`
 
 func New(reader Reader, opts Options) *mcpsdk.Server {
 	opts.MaxResultBytes = cmp.Or(opts.MaxResultBytes, defaultMaxResultBytes)
@@ -70,11 +72,12 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 			SupportedProtocolVersions: []string{"2026-07-28"},
 		},
 	)
+	t.registerFileTools(server)
 	searchTool := &mcpsdk.Tool{
 		Name: "search_content",
 		Description: searchUseCases +
 			"Searches live files and archives according to the deployment (scope all, local or archived). " +
-			"Pass since as a lookback or a timestamp with a timezone. Use 24h when the user gives no time range. " +
+			"Pass since as a lookback or a timestamp with a timezone. Start with 24h if neither the request nor the filename indicates a time range. " +
 			searchUsage,
 		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
 	}

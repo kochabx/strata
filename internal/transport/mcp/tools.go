@@ -34,13 +34,13 @@ func (t *tools) run(ctx context.Context, fn func(context.Context) error) error {
 type filterArgs struct {
 	Scope            string `json:"scope,omitzero" jsonschema:"all (default), local (live files on agents) or archived (object storage)"`
 	MachineID        string `json:"machine_id,omitzero" jsonschema:"Exact machine ID of the producing agent"`
-	Source           string `json:"source,omitzero" jsonschema:"Exact configured log source name (a log collection such as files), not a service or application name. If unsure, omit it: unrestricted tokens then search every source, and a restricted token's error lists the allowed names. If the service name appears in its filenames, use filename_contains. Use filename_pattern only for archive searches"`
+	Source           string `json:"source,omitzero" jsonschema:"Exact configured log source name, such as files. Omit to search all sources with an unrestricted credential"`
 	Group            string `json:"group,omitzero" jsonschema:"Exact archive display group"`
 	Name             string `json:"name,omitzero" jsonschema:"Exact source-relative filename"`
-	FilenameContains string `json:"filename_contains,omitzero" jsonschema:"Substring of the source-relative filename"`
+	FilenameContains string `json:"filename_contains,omitzero" jsonschema:"Substring of the source-relative filename. Use for a log basename, path fragment, or service directory in live and archived files"`
 	FilenamePattern  string `json:"filename_pattern,omitzero" jsonschema:"POSIX regular expression matched against the source-relative filename of archives, e.g. app-2026-12-0[1-3]; only archives are searched when it is set"`
 	Fingerprint      string `json:"fingerprint,omitzero" jsonschema:"Exact file fingerprint"`
-	Since            string `json:"since" jsonschema:"Required. Start of the time window: a lookback from now such as 30m, 24h or 7d (use 24h when the user names no time; widen if nothing is found), or a time with a zone offset such as 2026-12-03T20:00:00+08:00. Files last written at or after it are searched"`
+	Since            string `json:"since" jsonschema:"Required. Start of the time window: a lookback from now such as 30m, 24h or 7d, or a timestamp with a zone offset. Cover dates in the request or filename. Otherwise start with 24h and widen as needed. Files last written at or after it are searched"`
 	Until            string `json:"until,omitzero" jsonschema:"Optional end of the time window, in the same forms as since (2h means two hours ago); files created before it are searched. Omit to search up to now"`
 	Cursor           string `json:"cursor,omitzero" jsonschema:"Cursor returned when has_more is true; pass the same arguments"`
 }

@@ -55,11 +55,20 @@ HTTP 令牌及其来源权限在 `server.auth.tokens` 中设置。
 
 ## Agent 如何选择 Strata
 
-在宿主中配置 Strata 后，宿主可通过 `tools/list` 获取 `search_content` 的描述和参数，并将工具提供给模型。`server/discover` 用于读取已连接服务的能力和使用说明。排查事故、查找请求 ID 或 trace ID、定位报错和超时、获取日志上下文都适合调用 `search_content`。
+在宿主中配置 Strata 后，宿主可通过 `tools/list` 获取三个工具的描述和参数，并将工具提供给模型。`server/discover` 用于读取已连接服务的能力和使用说明。排查事故、查找请求 ID 或 trace ID、定位报错和超时、获取日志上下文都适合调用 `search_content`。
 
 如果宿主接入了多个日志工具，并希望 Agent 优先查询 Strata 托管的应用日志，可以在宿主的 Agent 指令中写入「查询 Strata 托管的应用日志、请求 ID 或事故线索时，优先使用 Strata 的 `search_content`」。
 
 ## 工具与示例
+
+| 工具 | 用法 |
+| --- | --- |
+| `list_files` | 按来源、文件名或时间查找文件，包括空文件。默认查询部署支持的在线和归档范围。查看 `warnings`，用 `next_cursor` 翻页 |
+| `read_file` | 用列表返回的来源、完整相对路径和机器 ID 读取在线文件，也可用归档 ID 读取指定版本。使用 `from` / `count` 读指定行，或用 `tail` 读末尾 |
+| `search_content` | 按关键词或正则查找正文并获取上下文 |
+
+例如先调用 `list_files`，传入 `{"source":"files","filename_contains":"access_2026_12_10_16.log"}`。
+找到文件后，用 `read_file` 传入对应的文件标识和 `tail: 10`。受限凭证需要显式传入允许的来源，包括按归档 ID 读取时。
 
 `search_content` 接受区分大小写的 `text` 或逐行 RE2 `regex`，两者选一。可用 `strata://sources` 查看当前凭证可用的来源和节点，用 `investigate-logs` 生成排查提示。受限凭证须在查询中明确指定允许的 `source`。
 

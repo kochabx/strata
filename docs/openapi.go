@@ -528,7 +528,7 @@ var OpenAPIJSON = []byte(`{
     "/mcp": {
       "post": {
         "summary": "MCP Streamable HTTP endpoint",
-        "description": "Requires MCP 2026-07-28. Tool search_content (read-only; thawing is CLI-only); resource strata://sources; prompt investigate-logs.",
+        "description": "Requires MCP 2026-07-28. Tools list_files, read_file, and search_content (read-only; thawing is CLI-only); resource strata://sources; prompt investigate-logs.",
         "operationId": "mcp",
         "tags": [
           "mcp"
