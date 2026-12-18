@@ -1,0 +1,30 @@
+{{- if and .Values.server.enabled .Values.mcpGateway.enabled }}
+{{- $gateway := .Values.mcpGateway }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "strata.fullname" . }}-mcp
+spec:
+  parentRefs:
+    - name: {{ $gateway.name | quote }}
+      namespace: {{ $gateway.namespace | quote }}
+      sectionName: {{ $gateway.listener | quote }}
+  hostnames:
+    - {{ $gateway.hostname | quote }}
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: {{ $gateway.path | quote }}
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /mcp
+      backendRefs:
+        - name: {{ include "strata.fullname" . }}
+          port: {{ .Values.service.port }}
+      timeouts:
+        request: 300s
+{{- end }}
