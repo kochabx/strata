@@ -1,0 +1,9 @@
+{{- if .Values.agent.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "strata.fullname" . }}-agent
+data:
+  config.yaml: |
+{{ include "strata.config" (dict "mode" .Values.mode "config" .Values.agent.config) | indent 4 }}
+{{- end }}

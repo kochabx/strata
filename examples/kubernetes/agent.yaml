@@ -1,0 +1,202 @@
+# Agent DaemonSet: one strata agent per node archives local files and serves
+# hot reads to strata server over the internal port 9090. Deploy server.yaml for
+# the query API and MCP. Build/load strata:local for local use; use an immutable
+# registry tag/digest in production. Create Secret strata (secret.example.yaml)
+# and run `strata admin migrate` before deployment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: strata-agent
+data:
+  config.yaml: |
+    mode: hybrid
+    # Agents expose only /health, /ready and /metrics on :8080.
+    server:
+      http:
+        address: :8080
+    database:
+      host: postgres
+      port: 5432
+      user: strata
+      password: ${DATABASE_PASSWORD}
+      name: strata
+      sslMode: require
+      timezone: Asia/Shanghai
+      logLevel: silent
+    storage:
+      s3:
+        region: us-east-1
+        bucket: ${STORAGE_S3_BUCKET}
+        endpoint: ''
+        accessKey: ${STORAGE_S3_ACCESSKEY}
+        secretKey: ${STORAGE_S3_SECRETKEY}
+        pathStyle: false
+        waitAfterUpload: false
+        kmsKeyID: ${STORAGE_S3_KMS_KEY_ID}
+        storageClass: STANDARD_IA # STANDARD / STANDARD_IA / ONEZONE_IA / GLACIER_IR / GLACIER / DEEP_ARCHIVE / INTELLIGENT_TIERING
+        lifecycle:
+          expirationDays: 0
+    sources:
+      - name: files
+        path: /data/files
+        match:
+          include: []
+          exclude: []
+        compression: 0
+        ready:
+          minAge: 0s
+          minIdle: 5m
+        retention:
+          # The source volume is writable; retain files unless deletion is explicitly enabled.
+          archivedAction: retain
+          excludedMaxAge: 0s
+    archive:
+      schedule:
+        push:
+          enabled: true
+          interval: "@every 1h"
+        disk:
+          # Disk cleanup requires a writable source volume and retention changes.
+          enabled: false
+          interval: '@every 1h'
+          threshold: 80
+      shutdownTimeout: 30s
+      workers:
+        process: 1
+        upload: 1
+      timeout: 1h
+      limits:
+        readBytesPerSecond: 20MiB # per second
+        uploadBytesPerSecond: 20MiB # per second
+    query:
+      readBytesPerSecond: 20MiB
+    cluster:
+      enabled: true
+      token: ${CLUSTER_TOKEN}
+      agent:
+        address: :9090
+        advertiseUrl: ${POD_IP}:9090
+        heartbeatInterval: 10s
+        leaseTTL: 30s
+    log:
+      level: info
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: strata-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: strata
+      app.kubernetes.io/component: agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: strata
+        app.kubernetes.io/component: agent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 300
+      priorityClassName: system-node-critical
+      containers:
+        - name: strata
+          image: strata:local
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+          args: ["agent", "--config", "/etc/strata/config.yaml"]
+          envFrom:
+            - secretRef:
+                name: strata
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: internal
+              containerPort: 9090
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/strata
+              readOnly: true
+            - name: files
+              mountPath: /data/files
+            - name: machine-id
+              mountPath: /etc/machine-id
+              readOnly: true
+            - name: temporary
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: strata-agent
+        - name: files
+          hostPath:
+            path: /data/log
+            type: Directory
+        - name: machine-id
+          hostPath:
+            path: /etc/machine-id
+            type: File
+        - name: temporary
+          emptyDir:
+            sizeLimit: 2Gi
+---
+# Only strata server pods may reach the agents' internal port.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strata-agent-internal
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: strata
+      app.kubernetes.io/component: agent
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: strata
+              app.kubernetes.io/component: server
+      ports:
+        - port: 9090
+    - ports:
+        - port: 8080 # monitoring

@@ -1,0 +1,323 @@
+package query
+
+import (
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/strata"
+)
+
+// HotFile is an open local file with a size snapshot taken at open; reads
+// never go past that size, so a growing file reads consistently.
+type HotFile interface {
+	io.ReaderAt
+	Size() int64
+	Close() error
+}
+
+// HotStore reads local source trees inside their sandbox.
+type HotStore interface {
+	List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error]
+	Open(ctx context.Context, source, name string) (HotFile, error)
+	Sources() []string
+}
+
+// Local defaults bound one hot scan slice when the caller sends none.
+const (
+	defaultScanBytes   = 256 << 20
+	defaultScanTimeout = 30 * time.Second
+	maxLocalFiles      = 10000
+	maxReadLines       = 1000
+
+	defaultSearchConcurrency = 4
+)
+
+// Local executes hot reads on this machine. Agents serve it over the internal
+// RPC; standalone mode calls it in process.
+type Local struct {
+	machineID string
+	store     HotStore
+
+	mu        sync.Mutex
+	redactors map[uint64]cachedRedactor
+	regex     []cachedLocalQuery
+}
+
+// maxCachedRedactors bounds distinct rule sets kept compiled; the server
+// normally sends the same rules with every request.
+const maxCachedRedactors = 16
+
+func NewLocal(machineID string, store HotStore) *Local {
+	return &Local{machineID: machineID, store: store, redactors: make(map[uint64]cachedRedactor)}
+}
+
+type cachedRedactor struct {
+	rules    []strata.RedactRule
+	compiled *content.Redactor
+}
+
+type cachedLocalQuery struct {
+	regex string
+	query *content.Query
+}
+
+func ruleHash(rules []strata.RedactRule) uint64 {
+	h := xxhash.New()
+	var buffer [8]byte
+	number := func(n int) { binary.LittleEndian.PutUint64(buffer[:], uint64(n)); _, _ = h.Write(buffer[:]) }
+	str := func(s string) { number(len(s)); _, _ = h.WriteString(s) }
+	for _, r := range rules {
+		str(r.Name)
+		str(r.Pattern)
+		str(r.Replacement)
+		number(r.KeepPrefix)
+		number(r.KeepSuffix)
+		if r.Searchable {
+			number(1)
+		} else {
+			number(0)
+		}
+		number(len(r.Sources))
+		for _, source := range r.Sources {
+			str(source)
+		}
+	}
+	return h.Sum64()
+}
+
+func equalRule(a, b strata.RedactRule) bool {
+	return a.Name == b.Name && a.Pattern == b.Pattern && a.Replacement == b.Replacement &&
+		a.KeepPrefix == b.KeepPrefix && a.KeepSuffix == b.KeepSuffix && a.Searchable == b.Searchable &&
+		slices.Equal(a.Sources, b.Sources)
+}
+
+// redactor returns the compiled rules, compiling each distinct set once.
+func (l *Local) redactor(rules []strata.RedactRule) (*content.Redactor, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	key := ruleHash(rules)
+	l.mu.Lock()
+	cached, ok := l.redactors[key]
+	l.mu.Unlock()
+	if ok && slices.EqualFunc(cached.rules, rules, equalRule) {
+		return cached.compiled, nil
+	}
+	redactor, err := content.NewRedactor(nil, rules)
+	if err != nil {
+		return nil, err
+	}
+	copied := slices.Clone(rules)
+	for i := range copied {
+		copied[i].Sources = slices.Clone(copied[i].Sources)
+	}
+	l.mu.Lock()
+	if len(l.redactors) >= maxCachedRedactors {
+		clear(l.redactors)
+	}
+	l.redactors[key] = cachedRedactor{rules: copied, compiled: redactor}
+	l.mu.Unlock()
+	return redactor, nil
+}
+
+func (l *Local) matcher(m content.Matcher) (*content.Query, error) {
+	if m.Regex == "" || m.Text != "" {
+		return m.Compile()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, cached := range l.regex {
+		if cached.regex == m.Regex {
+			copy(l.regex[1:i+1], l.regex[:i])
+			l.regex[0] = cached
+			return cached.query, nil
+		}
+	}
+	query, err := m.Compile()
+	if err != nil {
+		return nil, err
+	}
+	const limit = 32
+	if len(l.regex) < limit {
+		l.regex = append(l.regex, cachedLocalQuery{})
+	}
+	copy(l.regex[1:], l.regex)
+	l.regex[0] = cachedLocalQuery{regex: m.Regex, query: query}
+	return query, nil
+}
+
+// Files lists local files sorted by source and name.
+func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) ([]strata.FileInfo, error) {
+	files := []strata.FileInfo{}
+	var incomplete error
+	for file, err := range l.store.List(ctx, req) {
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			incomplete = fmt.Errorf("%w: one or more paths could not be listed", strata.ErrIncompleteFileList)
+			continue
+		}
+		if req.Name != "" && file.Name != req.Name || req.Contains != "" && !strings.Contains(file.Name, req.Contains) {
+			continue
+		}
+		if len(files) == maxLocalFiles {
+			incomplete = fmt.Errorf("%w: file limit reached", strata.ErrIncompleteFileList)
+			break
+		}
+		file.MachineID, file.Location = l.machineID, strata.LocationLocal
+		files = append(files, file)
+	}
+	slices.SortFunc(files, func(a, b strata.FileInfo) int {
+		return cmp.Or(cmp.Compare(a.Source, b.Source), cmp.Compare(a.Name, b.Name))
+	})
+	return files, incomplete
+}
+
+// Scan scans one bounded slice of a local file starting at req.Start.
+func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.ScanResult, error) {
+	query, err := l.matcher(content.Matcher{Text: req.Text, Regex: req.Regex})
+	if err != nil {
+		return strata.ScanResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+	}
+	redactor, err := l.redactor(req.Redact)
+	if err != nil {
+		return strata.ScanResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+	}
+	file, err := l.store.Open(ctx, req.Source, req.Name)
+	if err != nil {
+		return strata.ScanResult{}, err
+	}
+	defer file.Close()
+	if req.Start.Offset > file.Size() {
+		return strata.ScanResult{}, fmt.Errorf("online file shrank since the search started")
+	}
+	reader, err := content.OpenReaderAt(file, file.Size(), false)
+	if err != nil {
+		return strata.ScanResult{}, err
+	}
+	return reader.ScanFrom(ctx, req.Start, content.ScanOptions{
+		Query:      query,
+		Source:     req.Source,
+		Redactor:   redactor,
+		Before:     req.Before,
+		After:      req.After,
+		MaxMatches: req.MaxMatches,
+		MaxBytes:   cmp.Or(req.MaxBytes, defaultScanBytes),
+		Deadline:   time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
+	})
+}
+
+// Read returns a line range or the tail of a local file.
+func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.ReadResult, error) {
+	redactor, err := l.redactor(req.Redact)
+	if err != nil {
+		return strata.ReadResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+	}
+	file, err := l.store.Open(ctx, req.Source, req.Name)
+	if err != nil {
+		return strata.ReadResult{}, err
+	}
+	defer file.Close()
+	reader, err := content.OpenReaderAt(file, file.Size(), false)
+	if err != nil {
+		return strata.ReadResult{}, err
+	}
+	lines, err := readLines(ctx, reader, req.From, req.Count, req.Tail)
+	if err != nil {
+		return strata.ReadResult{}, err
+	}
+	redactLines(redactor, req.Source, lines)
+	return strata.ReadResult{
+		File: strata.FileInfo{
+			Location:  strata.LocationLocal,
+			MachineID: l.machineID,
+			Source:    req.Source,
+			Name:      req.Name,
+			Size:      file.Size(),
+		},
+		Lines: lines,
+	}, nil
+}
+
+func readLines(ctx context.Context, reader *content.Reader, from int64, count, tail int) ([]strata.TextLine, error) {
+	if tail > 0 {
+		return reader.Tail(ctx, min(tail, maxReadLines))
+	}
+	if count <= 0 {
+		count = 100
+	}
+	return reader.ReadLines(ctx, from, min(count, maxReadLines))
+}
+
+// redactLines applies both stages: a read returns text for display only.
+func redactLines(redactor *content.Redactor, source string, lines []strata.TextLine) {
+	for i := range lines {
+		lines[i].Text = redactor.Output(source, lines[i].Text)
+	}
+}
+
+// LocalNodes routes hot reads to this process (standalone mode): the same
+// contract as the cluster client, with no network hop.
+type LocalNodes struct {
+	local *Local
+	lease strata.NodeLease
+}
+
+func NewLocalNodes(local *Local) *LocalNodes {
+	return &LocalNodes{local: local, lease: strata.NodeLease{MachineID: local.machineID, Sources: local.store.Sources()}}
+}
+
+func (n *LocalNodes) Nodes(context.Context) ([]strata.NodeLease, error) {
+	return []strata.NodeLease{n.lease}, nil
+}
+
+func (n *LocalNodes) check(machineID, source string) error {
+	if machineID != "" && machineID != n.lease.MachineID {
+		return fmt.Errorf("%w: no live agent for machine %q", strata.ErrNotFound, machineID)
+	}
+	if !n.lease.Serves(source) {
+		return fmt.Errorf("%w: unknown local source %q", strata.ErrNotFound, source)
+	}
+	return nil
+}
+
+func (n *LocalNodes) Files(
+	ctx context.Context,
+	machineID string,
+	req strata.LocalFilesRequest,
+) ([]strata.FileInfo, []strata.NodeWarning, error) {
+	if n.check(machineID, req.Source) != nil {
+		return []strata.FileInfo{}, nil, nil
+	}
+	files, err := n.local.Files(ctx, req)
+	if errors.Is(err, strata.ErrIncompleteFileList) {
+		return files, []strata.NodeWarning{{MachineID: n.lease.MachineID, Error: err.Error(), IncompleteFileList: true}}, nil
+	}
+	return files, nil, err
+}
+
+func (n *LocalNodes) Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error) {
+	if err := n.check(machineID, req.Source); err != nil {
+		return strata.ScanResult{}, err
+	}
+	return n.local.Scan(ctx, req)
+}
+
+func (n *LocalNodes) Read(ctx context.Context, machineID string, req strata.LocalReadRequest) (strata.ReadResult, error) {
+	if err := n.check(machineID, req.Source); err != nil {
+		return strata.ReadResult{}, err
+	}
+	return n.local.Read(ctx, req)
+}

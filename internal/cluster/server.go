@@ -1,0 +1,198 @@
+package cluster
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/kochabx/kit/fault"
+	kitgrpc "github.com/kochabx/kit/x/transport/grpc"
+	pb "github.com/kochabx/strata/internal/cluster/clusterpb"
+	"github.com/kochabx/strata/internal/strata"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+// Local executes hot reads on this agent, inside the source sandbox.
+type Local interface {
+	Files(context.Context, strata.LocalFilesRequest) ([]strata.FileInfo, error)
+	Scan(context.Context, strata.LocalScanRequest) (strata.ScanResult, error)
+	Read(context.Context, strata.LocalReadRequest) (strata.ReadResult, error)
+}
+
+// ServerConfig configures the agent's internal gRPC listener, isolated from
+// the public monitoring port.
+type ServerConfig struct {
+	MachineID  string
+	InstanceID string
+	Sources    []string
+	Version    string
+	Address    string
+	Token      string
+
+	// Debug enables gRPC server reflection for grpcurl.
+	Debug           bool
+	Logger          *slog.Logger
+	ShutdownTimeout time.Duration
+}
+
+// maxMessageBytes bounds one RPC message; scan slices with long lines and
+// context can exceed gRPC's 4 MiB default.
+const maxMessageBytes = 64 << 20
+
+// Server is the agent side of the internal RPC.
+type Server struct {
+	grpc *kitgrpc.Server
+}
+
+func NewServer(cfg ServerConfig, local Local) (*Server, error) {
+	if strings.TrimSpace(cfg.Token) == "" {
+		return nil, errors.New("cluster server: internal token is empty")
+	}
+	opts := []kitgrpc.Option{
+		kitgrpc.WithAddr(cfg.Address),
+		kitgrpc.WithLogger(cfg.Logger),
+		kitgrpc.WithOTel(false),
+		kitgrpc.WithReflection(cfg.Debug),
+		kitgrpc.WithHealthServer(true),
+		kitgrpc.WithShutdownTimeout(cfg.ShutdownTimeout),
+		kitgrpc.WithUnaryInterceptor(unaryAuth(cfg.Token)),
+		kitgrpc.WithStreamInterceptor(streamAuth(cfg.Token)),
+		kitgrpc.WithServerOptions(
+			grpc.MaxSendMsgSize(maxMessageBytes),
+			// Servers keep connections alive with pings; allow them.
+			grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+				MinTime:             10 * time.Second,
+				PermitWithoutStream: true,
+			}),
+		),
+	}
+	server := kitgrpc.NewServer(opts...)
+	if cfg.InstanceID == "" {
+		cfg.InstanceID = uuid.NewV7().String()
+	}
+	pb.RegisterAgentServiceServer(server.GRPCServer(), agentService{
+		local: local,
+		info:  &pb.InfoResponse{MachineId: cfg.MachineID, InstanceId: cfg.InstanceID, Sources: slices.Clone(cfg.Sources), Version: cfg.Version},
+	})
+	return &Server{grpc: server}, nil
+}
+
+// Start binds the listener synchronously so address errors fail startup.
+func (s *Server) Start(ctx context.Context) error {
+	if err := s.grpc.Start(ctx); err != nil {
+		return fmt.Errorf("cluster listen: %w", err)
+	}
+	return nil
+}
+
+// Addr is the bound address once started.
+func (s *Server) Addr() string { return s.grpc.Addr() }
+
+func (s *Server) Stop(ctx context.Context) error { return s.grpc.Stop(ctx) }
+
+// authorized compares the bearer token in constant time.
+func authorized(ctx context.Context, expected []byte) error {
+	md, _ := metadata.FromIncomingContext(ctx)
+	for _, value := range md.Get("authorization") {
+		if subtle.ConstantTimeCompare([]byte(value), expected) == 1 {
+			return nil
+		}
+	}
+	return status.Error(codes.Unauthenticated, "invalid internal token")
+}
+
+func unaryAuth(token string) grpc.UnaryServerInterceptor {
+	expected := []byte("Bearer " + token)
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := authorized(ctx, expected); err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+}
+
+func streamAuth(token string) grpc.StreamServerInterceptor {
+	expected := []byte("Bearer " + token)
+	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := authorized(ss.Context(), expected); err != nil {
+			return err
+		}
+		return handler(srv, ss)
+	}
+}
+
+// agentService adapts Local to the generated service; Follow stays
+// unimplemented until tail -f ships.
+type agentService struct {
+	pb.UnimplementedAgentServiceServer
+	local Local
+	info  *pb.InfoResponse
+}
+
+func (s agentService) Info(context.Context, *pb.InfoRequest) (*pb.InfoResponse, error) {
+	return s.info, nil
+}
+
+const fileListWarningTrailer = "strata-file-list-warning"
+
+func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (*pb.ListFilesResponse, error) {
+	files, err := s.local.Files(ctx, strata.LocalFilesRequest{
+		Source:    req.GetSource(),
+		Name:      req.GetName(),
+		Contains:  req.GetContains(),
+		TimeRange: strata.TimeRange{Start: req.GetStartUnix(), End: req.GetEndUnix()},
+	})
+	if errors.Is(err, strata.ErrIncompleteFileList) {
+		_ = grpc.SetTrailer(ctx, metadata.Pairs(fileListWarningTrailer, err.Error()))
+	} else if err != nil {
+		return nil, toFault(err)
+	}
+	out := &pb.ListFilesResponse{Files: make([]*pb.FileInfo, len(files))}
+	for i, f := range files {
+		out.Files[i] = fileToPB(f)
+	}
+	return out, nil
+}
+
+func (s agentService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanResponse, error) {
+	result, err := s.local.Scan(ctx, scanRequestFromPB(req))
+	if err != nil {
+		return nil, toFault(err)
+	}
+	return scanResultToPB(result), nil
+}
+
+func (s agentService) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
+	result, err := s.local.Read(ctx, readRequestFromPB(req))
+	if err != nil {
+		return nil, toFault(err)
+	}
+	return &pb.ReadResponse{File: fileToPB(result.File), Lines: linesToPB(result.Lines)}, nil
+}
+
+// toFault maps domain errors to faults, which kit's interceptor turns into
+// gRPC status codes the client maps back.
+func toFault(err error) error {
+	message := strings.TrimSpace(err.Error())
+	switch {
+	case errors.Is(err, strata.ErrNotFound):
+		return fault.NotFound(message)
+	case errors.Is(err, strata.ErrInvalidInput):
+		return fault.InvalidArgument(message)
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, message)
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, message)
+	}
+	return status.Error(codes.Internal, message)
+}

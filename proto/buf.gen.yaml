@@ -1,0 +1,10 @@
+# Generates internal/cluster/clusterpb (run from proto/: `make proto`).
+# Plugins are pinned and run with `go run`, so no global install is needed.
+version: v2
+plugins:
+  - local: ["go", "run", "google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12"]
+    out: ..
+    opt: module=github.com/kochabx/strata
+  - local: ["go", "run", "google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1"]
+    out: ..
+    opt: module=github.com/kochabx/strata

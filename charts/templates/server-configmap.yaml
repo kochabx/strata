@@ -1,0 +1,9 @@
+{{- if .Values.server.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "strata.fullname" . }}-server
+data:
+  config.yaml: |
+{{ include "strata.config" (dict "mode" .Values.mode "config" .Values.server.config) | indent 4 }}
+{{- end }}

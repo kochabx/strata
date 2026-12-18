@@ -1,0 +1,153 @@
+syntax = "proto3";
+
+// Internal contract between `strata server` (client) and `strata agent`
+// (server) on cluster.address. Every call carries the metadata
+// "authorization: Bearer <cluster.token>". Not a public API.
+package cluster.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/kochabx/strata/internal/cluster/clusterpb";
+
+// AgentService serves hot reads of an agent's local files, inside the source
+// sandbox. Agents answer NOT_FOUND and INVALID_ARGUMENT like the public API.
+service AgentService {
+  rpc Info(InfoRequest) returns (InfoResponse);
+  // ListFiles lists the agent's live files.
+  rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
+  // Scan searches one bounded slice of one live file; resume from `next`.
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  // Read returns a line range or the tail of one live file.
+  rpc Read(ReadRequest) returns (ReadResponse);
+  // Follow streams lines appended to a live file (tail -f). Reserved for a
+  // future release: agents answer UNIMPLEMENTED today.
+  rpc Follow(FollowRequest) returns (stream FollowChunk);
+}
+
+// FileInfo describes one live file. Machine ID and location are added by the
+// caller, which knows which agent it asked.
+message FileInfo {
+  string source = 1;
+  string name = 2;
+  int64 size = 3;
+  google.protobuf.Timestamp modify_time = 4;
+  // Creation time in Unix seconds (mtime when the filesystem has none).
+  int64 birth_time = 5;
+}
+
+// RedactRule is a redaction rule decided by the server and applied on the
+// agent, so clear text never leaves the agent.
+message RedactRule {
+  reserved 2;
+  reserved "stage";
+  string name = 1;
+  // RE2 pattern.
+  string pattern = 3;
+  // May reference capture groups as $1 or ${1}.
+  string replacement = 4;
+  // Sources the rule applies to; empty means all.
+  repeated string sources = 5;
+  // When set, keep this many characters at each end of the match (or of its
+  // "value" group) around a fixed "****" instead of using replacement.
+  int32 keep_prefix = 6;
+  int32 keep_suffix = 7;
+  // Lets a literal search match the complete original value; regex searches
+  // and results always see the masked text. False for secrets.
+  bool searchable = 8;
+}
+
+// ScanPosition is a resumable point: the byte offset of a line start and that
+// line's number.
+message ScanPosition {
+  int64 offset = 1;
+  int64 line = 2;
+}
+
+message TextLine {
+  int64 line = 1;
+  string text = 2;
+  bool truncated = 3;
+}
+
+// Match is a matching line with its context lines.
+message Match {
+  int64 line = 1;
+  string text = 2;
+  bool truncated = 3;
+  repeated TextLine before = 4;
+  repeated TextLine after = 5;
+}
+
+message ListFilesRequest {
+  string source = 1;
+  string name = 2;
+  // Substring of the source-relative name.
+  string contains = 3;
+  int64 start_unix = 4;
+  int64 end_unix = 5;
+}
+
+message ListFilesResponse {
+  repeated FileInfo files = 1;
+}
+
+message ScanRequest {
+  string source = 1;
+  string name = 2;
+  // Exactly one of text and regex is set.
+  string text = 3;
+  string regex = 4;
+  int32 before_lines = 5;
+  int32 after_lines = 6;
+  int32 max_matches = 7;
+  // Budget for this slice; the scan stops early and returns `next`.
+  int64 max_bytes = 8;
+  int64 timeout_ms = 9;
+  ScanPosition start = 10;
+  repeated RedactRule redact = 11;
+}
+
+message ScanResponse {
+  repeated Match hits = 1;
+  // More matches follow in this file.
+  bool more = 2;
+  // Set when the slice stopped early; scanning from it leaves no gap.
+  ScanPosition next = 3;
+  int64 scanned_bytes = 4;
+}
+
+message ReadRequest {
+  string source = 1;
+  string name = 2;
+  // First line (1-based) and line count; or tail for the last lines.
+  int64 from = 3;
+  int32 count = 4;
+  int32 tail = 5;
+  repeated RedactRule redact = 6;
+}
+
+message ReadResponse {
+  FileInfo file = 1;
+  repeated TextLine lines = 2;
+}
+
+message FollowRequest {
+  string source = 1;
+  string name = 2;
+  ScanPosition start = 3;
+  repeated RedactRule redact = 4;
+}
+
+message FollowChunk {
+  repeated TextLine lines = 1;
+  ScanPosition next = 2;
+}
+
+message InfoRequest {}
+
+message InfoResponse {
+  string machine_id = 1;
+  string instance_id = 2;
+  repeated string sources = 3;
+  string version = 4;
+}

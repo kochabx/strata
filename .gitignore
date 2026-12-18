@@ -1,0 +1,8 @@
+/strata
+bin/
+coverage.out
+dist/
+tmp/
+
+# Local restored archives
+/.strata/

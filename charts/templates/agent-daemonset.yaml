@@ -1,0 +1,98 @@
+{{- if .Values.agent.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "strata.fullname" . }}-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "strata.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "strata.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: agent
+      annotations:
+        checksum/config: {{ include "strata.config" (dict "mode" .Values.mode "config" .Values.agent.config) | sha256sum }}
+{{ toYaml .Values.agent.podAnnotations | indent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
+      nodeSelector: {{ toJson .Values.agent.nodeSelector }}
+      tolerations: {{ toJson .Values.agent.tolerations }}
+      affinity: {{ toJson .Values.agent.affinity }}
+      securityContext: {{ toJson .Values.agent.podSecurityContext }}
+      terminationGracePeriodSeconds: 300
+      priorityClassName: {{ .Values.agent.priorityClassName | quote }}
+      containers:
+      - name: strata
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        securityContext:
+{{ toYaml .Values.agent.securityContext | indent 10 }}
+        args:
+        - agent
+        - --config
+        - /etc/strata/config.yaml
+        envFrom:
+        - secretRef:
+            name: {{ .Values.existingSecret | quote }}
+        env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: internal
+          containerPort: 9090
+        startupProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 5
+          failureThreshold: 24
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+{{ toYaml .Values.agent.resources | indent 10 }}
+        volumeMounts:
+        - name: config
+          mountPath: /etc/strata
+          readOnly: true
+        - name: files
+          mountPath: {{ .Values.agent.mountPath | quote }}
+        - name: machine-id
+          mountPath: /etc/machine-id
+          readOnly: true
+        - name: temporary
+          mountPath: /tmp
+      volumes:
+      - name: config
+        configMap:
+          name: {{ include "strata.fullname" . }}-agent
+      - name: files
+        hostPath:
+          path: {{ .Values.agent.hostPath | quote }}
+          type: Directory
+      - name: machine-id
+        hostPath:
+          path: /etc/machine-id
+          type: File
+      - name: temporary
+        emptyDir:
+          sizeLimit: {{ .Values.agent.temporarySizeLimit | quote }}
+{{- end }}

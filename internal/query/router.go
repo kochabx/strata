@@ -1,0 +1,179 @@
+package query
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/strata"
+)
+
+// Config bounds online reads.
+type Config struct {
+	Mode             strata.Mode
+	ScanChunkBytes   int64
+	ScanChunkTimeout time.Duration
+	CacheBytes       int64
+	CacheTTL         time.Duration
+	Redactor         *content.Redactor
+	// SearchConcurrency bounds files scanned at once in one search page.
+	SearchConcurrency int
+}
+
+// Deps are the router's adapters; Objects, Nodes, Thaw and Jobs may be nil
+// when a role does not have them.
+type Deps struct {
+	Archives ArchiveReader
+	Objects  ObjectOpener
+	Nodes    Nodes
+	Thaw     ThawStatusReader
+	Jobs     JobReader
+}
+
+// Router answers hot and cold reads behind one model: local files on live
+// agents, and committed archives in object storage.
+type Router struct {
+	cfg   Config
+	deps  Deps
+	cache *FrameCache
+}
+
+func NewRouter(cfg Config, deps Deps) *Router {
+	switch cfg.Mode {
+	case strata.ModeOnline:
+		deps.Archives, deps.Objects, deps.Thaw, deps.Jobs = nil, nil, nil, nil
+	case strata.ModeArchive:
+		deps.Nodes = nil
+	}
+	cfg.ScanChunkBytes = cmp.Or(cfg.ScanChunkBytes, defaultScanBytes)
+	cfg.ScanChunkTimeout = cmp.Or(cfg.ScanChunkTimeout, defaultScanTimeout)
+	cfg.SearchConcurrency = max(cmp.Or(cfg.SearchConcurrency, defaultSearchConcurrency), 1)
+	return &Router{cfg: cfg, deps: deps, cache: NewFrameCache(cfg.CacheBytes, cfg.CacheTTL)}
+}
+
+// Cache exposes the frame cache (nil when disabled).
+func (r *Router) Cache() *FrameCache { return r.cache }
+
+// RedactRules returns the effective rules (for display and agent delivery).
+func (r *Router) RedactRules() []strata.RedactRule { return r.cfg.Redactor.Rules() }
+
+func (r *Router) redactor(raw bool) *content.Redactor {
+	if raw {
+		return nil
+	}
+	return r.cfg.Redactor
+}
+
+// localApplies reports whether the filter can match local files, which have
+// no archive group, fingerprint or path pattern.
+func localApplies(scope strata.Scope, f strata.Filter) bool {
+	return scope.Includes(strata.LocationLocal) && f.DisplayGroup == "" && f.Fingerprint == "" && f.Pattern == ""
+}
+
+func (r *Router) startPhase(scope strata.Scope, filter strata.Filter) strata.Location {
+	if r.deps.Nodes != nil && localApplies(scope, filter) {
+		return strata.LocationLocal
+	}
+	return strata.LocationArchived
+}
+
+// localFiles lists live files sorted by (machine, source, name).
+func (r *Router) localFiles(ctx context.Context, filter strata.Filter) ([]strata.FileInfo, []strata.NodeWarning, error) {
+	req := strata.LocalFilesRequest{Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange}
+	files, warnings, err := r.deps.Nodes.Files(ctx, filter.MachineID, req)
+	if err != nil {
+		return nil, warnings, err
+	}
+	if window := filter.TimeRange; window.Start != 0 || window.End != 0 {
+		files = slices.DeleteFunc(files, func(f strata.FileInfo) bool { return !window.Overlaps(f.BirthTime, f.ModifyTime.Unix()) })
+	}
+	slices.SortFunc(files, func(a, b strata.FileInfo) int { return cmp.Compare(localKey(a), localKey(b)) })
+	return files, warnings, nil
+}
+
+// skipLocal returns the index of the first local file after the cursor.
+func skipLocal(files []strata.FileInfo, c cursor) int {
+	if c.After == "" {
+		return 0
+	}
+	i, _ := slices.BinarySearchFunc(files, c.After, func(f strata.FileInfo, key string) int { return cmp.Compare(localKey(f), key) })
+	if i < len(files) && localKey(files[i]) == c.After {
+		i++
+	}
+	return i
+}
+
+func (r *Router) archives() ArchiveReader {
+	if r.deps.Archives == nil {
+		return noArchives{}
+	}
+	return r.deps.Archives
+}
+
+type noArchives struct{}
+
+func (noArchives) Query(context.Context, strata.Filter, strata.PageRequest) (strata.Page, error) {
+	return strata.Page{}, nil
+}
+
+func (noArchives) FindByID(context.Context, int64) (*strata.File, error) {
+	return nil, strata.ErrNotFound
+}
+
+// FileInfoOf describes a committed archive.
+func FileInfoOf(f *strata.File) strata.FileInfo {
+	info := strata.FileInfo{
+		Location:     strata.LocationArchived,
+		MachineID:    f.MachineID,
+		Source:       f.SourceName,
+		Name:         f.Name,
+		DisplayGroup: f.DisplayGroup,
+		Size:         f.Metadata.Size,
+		BirthTime:    f.Metadata.BirthTime,
+		ID:           f.ID,
+		Fingerprint:  f.Fingerprint,
+		ObjectKey:    f.Object.Key,
+		ObjectSize:   f.Object.Size,
+		Compressed:   f.Object.Compressed,
+		Seekable:     f.Object.Seekable,
+	}
+	if f.Metadata.ModifyTime > 0 {
+		info.ModifyTime = time.Unix(f.Metadata.ModifyTime, 0).UTC()
+	}
+	return info
+}
+
+func (r *Router) ArchivesEnabled() bool {
+	return r.cfg.Mode != strata.ModeOnline && r.deps.Archives != nil
+}
+func (r *Router) OnlineEnabled() bool { return r.cfg.Mode != strata.ModeArchive }
+
+var errArchivesDisabled = fmt.Errorf("%w: archives require mode: archive or hybrid", strata.ErrInvalidInput)
+var errOnlineDisabled = fmt.Errorf("%w: local files require mode: online or hybrid", strata.ErrInvalidInput)
+
+func (r *Router) scope(scope strata.Scope) (strata.Scope, error) {
+	switch r.cfg.Mode {
+	case strata.ModeOnline:
+		if scope == strata.ScopeArchived {
+			return "", errArchivesDisabled
+		}
+		if scope == strata.ScopeAll || scope == "" {
+			return strata.ScopeLocal, nil
+		}
+	case strata.ModeArchive:
+		if scope == strata.ScopeLocal {
+			return "", errOnlineDisabled
+		}
+		if scope == strata.ScopeAll || scope == "" {
+			return strata.ScopeArchived, nil
+		}
+	}
+	return strata.ParseScope(string(scope))
+}
+
+func (noArchives) LatestSizes(context.Context, []strata.FileKey) (map[strata.FileKey]int64, error) {
+	return nil, nil
+}

@@ -1,0 +1,110 @@
+package postgres
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kochabx/strata/internal/strata"
+	"gorm.io/gorm"
+)
+
+func TestRuntimeGaugesCountArchiveStates(t *testing.T) {
+	db := testDatabase(t)
+	if err := NewMigrator(db).Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewRepository(db)
+	for i, state := range []strata.ArchiveState{strata.ArchivePending, strata.ArchiveUploaded, strata.ArchiveCommitted} {
+		row := recordFromDomain(&strata.File{
+			MachineID:   "node",
+			SourceName:  "logs",
+			Name:        string(rune('a' + i)),
+			Fingerprint: "fingerprint",
+			Object:      strata.ArchivedObject{Key: string(rune('a' + i)), Compressed: false},
+		})
+		row.State = state
+		row.LeaseUntil = time.Now().Add(time.Hour)
+		if err := db.Create(row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Exec("UPDATE archives SET lease_until=clock_timestamp()-interval '1 minute' WHERE state='pending'").Error; err != nil {
+		t.Fatal(err)
+	}
+	values, err := repo.RuntimeGauges(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"strata_pending_archives", "strata_uploaded_uncommitted_archives", "strata_expired_archive_leases"} {
+		if values[key] != 1 {
+			t.Fatalf("%s=%v", key, values[key])
+		}
+	}
+	if values["strata_reclaim_backlog"] != 0 {
+		t.Fatalf("unexpected backlog: %v", values)
+	}
+}
+
+func TestRuntimeGaugesReflectDatabaseChangesImmediately(t *testing.T) {
+	repo := testRepository(t)
+	initial, err := repo.RuntimeGauges(t.Context())
+	if err != nil || initial["strata_pending_archives"] != 0 {
+		t.Fatalf("initial=%v error=%v", initial, err)
+	}
+	entry := recordFromDomain(&strata.File{MachineID: "node", SourceName: "logs", Name: "new", Fingerprint: "fp", Object: strata.ArchivedObject{Key: "key"}})
+	entry.State = strata.ArchivePending
+	if err := repo.db.Create(entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	reclaim := reclaimRow{ID: "reclaim", TaskID: "job", MachineID: "node", Phase: "archived", Outcome: "failed", UpdatedAt: time.Now()}
+	if err := repo.db.Create(&reclaim).Error; err != nil {
+		t.Fatal(err)
+	}
+	other := NewRepository(repo.db.Session(&gorm.Session{NewDB: true}))
+	current, err := other.RuntimeGauges(t.Context())
+	if err != nil || current["strata_pending_archives"] != 1 || current["strata_reclaim_backlog"] != 1 {
+		t.Fatalf("counts did not refresh: %v error=%v", current, err)
+	}
+	if err := repo.db.Model(entry).Update("state", strata.ArchiveCommitted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.db.Model(&reclaim).Update("outcome", "deleted").Error; err != nil {
+		t.Fatal(err)
+	}
+	current, err = repo.RuntimeGauges(t.Context())
+	if err != nil || current["strata_pending_archives"] != 0 || current["strata_reclaim_backlog"] != 0 {
+		t.Fatalf("counts retained stale data: %v error=%v", current, err)
+	}
+}
+
+func TestRuntimeAggregatePlanAvoidsCommittedHistory(t *testing.T) {
+	db := testDatabase(t)
+	if err := NewMigrator(db).Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO archives
+ (machine_id,source_name,name,fingerprint,meta_size,meta_birth_time,meta_change_time,meta_access_time,
+ object_key,object_size,state,lease_until,created_at,updated_at)
+ SELECT 'host','logs','log-'||i,'fp-'||i,0,0,0,0,'object-'||i,0,
+ CASE WHEN i<=50000 THEN 'committed' ELSE 'pending' END,
+ clock_timestamp()-interval '1 minute',0,0 FROM generate_series(1,50200) AS i`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("VACUUM (ANALYZE) archives").Error; err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := db.Raw("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + runtimeCountsSQL).Scan(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "idx_archives_runtime") || !strings.Contains(plan, "Index Only Scan") {
+		t.Fatalf("aggregate scans committed history: %s", plan)
+	}
+	t.Logf("Aggregate plan for 50,000 committed + 200 pending records: %s", plan)
+	values, err := NewRepository(db).RuntimeGauges(t.Context())
+	if err != nil || values["strata_pending_archives"] != 200 || values["strata_expired_archive_leases"] != 200 {
+		t.Fatalf("values=%v error=%v", values, err)
+	}
+}

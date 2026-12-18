@@ -1,0 +1,13 @@
+# Internal gRPC contracts. Regenerate Go code with `make proto`.
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+  except:
+    # Streams yield chunks (FollowChunk), not a single response.
+    - RPC_RESPONSE_STANDARD_NAME
+breaking:
+  use:
+    - FILE

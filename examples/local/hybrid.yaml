@@ -1,0 +1,117 @@
+mode: hybrid
+
+server:
+  http:
+    address: 127.0.0.1:18080
+    queryTimeout: 60s # 0 同样使用 60s，适用于所有 /v1/* 查询
+  openapi:
+    enabled: true # 文档位于 /openapi/，规范位于 /openapi.json
+  auth:
+    enabled: false # 开启后 REST 需要 api scope
+    tokens: []
+    # 使用 HTTP MCP 时添加带 scopes: [mcp] 的令牌，可用 allowedSources 限制来源。
+
+database:
+  host: 127.0.0.1
+  port: 55439
+  user: postgres
+  password: ${DATABASE_PASSWORD}
+  name: strata_test
+  sslMode: disable
+  timezone: Asia/Shanghai
+  logLevel: silent # SQL 日志：silent / error / warn / info
+
+storage:
+  s3:
+    region: us-east-1
+    bucket: ${STORAGE_S3_BUCKET}
+    endpoint: http://127.0.0.1:58333
+    accessKey: ''
+    secretKey: ''
+    pathStyle: true
+    waitAfterUpload: false
+    kmsKeyID: ''
+    storageClass: STANDARD # STANDARD / STANDARD_IA / ONEZONE_IA / GLACIER_IR / GLACIER / DEEP_ARCHIVE / INTELLIGENT_TIERING
+    lifecycle:
+      expirationDays: 0
+
+sources:
+  - name: logs
+    path: ${STRATA_EXAMPLE_DIR}/logs
+    match:
+      include: ['\.log$']
+      exclude: []
+    ready:
+      minAge: 1h
+      minIdle: 24h
+    compression: 3 # 0 不压缩，1–22 选择 zstd 压缩等级
+    retention:
+      archivedAction: retain # retain 保留；delete 安全删除已归档的本地源文件（含此前已归档的文件）
+      excludedMaxAge: 0s # 独立控制排除文件的到期回收；0 保留
+
+archive:
+  schedule: # 内置触发：定时归档与磁盘压力归档
+    push:
+      enabled: false
+      interval: '@every 1h'
+    disk:
+      enabled: false
+      interval: '@every 1h'
+      threshold: 80
+  shutdownTimeout: 30s # 整个归档关闭流程共用的期限；外层期限更短时取更短值
+  workers:
+    process: 1
+    upload: 1
+  timeout: 1h # 单文件超时；0 不限时
+  limits:
+    readBytesPerSecond: 0
+    uploadBytesPerSecond: 0
+
+restore:
+  durable: false # 开启后同步文件与目录；增加磁盘开销
+  mode: latest # latest / merge
+  minFreeBytes: 1GiB # 可用磁盘预留空间；0 关闭检查
+  maxTempBytes: 0 # 单次恢复临时文件总字节上限；0 不限制
+  decompress: true
+  existing: skip
+  workers: 10
+  timeout: 1h # 单文件超时；0 不限时
+  output: ${STRATA_EXAMPLE_DIR}/restored
+
+query:
+  readBytesPerSecond: 0 # 本机在线热读限速；0 不限速
+  cache:
+    maxBytes: 256MiB # 纯内存 LRU 帧缓存；0 关闭
+    ttl: 10m
+  scanChunkBytes: 256MiB # 单次请求每个文件最多扫描的解压字节数，超出后返回续扫游标
+  scanChunkTimeout: 30s # 单次请求每个文件的扫描期限
+  searchConcurrency: 4 # 一页搜索内同时扫描的文件数（0–10，0 为默认 4），各 agent 并行
+  redact:
+    enabled: false # 对查询结果脱敏，归档及恢复内容保持原样
+    builtins: [bearer, kv_secret, aws_key, private_key] # 内置密钥规则，不可按原值检索
+    rules: []
+    # - name: phone
+    #   pattern: '1[3-9]\d{9}'
+    #   searchable: true             # 可用完整原值（text）检索到；正则仍只匹配打码后文本；默认 false（密钥类保持 false）
+    #   keepPrefix: 3                # 保留首尾字符，中间固定为 ****：13812345678 → 138****5678
+    #   keepSuffix: 4                # 有 (?P<value>...) 分组时只遮盖该分组；与 replacement 互斥
+    #   sources: []                  # 为空时对全部来源生效
+    # - name: order_secret
+    #   pattern: '(order_secret=)\S+'
+    #   replacement: '${1}[REDACTED]' # 未设置 keep* 时整段替换，默认 [REDACTED]
+
+cluster:
+  enabled: false # 本地集群启动时设置 CLUSTER_ENABLED=true
+  token: ${CLUSTER_TOKEN}
+  agent:
+    address: 127.0.0.1:19090
+    advertiseUrl: 127.0.0.1:19090
+    heartbeatInterval: 10s
+    leaseTTL: 30s
+  server:
+    dialTimeout: 1s
+    nodeTimeout: 5s
+    # hybrid 使用 PostgreSQL 租约发现 Agent。
+
+log:
+  level: info

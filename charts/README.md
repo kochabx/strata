@@ -1,0 +1,75 @@
+# Strata Helm chart
+
+默认以 **hybrid 集群**部署 Agent DaemonSet、Server Deployment、ClusterIP Service、ConfigMap 和 Agent 内网 NetworkPolicy。Agent 用共享 PostgreSQL 注册租约，Server 通过租约发现 Agent，双方使用同一 S3 桶。PostgreSQL、S3 桶及 Secret 由部署环境提供。
+
+## 安装
+
+1. 创建数据库和桶，使用与部署相同的数据库配置执行 `strata -c config.local.yaml admin migrate`，其中 `config.local.yaml` 使用 `mode: hybrid` 和相同数据库。
+2. 从 `examples/kubernetes/secret.example.yaml` 复制 Secret，填写凭证和令牌后创建到目标命名空间。所有 Agent / Server 共用 `CLUSTER_TOKEN`（至少 32 字符）。
+3. 创建自己的 `values.local.yaml`，覆盖数据库地址、S3 区域、来源路径和镜像版本：
+
+```yaml
+image:
+  tag: your-image-tag
+existingSecret: strata
+agent:
+  hostPath: /data/log
+  mountPath: /data/files
+  config:
+    database:
+      host: postgres.database.svc.cluster.local
+    storage:
+      s3:
+        region: ap-southeast-1
+server:
+  config:
+    database:
+      host: postgres.database.svc.cluster.local
+    storage:
+      s3:
+        region: ap-southeast-1
+```
+
+在项目根目录执行：
+
+```bash
+kubectl create namespace strata
+kubectl -n strata apply -f secret.local.yaml
+helm upgrade --install strata ./charts -n strata -f values.local.yaml
+kubectl -n strata port-forward svc/strata-strata 8080:8080
+```
+
+默认从 Secret 注入 `DATABASE_PASSWORD`、`STORAGE_S3_BUCKET`、`STORAGE_S3_ACCESSKEY`、`STORAGE_S3_SECRETKEY`、`STORAGE_S3_KMS_KEY_ID`、`CLUSTER_TOKEN`、`API_TOKEN_OPS` 和 `API_TOKEN_AI`。S3 访问密钥留空时使用 AWS 默认凭证链。配置中的 `${…}` 由 Strata 在运行时展开，避免将凭证写入 ConfigMap。
+
+## 配置
+
+完整默认值见 [values.yaml](values.yaml)。
+
+| 参数 | 用途 |
+| --- | --- |
+| `image.repository` / `image.tag` / `image.pullPolicy` | 镜像配置，生产环境设置明确版本 |
+| `imagePullSecrets` | 镜像拉取 Secret 列表 |
+| `existingSecret` | 当前命名空间中已创建的环境变量 Secret |
+| `fullnameOverride` / `nameOverride` | 资源名称覆盖 |
+| `mode` | 集群共用的运行模式，默认 `hybrid`。通过一个值设置两个角色的模式 |
+| `agent.enabled` / `server.enabled` | 独立启停两种角色 |
+| `agent.config` / `server.config` | 对应角色的 Strata 配置，Helm 合并映射、替换列表。部署模式由顶层 `mode` 决定 |
+| `agent.hostPath` / `agent.mountPath` | 节点来源目录和容器挂载目录 |
+| `agent.temporarySizeLimit` | 临时卷容量 |
+| `agent.priorityClassName` | 可选优先级类 |
+| `server.replicaCount` | 查询服务副本数 |
+| `service.type` / `service.port` | Server 服务类型和端口 |
+| `networkPolicy.enabled` | 限制 Agent 9090 端口只允许本次安装的 Server 访问；8080 用于监控 |
+| `agent.*` / `server.*` 下的 `resources`、`nodeSelector`、`tolerations`、`affinity` | 资源及调度配置 |
+| `agent.*` / `server.*` 下的 `podAnnotations`、`podSecurityContext`、`securityContext` | Pod 注解及安全上下文 |
+
+`agent.mountPath` 必须与 `agent.config.sources[].path` 一致。默认来源保留本地文件，Agent 沿用 Kubernetes 示例的特权权限并挂载宿主机 machine-id；请按节点权限需求调整 `agent.securityContext`。每个节点的同一来源目录应只由一个 Agent 扫描。
+
+探针及端口固定为 HTTP 8080、RPC 9090，覆盖配置时保持对应监听地址一致。对外 HTTP 的 TLS 由网关或反向代理终止。内部 gRPC 使用 Bearer token，传输加密可由 Service Mesh 提供。修改 Secret 后需重启工作负载；配置变更会通过校验和触发滚动更新。NetworkPolicy 需要集群网络插件支持。
+
+## 本地检查
+
+```bash
+helm lint charts
+helm template strata charts -f values.local.yaml
+```

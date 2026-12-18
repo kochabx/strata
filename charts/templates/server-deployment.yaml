@@ -1,0 +1,66 @@
+{{- if .Values.server.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "strata.fullname" . }}-server
+spec:
+  replicas: {{ .Values.server.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "strata.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "strata.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: server
+      annotations:
+        checksum/config: {{ include "strata.config" (dict "mode" .Values.mode "config" .Values.server.config) | sha256sum }}
+{{ toYaml .Values.server.podAnnotations | indent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
+      nodeSelector: {{ toJson .Values.server.nodeSelector }}
+      tolerations: {{ toJson .Values.server.tolerations }}
+      affinity: {{ toJson .Values.server.affinity }}
+      securityContext: {{ toJson .Values.server.podSecurityContext }}
+      containers:
+      - name: strata
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args:
+        - server
+        - --config
+        - /etc/strata/config.yaml
+        envFrom:
+        - secretRef:
+            name: {{ .Values.existingSecret | quote }}
+        ports:
+        - name: http
+          containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 20
+        securityContext:
+{{ toYaml .Values.server.securityContext | indent 10 }}
+        resources:
+{{ toYaml .Values.server.resources | indent 10 }}
+        volumeMounts:
+        - name: config
+          mountPath: /etc/strata
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: {{ include "strata.fullname" . }}-server
+{{- end }}

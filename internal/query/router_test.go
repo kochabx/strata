@@ -1,0 +1,727 @@
+package query
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/strata"
+)
+
+// memArchives is an in-memory ArchiveReader ordered like the repository.
+type memArchives struct{ files []*strata.File }
+
+func (m *memArchives) Query(_ context.Context, f strata.Filter, page strata.PageRequest) (strata.Page, error) {
+	var out []*strata.File
+	after, _ := strata.DecodeCursor(page.Cursor)
+	for _, file := range m.files {
+		if f.SourceName != "" && file.SourceName != f.SourceName || f.Name != "" && file.Name != f.Name ||
+			f.MachineID != "" && file.MachineID != f.MachineID || f.Contains != "" && !strings.Contains(file.Name, f.Contains) {
+			continue
+		}
+		if after != nil && !(file.Metadata.BirthTime < after.BirthTime || file.Metadata.BirthTime == after.BirthTime && file.ID < after.ID) {
+			continue
+		}
+		out = append(out, file)
+	}
+	slices.SortFunc(out, func(a, b *strata.File) int {
+		if a.Metadata.BirthTime != b.Metadata.BirthTime {
+			return int(b.Metadata.BirthTime - a.Metadata.BirthTime)
+		}
+		return int(b.ID - a.ID)
+	})
+	limit := page.EffectiveLimit()
+	result := strata.Page{Files: out[:min(limit, len(out))]}
+	if len(out) > limit {
+		result.NextCursor = strata.EncodeCursor(out[limit-1])
+	}
+	return result, nil
+}
+
+func (m *memArchives) FindByID(_ context.Context, id int64) (*strata.File, error) {
+	for _, f := range m.files {
+		if f.ID == id {
+			return f, nil
+		}
+	}
+	return nil, strata.ErrNotFound
+}
+
+type memObjects struct {
+	data  map[string][]byte
+	reads atomic.Int64
+}
+
+func (m *memObjects) ReaderAt(_ context.Context, key string, _ int64) io.ReaderAt {
+	data, ok := m.data[key]
+	if !ok {
+		return errReaderAt{strata.ErrObjectArchived}
+	}
+	return countingReaderAt{bytes.NewReader(data), &m.reads}
+}
+
+type countingReaderAt struct {
+	r *bytes.Reader
+	n *atomic.Int64
+}
+
+func (c countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.n.Add(1)
+	return c.r.ReadAt(p, off)
+}
+
+type errReaderAt struct{ err error }
+
+func (e errReaderAt) ReadAt([]byte, int64) (int, error) { return 0, e.err }
+
+// dirStore is a HotStore over a temp directory per source.
+type dirStore map[string]string
+
+func (d dirStore) Sources() []string {
+	return slices.Sorted(func(yield func(string) bool) {
+		for k := range d {
+			if !yield(k) {
+				return
+			}
+		}
+	})
+}
+
+func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+	return func(yield func(strata.FileInfo, error) bool) {
+		for name, dir := range d {
+			if req.Source != "" && name != req.Source {
+				continue
+			}
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				if req.Name != "" && e.Name() != req.Name || !strings.Contains(e.Name(), req.Contains) {
+					continue
+				}
+				info, _ := e.Info()
+				if !yield(strata.FileInfo{Source: name, Name: e.Name(), Size: info.Size(), ModifyTime: info.ModTime()}, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+type osHotFile struct {
+	*os.File
+	size int64
+}
+
+func (f osHotFile) Size() int64 { return f.size }
+
+func (d dirStore) Open(_ context.Context, source, name string) (HotFile, error) {
+	file, err := os.Open(filepath.Join(d[source], name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, strata.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, _ := file.Stat()
+	return osHotFile{file, info.Size()}, nil
+}
+
+func seekable(t *testing.T, text string, frame int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := content.NewSeekableWriter(&buf, 1, frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte(text))
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func lines(prefix string, n int) string {
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "%s line %d\n", prefix, i)
+	}
+	return b.String()
+}
+
+type fixture struct {
+	router   *Router
+	dir      string
+	archives *memArchives
+	objects  *memObjects
+}
+
+// newFixture: machine m1 serves source api with live files; archives hold an
+// old rotated file and the archived copy of a live file.
+func newFixture(t *testing.T, cfg Config) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(name, text string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("app.log", "INFO start\nERROR live boom\n")
+	write("same.log", "ERROR archived already\n")
+	old := lines("ERROR old", 50)
+	objects := &memObjects{data: map[string][]byte{
+		"k/old":  seekable(t, old, 64),
+		"k/same": []byte("ERROR archived already\n"),
+	}}
+	archives := &memArchives{files: []*strata.File{
+		{ID: 1, MachineID: "m1", SourceName: "api", Name: "old.log", Metadata: strata.FileMetadata{Size: int64(len(old)), BirthTime: 100},
+			Object: strata.ArchivedObject{Key: "k/old", Size: int64(len(objects.data["k/old"])), Compressed: true, Seekable: true}},
+		{ID: 2, MachineID: "m1", SourceName: "api", Name: "same.log", Metadata: strata.FileMetadata{Size: 23, BirthTime: 200},
+			Object: strata.ArchivedObject{Key: "k/same", Size: 23}},
+		{ID: 3, MachineID: "m1", SourceName: "api", Name: "app.log", Metadata: strata.FileMetadata{Size: 5, BirthTime: 50},
+			Object: strata.ArchivedObject{Key: "k/missing", Size: 5}},
+	}}
+	nodes := NewLocalNodes(NewLocal("m1", dirStore{"api": dir}))
+	return &fixture{
+		router:   NewRouter(cfg, Deps{Archives: archives, Objects: objects, Nodes: nodes}),
+		dir:      dir,
+		archives: archives,
+		objects:  objects,
+	}
+}
+
+func names(files []strata.FileInfo) []string {
+	var out []string
+	for _, f := range files {
+		out = append(out, string(f.Location)+":"+f.Name)
+	}
+	return out
+}
+
+func TestFilesScopesAndHotColdDedup(t *testing.T) {
+	f := newFixture(t, Config{})
+	ctx := t.Context()
+	for scope, want := range map[strata.Scope][]string{
+		// same.log is live with the archived size: only the archive is shown.
+		// app.log grew past its archived copy: the live file stays visible.
+		strata.ScopeAll:      {"local:app.log", "archived:same.log", "archived:old.log", "archived:app.log"},
+		strata.ScopeLocal:    {"local:app.log", "local:same.log"},
+		strata.ScopeArchived: {"archived:same.log", "archived:old.log", "archived:app.log"},
+	} {
+		result, err := f.router.Files(ctx, FilesRequest{Scope: scope, Filter: strata.Filter{SourceName: "api"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := names(result.Files); !slices.Equal(got, want) {
+			t.Errorf("scope %s: got %v, want %v", scope, got, want)
+		}
+	}
+	// Paging one at a time walks the same sequence across phases.
+	var got []string
+	cursor := ""
+	for range 10 {
+		page, err := f.router.Files(ctx, FilesRequest{Filter: strata.Filter{SourceName: "api"}, Limit: 1, Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, names(page.Files)...)
+		if cursor = page.NextCursor; cursor == "" {
+			break
+		}
+	}
+	if want := []string{"local:app.log", "archived:same.log", "archived:old.log", "archived:app.log"}; !slices.Equal(got, want) {
+		t.Fatalf("paged %v", got)
+	}
+}
+
+func TestSearchAcrossLocationsWithColdErrors(t *testing.T) {
+	f := newFixture(t, Config{})
+	result, err := f.router.Search(t.Context(), SearchRequest{Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR", MaxMatches: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, file := range result.Files {
+		got = append(got, fmt.Sprintf("%s:%s:%d:%s", file.Location, file.Name, len(file.Matches), file.Error))
+	}
+	want := []string{
+		"local:app.log:1:",
+
+		"archived:same.log:1:",
+		"archived:old.log:7:",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v", got)
+	}
+	// The page's 9 matches run out inside old.log; the cursor finishes it,
+	// then reaches the cold object, whose error does not fail the search.
+	if !result.Files[2].MoreMatches || result.NextCursor == "" {
+		t.Fatalf("match limit must stop with a cursor: %+v", result)
+	}
+	var cold SearchedFile
+	for cursor := result.NextCursor; cursor != ""; {
+		next, err := f.router.Search(t.Context(), SearchRequest{Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR", Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range next.Files {
+			if file.Name == "app.log" && file.Location == strata.LocationArchived {
+				cold = file
+			}
+		}
+		cursor = next.NextCursor
+	}
+	if cold.Error != "archive is in cold storage; thaw it with strata storage thaw before searching" {
+		t.Fatalf("cold=%+v", cold)
+	}
+}
+
+func TestSearchCursorResumesInsideFilesWithoutGaps(t *testing.T) {
+	// A 300-byte budget forces several slices per file.
+	f := newFixture(t, Config{ScanChunkBytes: 300, CacheBytes: 1 << 20, CacheTTL: time.Minute})
+	req := SearchRequest{Scope: strata.ScopeArchived, Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR", MaxMatches: 7}
+	var seen []int64
+	for calls := 0; ; calls++ {
+		if calls > 100 {
+			t.Fatal("cursor does not advance")
+		}
+		result, err := f.router.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range result.Files {
+			for _, m := range file.Matches {
+				seen = append(seen, m.Line)
+			}
+		}
+		if req.Cursor = result.NextCursor; req.Cursor == "" {
+			break
+		}
+	}
+	if len(seen) != 50 || seen[0] != 1 || seen[49] != 50 || !slices.IsSorted(seen) {
+		t.Fatalf("seen %d lines: %v", len(seen), seen)
+	}
+	if hits, _, _ := f.router.Cache().Stats(); hits == 0 {
+		t.Fatal("frame cache unused while resuming")
+	}
+}
+
+func TestLocalCursorResumesGrowingFile(t *testing.T) {
+	f := newFixture(t, Config{ScanChunkBytes: 1})
+	req := SearchRequest{Scope: strata.ScopeLocal, Filter: strata.Filter{Name: "app.log"}, Text: "ERROR"}
+	first, err := f.router.Search(t.Context(), req)
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+	var lines []int64
+	req.Cursor = first.NextCursor
+	for req.Cursor != "" {
+		result, err := f.router.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range result.Files {
+			for _, m := range file.Matches {
+				lines = append(lines, m.Line)
+			}
+		}
+		req.Cursor = result.NextCursor
+	}
+	if !slices.Equal(lines, []int64{2}) {
+		t.Fatalf("lines=%v", lines)
+	}
+}
+
+func TestContextLinesAndTwoStageRedaction(t *testing.T) {
+	redactor, err := content.NewRedactor([]string{"bearer"}, []strata.RedactRule{{
+		Name: "phone", Searchable: true, Pattern: `\b(1[3-9]\d)\d{4}(\d{4})\b`, Replacement: "${1}****${2}",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t, Config{Redactor: redactor})
+	os.WriteFile(filepath.Join(f.dir, "auth.log"), []byte(
+		"user 13812345678 logged in\nAuthorization: Bearer abc.def.ghi\nERROR denied 13812345678\ntrailer\n"), 0o600)
+	search := func(text string, raw bool) SearchedFile {
+		t.Helper()
+		result, err := f.router.Search(t.Context(), SearchRequest{Scope: strata.ScopeLocal, Filter: strata.Filter{Name: "auth.log"}, Text: text, Before: 2, After: 1, Raw: raw})
+		if err != nil || len(result.Files) != 1 {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		return result.Files[0]
+	}
+	// Unsearchable (default): the secret is masked before matching, so it cannot be probed.
+	if file := search("abc.def", false); len(file.Matches) != 0 {
+		t.Fatalf("secret matched: %+v", file.Matches)
+	}
+	// Searchable: the phone is located by its clear text but returned masked,
+	// in the hit and in its context lines.
+	file := search("13812345678", false)
+	if len(file.Matches) != 2 {
+		t.Fatalf("matches=%+v", file.Matches)
+	}
+	hit := file.Matches[1]
+	if hit.Text != "ERROR denied 138****5678" || len(hit.Before) != 2 || len(hit.After) != 1 {
+		t.Fatalf("hit=%+v", hit)
+	}
+	if hit.Before[0].Text != "user 138****5678 logged in" || !strings.Contains(hit.Before[1].Text, "[REDACTED]") || hit.After[0].Text != "trailer" {
+		t.Fatalf("context=%+v %+v", hit.Before, hit.After)
+	}
+	if raw := search("abc.def", true); len(raw.Matches) != 1 {
+		t.Fatal("raw search must skip redaction")
+	}
+	// Reads are redacted too.
+	read, err := f.router.Read(t.Context(), ReadRequest{Source: "api", Name: "auth.log", Tail: 1, From: 0})
+	if err != nil || len(read.Lines) != 1 || read.Lines[0].Text != "trailer" {
+		t.Fatalf("read=%+v err=%v", read, err)
+	}
+	read, _ = f.router.Read(t.Context(), ReadRequest{Source: "api", Name: "auth.log", Count: 1})
+	if read.Lines[0].Text != "user 138****5678 logged in" || read.File.Location != strata.LocationLocal {
+		t.Fatalf("read=%+v", read)
+	}
+}
+
+func TestReadPrefersLiveFileAndFallsBackToArchive(t *testing.T) {
+	f := newFixture(t, Config{})
+	ctx := t.Context()
+	live, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "app.log", Tail: 1})
+	if err != nil || live.File.Location != strata.LocationLocal || live.Lines[0].Text != "ERROR live boom" {
+		t.Fatalf("live=%+v err=%v", live, err)
+	}
+	rotated, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "old.log", From: 49, Count: 5})
+	if err != nil || rotated.File.Location != strata.LocationArchived || len(rotated.Lines) != 2 || rotated.Lines[0].Number != 49 {
+		t.Fatalf("rotated=%+v err=%v", rotated, err)
+	}
+	tail, err := f.router.Read(ctx, ReadRequest{ArchiveID: 1, Tail: 3})
+	if err != nil || len(tail.Lines) != 3 || tail.Lines[2].Text != "ERROR old line 50" {
+		t.Fatalf("tail=%+v err=%v", tail, err)
+	}
+	if _, err := f.router.Read(ctx, ReadRequest{Location: strata.LocationLocal, Source: "api", Name: "old.log"}); !errors.Is(err, strata.ErrNotFound) {
+		t.Fatalf("local-only read of a rotated file: %v", err)
+	}
+	if _, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "app.log", MachineID: "elsewhere", Location: strata.LocationLocal}); !errors.Is(err, strata.ErrNotFound) {
+		t.Fatalf("unknown machine: %v", err)
+	}
+}
+
+func TestFrameCacheHitsEvictsAndExpires(t *testing.T) {
+	cache := NewFrameCache(2*cacheBlockBytes, time.Minute)
+	now := time.Unix(0, 0)
+	cache.now = func() time.Time { return now }
+	data := bytes.Repeat([]byte("x"), 3*cacheBlockBytes)
+	var reads atomic.Int64
+	ra := cache.ReaderAt("obj", countingReaderAt{bytes.NewReader(data), &reads}, int64(len(data)))
+	buf := make([]byte, 10)
+	read := func(off int64) {
+		t.Helper()
+		if _, err := ra.ReadAt(buf, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read(0)
+	read(5)
+	if reads.Load() != 1 {
+		t.Fatalf("reads=%d, want a cache hit", reads.Load())
+	}
+	read(cacheBlockBytes)
+	read(2 * cacheBlockBytes) // evicts block 0 (LRU, 2-block budget)
+	read(0)
+	if reads.Load() != 4 {
+		t.Fatalf("reads=%d, want eviction", reads.Load())
+	}
+	if _, _, used := cache.Stats(); used != 2*cacheBlockBytes {
+		t.Fatalf("used=%d", used)
+	}
+	now = now.Add(2 * time.Minute)
+	read(0)
+	if reads.Load() != 5 {
+		t.Fatalf("reads=%d, want expiry", reads.Load())
+	}
+	// A read across the end returns the tail and io.EOF.
+	n, err := ra.ReadAt(make([]byte, 20), int64(len(data))-5)
+	if n != 5 || !errors.Is(err, io.EOF) {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if NewFrameCache(0, time.Minute) != nil {
+		t.Fatal("zero size must disable the cache")
+	}
+}
+
+func TestStandaloneLocalNodesNeedNoNetwork(t *testing.T) {
+	f := newFixture(t, Config{})
+	nodes, err := f.router.ListNodes(t.Context())
+	if err != nil || len(nodes) != 1 || nodes[0].MachineID != "m1" || !nodes[0].Serves("api") {
+		t.Fatalf("nodes=%+v err=%v", nodes, err)
+	}
+	// An unknown source yields no local files instead of an error.
+	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "web"}})
+	if err != nil || len(result.Files) != 0 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+func TestSearchValidatesInput(t *testing.T) {
+	f := newFixture(t, Config{})
+	api := strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}
+	for _, req := range []SearchRequest{
+		{Text: "x"}, // no filter
+		{Filter: api},
+		{Filter: api, Text: "x", Regex: "y"},
+		{Filter: api, Text: "x", MaxMatches: MaxMatchesLimit + 1},
+		{Filter: api, Text: "x", Before: 6},
+		{Filter: api, Text: "x", Cursor: "garbage!"},
+		{Filter: strata.Filter{SourceName: "api", Pattern: strings.Repeat("a", strata.MaxPatternBytes+1)}, Text: "x"},
+		// Archives are searched only with a window start or a filename pattern.
+		{Filter: strata.Filter{SourceName: "api"}, Text: "x"},
+		{Scope: strata.ScopeArchived, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{End: 1 << 40}}, Text: "x"},
+	} {
+		if _, err := f.router.Search(t.Context(), req); !errors.Is(err, strata.ErrInvalidInput) {
+			t.Errorf("%+v: err=%v", req, err)
+		}
+	}
+	for _, req := range []SearchRequest{
+		{Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "api"}, Text: "x"},
+		{Filter: strata.Filter{SourceName: "api", Pattern: "log$"}, Text: "x"},
+		{Scope: strata.ScopeArchived, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}, Text: "x"},
+	} {
+		if _, err := f.router.Search(t.Context(), req); err != nil {
+			t.Errorf("%+v: err=%v", req, err)
+		}
+	}
+}
+
+func TestCheckStatus(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.router.deps.Thaw = thawStub{}
+	status, err := f.router.CheckStatus(t.Context(), StatusRequest{ArchiveID: 1})
+	if err != nil || status.Archive == nil || status.Archive.Thaw.State != strata.ThawArchived {
+		t.Fatalf("status=%+v err=%v", status, err)
+	}
+	if _, err := f.router.CheckStatus(t.Context(), StatusRequest{JobID: "x"}); !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("job status without a reader: %v", err)
+	}
+}
+
+type thawStub struct{}
+
+func (thawStub) ThawStatus(context.Context, string) (strata.ThawStatus, error) {
+	return strata.ThawStatus{StorageClass: "GLACIER", State: strata.ThawArchived}, nil
+}
+
+func BenchmarkCachedSeekableTail(b *testing.B) {
+	var buf bytes.Buffer
+	w, _ := content.NewSeekableWriter(&buf, 1, content.DefaultFrameSize)
+	w.Write([]byte(lines("INFO", 200000)))
+	w.Close()
+	objects := &memObjects{data: map[string][]byte{"k": buf.Bytes()}}
+	router := NewRouter(Config{CacheBytes: 64 << 20, CacheTTL: time.Minute}, Deps{
+		Archives: &memArchives{files: []*strata.File{{ID: 1, SourceName: "s", Name: "n", Object: strata.ArchivedObject{Key: "k", Size: int64(buf.Len()), Compressed: true, Seekable: true}}}},
+		Objects:  objects,
+	})
+	for b.Loop() {
+		if _, err := router.Read(b.Context(), ReadRequest{ArchiveID: 1, Tail: 50}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// A cursor is self-contained: it keeps the first page's time window even
+// when a lookback is re-evaluated, and refuses a different search.
+func TestSearchCursorFreezesWindowAndBindsQuery(t *testing.T) {
+	f := newFixture(t, Config{})
+	req := SearchRequest{
+		Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}},
+		Text: "ERROR", MaxMatches: 1,
+	}
+	first, err := f.router.Search(t.Context(), req)
+	if err != nil || first.NextCursor == "" || len(first.Files) != 1 || first.Files[0].Name != "app.log" {
+		t.Fatalf("first page: %+v, err: %v", first, err)
+	}
+	// A fresh router stands in for another replica or a new CLI process.
+	other := NewRouter(Config{}, f.router.deps)
+	req.Cursor = first.NextCursor
+	req.Filter.TimeRange.Start = 2
+	last, err := other.Search(t.Context(), req)
+	if err != nil || last.NextCursor != "" || len(last.Files) != 1 || last.Files[0].Name != "same.log" || last.Window.Start != 1 {
+		t.Fatalf("last page: %+v, err: %v", last, err)
+	}
+	req.Text = "WARN"
+	if _, err := other.Search(t.Context(), req); !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("changed query accepted: %v", err)
+	}
+}
+
+// ResumeAfter rescans a file and skips the matches already returned.
+func TestSearchResumeAfterSkipsReturnedMatches(t *testing.T) {
+	f := newFixture(t, Config{CacheBytes: 1 << 20, CacheTTL: time.Minute})
+	req := SearchRequest{Scope: strata.ScopeArchived, Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR", MaxMatches: 2}
+	first, err := f.router.Search(t.Context(), req)
+	if err != nil || len(first.Files) != 1 || len(first.Files[0].Matches) != 2 {
+		t.Fatalf("first page: %+v, err: %v", first, err)
+	}
+	returned := first.Files[0].Matches[0]
+	if req.Cursor, err = ResumeAfter(first.Files[0].Resume, returned.Line); err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.router.Search(t.Context(), req)
+	if err != nil || len(next.Files) == 0 || len(next.Files[0].Matches) == 0 {
+		t.Fatalf("resumed page: %+v, err: %v", next, err)
+	}
+	if got, want := next.Files[0].Matches[0].Line, first.Files[0].Matches[1].Line; got != want {
+		t.Fatalf("resumed at line %d, want %d", got, want)
+	}
+}
+
+type incompleteStore struct{ dirStore }
+
+func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+	return func(yield func(strata.FileInfo, error) bool) {
+		if !yield(strata.FileInfo{}, errors.New("directory not readable")) {
+			return
+		}
+		s.dirStore.List(ctx, req)(yield)
+	}
+}
+
+func TestSearchReportsIncompleteLocalDiscoveryAndRetainsHits(t *testing.T) {
+	f := newFixture(t, Config{})
+	f.router.deps.Nodes = NewLocalNodes(NewLocal("m1", incompleteStore{dirStore{"api": f.dir}}))
+	result, err := f.router.Search(t.Context(), SearchRequest{
+		Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "api"}, Text: "ERROR",
+	})
+	if err != nil || len(result.Files) != 2 || len(result.Files[0].Matches) != 1 ||
+		len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Error, strata.ErrIncompleteFileList.Error()) {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+func TestSearchMaxMatchesLimit(t *testing.T) {
+	f := newFixture(t, Config{CacheBytes: 1 << 20, CacheTTL: time.Minute})
+	req := SearchRequest{Scope: strata.ScopeArchived, Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR", MaxMatches: MaxMatchesLimit}
+	if _, err := f.router.Search(t.Context(), req); err != nil {
+		t.Fatalf("max_matches at limit: %v", err)
+	}
+	for _, n := range []int{-1, MaxMatchesLimit + 1} {
+		req.MaxMatches = n
+		if _, err := f.router.Search(t.Context(), req); !errors.Is(err, strata.ErrInvalidInput) {
+			t.Fatalf("max_matches %d: %v", n, err)
+		}
+	}
+}
+
+// max_matches counts matches per call across files: pages cut inside a file
+// resume there, and together they equal one unbounded call.
+func TestSearchMaxMatchesIsPerCallTotal(t *testing.T) {
+	f := newFixture(t, Config{CacheBytes: 1 << 20, CacheTTL: time.Minute})
+	req := SearchRequest{Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR"}
+	flatten := func(req SearchRequest, perPage int) []string {
+		var out []string
+		for {
+			page, err := f.router.Search(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, file := range page.Files {
+				for _, m := range file.Matches {
+					out = append(out, fmt.Sprintf("%s:%s:%d", file.Location, file.Name, m.Line))
+				}
+				count += len(file.Matches)
+			}
+			if perPage > 0 && count > perPage {
+				t.Fatalf("page returned %d matches, limit %d", count, perPage)
+			}
+			if req.Cursor = page.NextCursor; req.Cursor == "" {
+				return out
+			}
+		}
+	}
+	want := flatten(req, 0)
+	if len(want) < 5 {
+		t.Fatalf("fixture too small: %v", want)
+	}
+	for _, limit := range []int{1, 2, 3} {
+		paged := req
+		paged.MaxMatches = limit
+		if got := flatten(paged, limit); !slices.Equal(got, want) {
+			t.Fatalf("max_matches %d:\ngot  %v\nwant %v", limit, got, want)
+		}
+	}
+}
+
+func (m *memArchives) LatestSizes(ctx context.Context, keys []strata.FileKey) (map[strata.FileKey]int64, error) {
+	sizes := make(map[strata.FileKey]int64)
+	for _, key := range keys {
+		page, err := m.Query(ctx, strata.Filter{MachineID: key.MachineID, SourceName: key.Source, Name: key.Name}, strata.PageRequest{Limit: 1})
+		if err != nil {
+			return nil, err
+		}
+		if len(page.Files) > 0 {
+			sizes[key] = page.Files[0].Metadata.Size
+		}
+	}
+	return sizes, nil
+}
+
+type measuredArchives struct {
+	*memArchives
+	batches []int
+}
+
+func (m *measuredArchives) LatestSizes(ctx context.Context, keys []strata.FileKey) (map[strata.FileKey]int64, error) {
+	m.batches = append(m.batches, len(keys))
+	return m.memArchives.LatestSizes(ctx, keys)
+}
+
+func TestFilesDeduplicatesWithOneBatch(t *testing.T) {
+	fixture := newFixture(t, Config{})
+	archives := &measuredArchives{memArchives: fixture.router.deps.Archives.(*memArchives)}
+	fixture.router.deps.Archives = archives
+	result, err := fixture.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeAll, Filter: strata.Filter{SourceName: "api"}})
+	if err != nil || len(result.Files) == 0 || len(archives.batches) != 1 || archives.batches[0] < 2 {
+		t.Fatalf("files=%+v batches=%v err=%v", result.Files, archives.batches, err)
+	}
+}
+
+func TestRouterModeScopes(t *testing.T) {
+	fixture := newFixture(t, Config{})
+	online := NewRouter(Config{Mode: strata.ModeOnline}, fixture.router.deps)
+	for _, scope := range []strata.Scope{"", strata.ScopeAll} {
+		result, err := online.Search(t.Context(), SearchRequest{Scope: scope, Text: "ERROR"})
+		if err != nil || len(result.Files) == 0 || result.Files[0].Location != strata.LocationLocal {
+			t.Fatalf("online result=%+v err=%v", result, err)
+		}
+	}
+	if _, err := online.CheckStatus(t.Context(), StatusRequest{JobID: "job"}); !errors.Is(err, errArchivesDisabled) {
+		t.Fatalf("status: %v", err)
+	}
+	if _, err := online.Read(t.Context(), ReadRequest{ArchiveID: 1}); !errors.Is(err, errArchivesDisabled) {
+		t.Fatalf("read: %v", err)
+	}
+	archive := NewRouter(Config{Mode: strata.ModeArchive}, fixture.router.deps)
+	for _, scope := range []strata.Scope{"", strata.ScopeAll} {
+		result, err := archive.Files(t.Context(), FilesRequest{Scope: scope})
+		if err != nil || len(result.Files) == 0 || result.Files[0].Location != strata.LocationArchived {
+			t.Fatalf("archive result=%+v err=%v", result, err)
+		}
+	}
+	if nodes, err := archive.ListNodes(t.Context()); nodes == nil || len(nodes) != 0 || err != nil {
+		t.Fatalf("nodes=%v err=%v", nodes, err)
+	}
+	if _, err := archive.Files(t.Context(), FilesRequest{Scope: strata.ScopeLocal}); !errors.Is(err, errOnlineDisabled) {
+		t.Fatalf("files: %v", err)
+	}
+	if _, err := archive.Read(t.Context(), ReadRequest{Location: strata.LocationLocal}); !errors.Is(err, errOnlineDisabled) {
+		t.Fatalf("read: %v", err)
+	}
+}

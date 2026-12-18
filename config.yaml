@@ -1,0 +1,4 @@
+mode: online
+sources:
+  - name: logs
+    path: /var/log
