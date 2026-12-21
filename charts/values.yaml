@@ -94,7 +94,15 @@ agent:
   nodeSelector: {}
   tolerations:
   - operator: Exists
-  affinity: {}
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: node-role.kubernetes.io/control-plane
+            operator: DoesNotExist
+          - key: node-role.kubernetes.io/master
+            operator: DoesNotExist
   podAnnotations:
     prometheus.io/scrape: 'true'
     prometheus.io/port: '8080'
@@ -168,8 +176,17 @@ server:
       cpu: '2'
       memory: 1Gi
   nodeSelector: {}
-  tolerations: []
-  affinity: {}
+  tolerations:
+  - operator: Exists
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: node-role.kubernetes.io/control-plane
+            operator: DoesNotExist
+          - key: node-role.kubernetes.io/master
+            operator: DoesNotExist
   podAnnotations:
     prometheus.io/scrape: 'true'
     prometheus.io/port: '8080'

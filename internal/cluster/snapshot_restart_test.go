@@ -81,6 +81,9 @@ func startRestartFixture(t *testing.T, root, addr, id string) (string, func()) {
 				ready <- got
 			}
 		}
+		if err := scan.Err(); err != nil {
+			t.Errorf("read agent process %s output: %v", id, err)
+		}
 	}()
 	stopped := false
 	stop := func() {

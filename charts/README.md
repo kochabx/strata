@@ -104,7 +104,7 @@ server:
 | `server.replicaCount` | 查询服务副本数 |
 | `service.type` / `service.port` | Server 服务类型和端口 |
 | `networkPolicy.enabled` | 限制 Agent 9090 端口只允许本次安装的 Server 访问；8080 用于监控 |
-| `agent.*` / `server.*` 下的 `resources`、`nodeSelector`、`tolerations`、`affinity` | 资源及调度配置 |
+| `agent.*` / `server.*` 下的 `resources`、`nodeSelector`、`tolerations`、`affinity` | 资源及调度配置；默认均容忍所有污点（`operator: Exists`）并通过 `nodeAffinity` 排除控制平面节点（`node-role.kubernetes.io/control-plane` / `node-role.kubernetes.io/master`）。如需调度到控制平面节点，可覆盖 `affinity: {}` |
 | `agent.*` / `server.*` 下的 `podAnnotations`、`podSecurityContext`、`securityContext` | Pod 注解及安全上下文 |
 
 `agent.mountPath` 必须与 `agent.config.sources[].path` 一致。默认来源保留本地文件，Agent 沿用 Kubernetes 示例的特权权限并挂载宿主机 machine-id；请按节点权限需求调整 `agent.securityContext`。每个节点的同一来源目录应只由一个 Agent 扫描。
