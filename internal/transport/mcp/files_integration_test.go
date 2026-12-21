@@ -133,11 +133,15 @@ func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
 	session := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: 1100}))
 
 	var tailed readFileResult
-	wire := paginationFields(t, call(t, session, "read_file", map[string]any{
+	rawTailed := call(t, session, "read_file", map[string]any{
 		"source": "api", "name": "tail.log", "location": "local", "tail": 10,
-	}, &tailed).StructuredContent)
+	}, &tailed).StructuredContent
+	wire := paginationFields(t, rawTailed)
 	if _, ok := wire["next_from"]; ok || tailed.NextFrom != 0 {
 		t.Fatalf("unexpected next_from on tail: %v, %+v", wire, tailed)
+	}
+	if wireJSON, err := json.Marshal(rawTailed); err != nil || strings.Contains(string(wireJSON), `"line"`) {
+		t.Fatalf("expected tail wire JSON to omit line numbers, got %s (err=%v)", wireJSON, err)
 	}
 	if len(tailed.Lines) == 0 || len(tailed.Lines) >= 10 {
 		t.Fatalf("expected trimmed tail lines, got %d", len(tailed.Lines))
@@ -159,5 +163,42 @@ func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
 	}
 	if !strings.HasPrefix(longTailed.Lines[0].Text, "last-") {
 		t.Fatalf("expected last line to be truncated and returned, got %q", longTailed.Lines[0].Text)
+	}
+}
+
+func TestFitReadResultTailOmitsLineNumbersEvenWhenPresent(t *testing.T) {
+	tool := &tools{opts: Options{MaxResultBytes: defaultMaxResultBytes}}
+	sample := readFileResult{
+		ReadResult: strata.ReadResult{
+			File: strata.FileInfo{Source: "api", Name: "arch.log", Location: strata.LocationArchived, ID: 9},
+			Lines: []strata.TextLine{
+				{Number: 99, Text: "older"},
+				{Number: 100, Text: "newest"},
+			},
+		},
+	}
+
+	tailed, err := tool.fitReadResult(sample, readFileArgs{Tail: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tailJSON, err := json.Marshal(tailed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(tailJSON), `"line"`) {
+		t.Fatalf("expected tail JSON to omit line numbers, got %s", tailJSON)
+	}
+
+	ranged, err := tool.fitReadResult(sample, readFileArgs{From: 99, Count: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeJSON, err := json.Marshal(ranged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rangeJSON), `"line":99`) || !strings.Contains(string(rangeJSON), `"line":100`) {
+		t.Fatalf("expected ranged JSON to include line numbers, got %s", rangeJSON)
 	}
 }

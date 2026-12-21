@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -33,7 +34,7 @@ type readFileArgs struct {
 	ArchiveID int64           `json:"archive_id,omitzero" jsonschema:"Archive ID from list_files to read a specific archived version"`
 	From      int64           `json:"from,omitzero" jsonschema:"First line to read, 1-based. Omit to start at line 1"`
 	Count     int             `json:"count,omitzero" jsonschema:"Number of lines to read, 1 to 1000 (default 50). May return fewer lines if the byte budget is reached; use next_from to continue"`
-	Tail      int             `json:"tail,omitzero" jsonschema:"Read the last N lines, 1 to 1000. Use alone without from/count. Returns the newest lines that fit the response byte budget"`
+	Tail      int             `json:"tail,omitzero" jsonschema:"Read the last N lines, 1 to 1000. Use alone without from/count. Returns the newest lines that fit the response byte budget, without line numbers"`
 }
 
 // ListedFile is the lean file metadata returned by list_files.
@@ -206,7 +207,7 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "read_file",
-		Description: "Read lines from a known live or archived file (with server redaction) using from/count or tail. Call list_files first if the exact path, machine_id, or archive_id is unknown. Output is byte-budgeted: follow next_from as from to continue forward; tail returns the newest lines that fit. Use search_content to find lines by keyword.",
+		Description: "Read lines from a known live or archived file (with server redaction) using from/count or tail. Call list_files first if the exact path, machine_id, or archive_id is unknown. Output is byte-budgeted: follow next_from as from to continue forward; tail returns the newest lines that fit without line numbers. Use search_content to find lines by keyword.",
 		InputSchema: readSchema,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
@@ -268,6 +269,12 @@ func (t *tools) fitsFileResult(result any) (bool, error) {
 
 func (t *tools) fitReadResult(result readFileResult, args readFileArgs) (readFileResult, error) {
 	lines := result.Lines
+	if args.Tail > 0 && len(lines) > 0 {
+		lines = slices.Clone(lines)
+		for i := range lines {
+			lines[i].Number = 0
+		}
+	}
 	available := len(lines)
 	if args.Tail == 0 {
 		available = min(available, args.Count)

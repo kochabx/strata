@@ -72,7 +72,7 @@ func (n NodeLease) Serves(source string) bool {
 
 // TextLine is one numbered line of text.
 type TextLine struct {
-	Number    int64  `json:"line"`
+	Number    int64  `json:"line,omitzero"`
 	Text      string `json:"text"`
 	Truncated bool   `json:"truncated,omitzero"`
 }
