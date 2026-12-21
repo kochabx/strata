@@ -71,7 +71,9 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 		mux.Handle("/mcp", mcpKeys.mcpAuth(cfg.MCPHandler))
 	}
 
-	handler := kithttp.Recovery(logger)(kithttp.Logger(logger)(mux))
+	handler := kithttp.Recovery(logger)(kithttp.Logger(logger, kithttp.SkipConfig{
+		Paths: []string{"/health", "/ready", "/metrics"},
+	})(mux))
 
 	opts := []kithttp.ServerOption{
 		kithttp.WithName("strata"),

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	kitlog "github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
 	"github.com/kochabx/strata/internal/transport/mcp"
@@ -210,5 +212,30 @@ func TestFileEndpoints(t *testing.T) {
 	}
 	if resp := do(handler, http.MethodGet, "/v1/nodes", "", ""); !strings.Contains(resp.Body.String(), `"lease_remaining_seconds"`) {
 		t.Fatalf("nodes body=%s", resp.Body)
+	}
+}
+
+func TestAccessLogSkipsProbeAndMetricsPaths(t *testing.T) {
+	var buf bytes.Buffer
+	prev := kitlog.Default()
+	kitlog.SetDefault(kitlog.New(kitlog.WithWriter(&buf), kitlog.WithNoColor(true)))
+	defer kitlog.SetDefault(prev)
+
+	handler, _ := newTestServer(AuthConfig{}, false)
+	for _, path := range []string{"/health", "/ready", "/metrics"} {
+		if resp := do(handler, http.MethodGet, path, "", ""); resp.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", path, resp.Code)
+		}
+	}
+	if got := buf.String(); got != "" {
+		t.Fatalf("expected no access logs for probe/metrics paths, got: %s", got)
+	}
+
+	if resp := do(handler, http.MethodGet, "/v1/nodes", "", ""); resp.Code != http.StatusOK {
+		t.Fatalf("/v1/nodes status=%d", resp.Code)
+	}
+	got := buf.String()
+	if !strings.Contains(got, "http request") || !strings.Contains(got, "path=/v1/nodes") {
+		t.Fatalf("expected access log for /v1/nodes, got: %s", got)
 	}
 }
