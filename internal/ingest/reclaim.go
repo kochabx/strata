@@ -12,8 +12,8 @@ import (
 
 const maxReclaimIssues = 32
 
-func cloneReclaim(c ReclaimStats) ReclaimStats {
-	c.Issues = append([]ReclaimIssue(nil), c.Issues...)
+func cloneReclaim(c strata.ReclaimStats) strata.ReclaimStats {
+	c.Issues = append([]strata.ReclaimIssue(nil), c.Issues...)
 	return c
 }
 
@@ -28,7 +28,7 @@ func (s *Service) recordReclaim(taskID, path, key, phase string, result strata.R
 			Err:     fmt.Errorf("unknown reclaim outcome %q", result.Outcome),
 		}
 	}
-	issue := ReclaimIssue{
+	issue := strata.ReclaimIssue{
 		SourcePath: path,
 		ObjectKey:  key,
 		Phase:      phase,

@@ -18,7 +18,7 @@ func (s *Service) startArchiveTask(
 	stream strata.FileStream,
 	req *Command,
 	stopStream context.CancelFunc,
-) (Stats, error) {
+) (strata.Stats, error) {
 	if err := ctx.Err(); err != nil {
 		if errors.Is(err, context.Canceled) {
 			s.transitionTask(taskID, "cancel", func() error { return s.taskTracker.Cancel(taskID) })
@@ -27,7 +27,7 @@ func (s *Service) startArchiveTask(
 		}
 		stopStream()
 		drainFileStream(stream)
-		return Stats{}, err
+		return strata.Stats{}, err
 	}
 	if err := s.taskTracker.Start(taskID); err != nil {
 		log.Error("Failed to start task", "error", err, "task_id", taskID)
@@ -36,16 +36,16 @@ func (s *Service) startArchiveTask(
 		}
 		stopStream()
 		drainFileStream(stream)
-		return Stats{}, err
+		return strata.Stats{}, err
 	}
 	if err := s.persistJob(ctx, taskID); err != nil {
 		s.observations.auditFailure()
 		s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, err) })
 		stopStream()
 		drainFileStream(stream)
-		return Stats{}, err
+		return strata.Stats{}, err
 	}
-	return s.runPipeline(ctx, taskID, stream, req)
+	return s.runPipeline(ctx, taskID, stream, req, stopStream)
 }
 
 // Producers own undispatched files; the consumer releases every received file,
@@ -62,10 +62,15 @@ func (s *Service) runPipeline(
 	taskID string,
 	stream strata.FileStream,
 	req *Command,
-) (Stats, error) {
+	stopStream context.CancelFunc,
+) (strata.Stats, error) {
 	processedFilesCh := make(chan *strata.PreparedArchive, s.config.ProcessBuffer)
 	errs := &pipeline.Errors{}
 	var recovered atomic.Bool
+	var lastStatfsNS atomic.Int64
+	var lastDeleted atomic.Int64
+	lastDeleted.Store(-1)
+	const statfsInterval = int64(200 * time.Millisecond)
 	shouldStop := func() bool {
 		if req == nil || req.Mode != strata.ArchiveModeDiskPressure {
 			return false
@@ -73,14 +78,30 @@ func (s *Service) runPipeline(
 		if recovered.Load() {
 			return true
 		}
+		var deleted int64
+		if snap, err := s.taskTracker.Snapshot(taskID); err == nil {
+			deleted = snap.Progress.Deleted
+		}
+		prevDel := lastDeleted.Load()
+		now := time.Now().UnixNano()
+		prev := lastStatfsNS.Load()
+		if deleted == prevDel && prev != 0 && now-prev < statfsInterval {
+			return false
+		}
+		lastDeleted.Store(deleted)
+		lastStatfsNS.Store(now)
 		disk, err := s.recheckDiskPressure(req)
 		if err != nil {
 			errs.Add(err)
-			recovered.Store(true)
+			if recovered.CompareAndSwap(false, true) {
+				stopStream()
+			}
 			return true
 		}
 		if disk.Skipped {
-			recovered.Store(true)
+			if recovered.CompareAndSwap(false, true) {
+				stopStream()
+			}
 			return true
 		}
 		return false
@@ -99,23 +120,32 @@ func (s *Service) runPipeline(
 	wg.Wait()
 
 	if err := stream.Wait(); err != nil {
-		if archiveCanceled(ctx, err) {
-			log.Info("Pipeline scan canceled", "task_id", taskID)
+		if recovered.Load() && errors.Is(err, context.Canceled) {
+			// Early stop after disk pressure recovered.
 		} else {
-			log.Error("Pipeline scan failed", "error", err, "task_id", taskID)
-			s.updateArchiveProgress(taskID, func(progress *archiveProgress) { progress.ScanErrors++ })
+			if archiveCanceled(ctx, err) {
+				log.Info("Pipeline scan canceled", "task_id", taskID)
+			} else {
+				log.Error("Pipeline scan failed", "error", err, "task_id", taskID)
+				s.updateArchiveProgress(taskID, func(progress *archiveProgress) { progress.ScanErrors++ })
+			}
+			errs.Add(err)
 		}
-		errs.Add(err)
 	}
 
 	snapshot, snapshotErr := s.taskTracker.Snapshot(taskID)
-	stats := Stats{}
+	stats := strata.Stats{}
 	if snapshotErr != nil {
 		errs.Add(snapshotErr)
 	} else {
 		stats = snapshot.Progress.stats()
 	}
+	errVal := errs.Err()
 	if err := ctx.Err(); err != nil {
+		if errVal != nil && !onlyCancellation(errVal) {
+			s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, errVal) })
+			return stats, errors.Join(errVal, err)
+		}
 		if errors.Is(err, context.Canceled) {
 			s.transitionTask(taskID, "cancel", func() error { return s.taskTracker.Cancel(taskID) })
 			return stats, err
@@ -124,9 +154,9 @@ func (s *Service) runPipeline(
 		return stats, err
 	}
 
-	if err := errs.Err(); err != nil {
-		s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, err) })
-		return stats, err
+	if errVal != nil {
+		s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, errVal) })
+		return stats, errVal
 	}
 	s.transitionTask(taskID, "complete", func() error { return s.taskTracker.Complete(taskID) })
 	return stats, nil

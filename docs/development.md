@@ -37,7 +37,7 @@ grpcurl -plaintext -H "authorization: Bearer $CLUSTER_TOKEN" \
 
 应用层用 `Run` 同步执行归档并返回统计。每个归档服务实例有一个可取消的执行槽，取得执行槽后创建 Job。用 `Status` 查询任务。扫描返回 `SourceFile`，处理返回持有源文件句柄与锁的 `PreparedArchive`，上传返回 `ArchivedObject`，归档记录不再混入本地路径或租约令牌；上传控制单独使用 `ArchiveReservation`。处理和上传使用固定 worker 与有界 channel，不依赖通用协程池。
 
-数据库基线由 `internal/storage/postgres/schema.sql` 定义。后续升级在迁移列表中追加版本。`strata admin migrate` 在事务和 advisory lock 内依次执行未应用的版本，并在 `strata_schema_migrations` 记录结果。就绪检查直接验证运行所需的表和字段。索引清单及结构检查 SQL 见[数据库迁移与索引](operations.md#数据库迁移与索引)。
+数据库幂等基线由 `internal/storage/postgres/schema.sql` 定义。`strata admin migrate` 在事务和 advisory lock 内直接执行基线 SQL 并校验表与字段。就绪检查直接验证运行所需的表和字段。索引清单及结构检查 SQL 见[数据库迁移与索引](operations.md#数据库迁移与索引)。
 
 普通 `go test ./...` 不要求外部服务。真实 PostgreSQL 集成测试需要专用测试数据库及建 schema 权限，每次测试创建并删除独立 schema：
 

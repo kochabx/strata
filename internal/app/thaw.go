@@ -5,20 +5,21 @@ import (
 
 	"github.com/kochabx/strata/internal/config"
 	"github.com/kochabx/strata/internal/restore"
+	"github.com/kochabx/strata/internal/strata"
 )
 
 type thawRuntime struct {
-	mode  restore.Mode
+	mode  strata.RestoreMode
 	repo  restore.ArchiveRestoreReader
 	store restore.ObjectThawer
 }
 
 func newThawRuntime(
-	settings *config.ThawSettings,
+	settings *config.Config,
 	repo restore.ArchiveRestoreReader,
 	store restore.ObjectThawer,
 ) *thawRuntime {
-	return &thawRuntime{mode: restore.Mode(settings.Restore.Mode), repo: repo, store: store}
+	return &thawRuntime{mode: strata.RestoreMode(settings.Restore.Mode), repo: repo, store: store}
 }
 
 func Thaw(ctx context.Context, path string, command restore.ThawCommand, emit func(restore.ThawResult) error) error {

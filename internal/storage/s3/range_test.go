@@ -43,12 +43,26 @@ func TestRangeReaderReadAt(t *testing.T) {
 	if n, err := r.ReadAt(buf, 8); n != 2 || err != io.EOF || string(buf[:2]) != "89" {
 		t.Fatalf("short read n=%d err=%v", n, err)
 	}
-	if fake.requests[1] != "bytes=8-9" {
-		t.Fatalf("range clamped wrongly: %v", fake.requests)
+	if len(fake.requests) != 1 || fake.requests[0] != "bytes=0-9" {
+		t.Fatalf("expected single tail-cached request, got: %v", fake.requests)
 	}
 	if _, err := r.ReadAt(buf, 10); err != io.EOF {
 		t.Fatalf("read past end err=%v", err)
 	}
+
+	largeData := make([]byte, tailCacheBytes+100)
+	for i := range largeData {
+		largeData[i] = byte('a' + i%26)
+	}
+	largeFake := &rangeFake{data: largeData}
+	lr := &RangeReader{ctx: t.Context(), client: largeFake, key: "large", size: int64(len(largeData))}
+	if n, err := lr.ReadAt(buf, 3); n != 4 || err != nil {
+		t.Fatalf("large head read n=%d err=%v", n, err)
+	}
+	if len(largeFake.requests) != 1 || largeFake.requests[0] != "bytes=3-6" {
+		t.Fatalf("expected clamped head range, got: %v", largeFake.requests)
+	}
+
 	cold := &RangeReader{ctx: t.Context(), client: &rangeFake{err: &smithy.GenericAPIError{Code: "InvalidObjectState"}}, size: 10}
 	if _, err := cold.ReadAt(buf, 0); !errors.Is(err, strata.ErrObjectArchived) {
 		t.Fatalf("cold err=%v", err)

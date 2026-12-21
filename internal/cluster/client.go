@@ -71,8 +71,8 @@ func NewClient(cfg ClientConfig, nodes NodeLister) (*Client, error) {
 		return nil, err
 	}
 	breaker := newCooldownBreaker(cfg.Cooldown)
-	if discovery, ok := nodes.(*EndpointDiscovery); ok {
-		breaker = discovery.breaker
+	if provider, ok := nodes.(endpointProvider); ok {
+		breaker = provider.breaker()
 	}
 	return &Client{
 		cfg:     cfg,
@@ -89,7 +89,7 @@ func dialOptions(cfg ClientConfig) ([]grpc.DialOption, error) {
 	cfg.DialTimeout = cmp.Or(cfg.DialTimeout, time.Second)
 	dial := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithPerRPCCredentials(bearer{token: cfg.Token}),
+		grpc.WithPerRPCCredentials(bearer{headers: map[string]string{"authorization": "Bearer " + cfg.Token}}),
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff:           backoff.DefaultConfig,
 			MinConnectTimeout: cfg.DialTimeout,
@@ -119,11 +119,11 @@ func (c *Client) Close() error {
 
 // bearer sends the internal token with every call.
 type bearer struct {
-	token string
+	headers map[string]string
 }
 
 func (b bearer) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{"authorization": "Bearer " + b.token}, nil
+	return b.headers, nil
 }
 
 func (b bearer) RequireTransportSecurity() bool { return false }
@@ -150,10 +150,12 @@ func (c *Client) Files(
 		warn      *strata.NodeWarning
 	}
 	answers := make([]answer, len(nodes))
+	filesCtx, cancelFiles := context.WithCancel(ctx)
+	defer cancelFiles()
 	var wg sync.WaitGroup
 	var nextNode atomic.Int64
 	fetch := func(i int, node strata.NodeLease) {
-		if err := ctx.Err(); err != nil {
+		if err := filesCtx.Err(); err != nil {
 			if req.Snapshot != "" && node.MachineID == req.AfterMachine {
 				answers[i].err = err
 				return
@@ -177,7 +179,7 @@ func (c *Client) Files(
 			}
 			var resp *pb.ListFilesResponse
 			var trailer metadata.MD
-			err := c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) (err error) {
+			err := c.call(filesCtx, node, func(ctx context.Context, agent pb.AgentServiceClient) (err error) {
 				request.After = []byte(after)
 				resp, err = agent.ListFiles(ctx, request, grpc.Trailer(&trailer))
 				return err
@@ -185,6 +187,7 @@ func (c *Client) Files(
 			if err != nil {
 				if request.Snapshot != "" || errors.Is(err, strata.ErrFileSnapshotExpired) {
 					answers[i].err = err
+					cancelFiles()
 					return
 				}
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error(), IncompleteFileList: after != ""}
@@ -201,10 +204,12 @@ func (c *Client) Files(
 				version := resp.GetSourceSnapshots()[file.Source]
 				if version == "" && (req.TrackSnapshot || request.Snapshot != "") {
 					answers[i].err = fmt.Errorf("node %s: file listing for source %q has no snapshot version", node.MachineID, file.Source)
+					cancelFiles()
 					return
 				}
 				if previous := answers[i].snapshots[file.Source]; previous != "" && previous != version {
 					answers[i].err = strata.ErrFileSnapshotExpired
+					cancelFiles()
 					return
 				}
 				if version != "" {
@@ -230,6 +235,7 @@ func (c *Client) Files(
 			source, _, valid := strata.CutFileCursor(next)
 			if !valid || len(resp.GetFiles()) == 0 {
 				answers[i].err = strata.ErrFileSnapshotExpired
+				cancelFiles()
 				return
 			}
 			request.Snapshot = resp.GetSourceSnapshots()[source]
@@ -283,7 +289,8 @@ func (c *Client) Scan(ctx context.Context, machineID string, req strata.LocalSca
 	if err != nil {
 		return result, err
 	}
-	err = c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) error {
+	timeout := cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, 30*time.Second) + 2*time.Second
+	err = c.callWithTimeout(ctx, node, timeout, false, func(ctx context.Context, agent pb.AgentServiceClient) error {
 		resp, err := agent.Scan(ctx, scanRequestToPB(req))
 		if err == nil {
 			result = scanResultFromPB(resp)
@@ -313,10 +320,16 @@ func (c *Client) Read(ctx context.Context, machineID string, req strata.LocalRea
 // conn returns the shared connection to a node instance. A new instance of
 // the same machine replaces (and closes) the previous instance's connection.
 func (c *Client) conn(node strata.NodeLease) (*grpc.ClientConn, error) {
-	if discovery, ok := c.nodes.(*EndpointDiscovery); ok {
-		return discovery.nodeConnection(node)
+	if provider, ok := c.nodes.(endpointProvider); ok {
+		return provider.nodeConnection(node)
 	}
 	key := breakerKey(node)
+	var evicted []*grpc.ClientConn
+	defer func() {
+		for _, conn := range evicted {
+			_ = conn.Close()
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -327,7 +340,7 @@ func (c *Client) conn(node strata.NodeLease) (*grpc.ClientConn, error) {
 	}
 	for other, conn := range c.conns {
 		if strings.HasPrefix(other, node.MachineID+"/") {
-			_ = conn.Close()
+			evicted = append(evicted, conn)
 			delete(c.conns, other)
 		}
 	}
@@ -339,7 +352,17 @@ func (c *Client) conn(node strata.NodeLease) (*grpc.ClientConn, error) {
 	return conn, nil
 }
 
-func (c *Client) call(ctx context.Context, node strata.NodeLease, rpc func(context.Context, pb.AgentServiceClient) error) (err error) {
+func (c *Client) call(ctx context.Context, node strata.NodeLease, rpc func(context.Context, pb.AgentServiceClient) error) error {
+	return c.callWithTimeout(ctx, node, c.cfg.NodeTimeout, true, rpc)
+}
+
+func (c *Client) callWithTimeout(
+	ctx context.Context,
+	node strata.NodeLease,
+	timeout time.Duration,
+	tripBreaker bool,
+	rpc func(context.Context, pb.AgentServiceClient) error,
+) (err error) {
 	if c.breaker.coolingDown(c.failureKey(node)) {
 		return ErrNodeCoolingDown
 	}
@@ -355,10 +378,12 @@ func (c *Client) call(ctx context.Context, node strata.NodeLease, rpc func(conte
 	if err != nil {
 		return err
 	}
-	nodeCtx, cancel := context.WithTimeout(ctx, c.cfg.NodeTimeout)
+	nodeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := rpc(nodeCtx, pb.NewAgentServiceClient(conn)); err != nil {
-		c.breaker.recordFailure(c.failureKey(node), err, ctx, nodeCtx)
+		if tripBreaker {
+			c.breaker.recordFailure(c.failureKey(node), err, ctx, nodeCtx)
+		}
 		return fromStatus(node, err)
 	}
 	return nil

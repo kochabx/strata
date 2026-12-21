@@ -73,8 +73,9 @@ func (h hotStore) Open(ctx context.Context, source, name string) (query.HotFile,
 	return h.HotFiles.Open(ctx, source, name)
 }
 
-func newLocal(id machineID, sources []config.Source, readBytesPerSecond int64) *query.Local {
-	return query.NewLocal(string(id), hotStore{fs.NewHotFiles(archiveSources(sources), readBytesPerSecond)})
+func newLocal(id machineID, sources []config.Source, readBytesPerSecond int64) (*query.Local, func()) {
+	hot := fs.NewHotFiles(archiveSources(sources), readBytesPerSecond)
+	return query.NewLocal(string(id), hotStore{hot}), func() { _ = hot.Close() }
 }
 
 // repoJobs reads durable job records (server and CLI roles).
@@ -162,15 +163,15 @@ func provideServerRouter(cfg query.Config, mode strata.Mode, clusterCfg config.C
 
 func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Cluster, sources []config.Source, limit hotReadLimit, repo *postgres.Repository, store *s3.Store) (*query.Router, func(), error) {
 	if mode.HasOnline() && !clusterCfg.Enabled && len(sources) > 0 {
-		nodes, err := localNodes(sources, limit)
+		nodes, closeNodes, err := localNodes(sources, limit)
 		if err != nil {
 			return nil, nil, err
 		}
 		cfg.Mode = mode
 		if mode == strata.ModeOnline {
-			return newRouter(cfg, nil, nil, nil, nodes, nil), func() {}, nil
+			return newRouter(cfg, nil, nil, nil, nodes, nil), closeNodes, nil
 		}
-		return newRouter(cfg, repo, objectOpener{store}, store, nodes, repoJobs{repo}), func() {}, nil
+		return newRouter(cfg, repo, objectOpener{store}, store, nodes, repoJobs{repo}), closeNodes, nil
 	}
 	server, cleanup, err := provideServerRouter(cfg, mode, clusterCfg, repo, store)
 	if err != nil {
@@ -179,12 +180,13 @@ func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Clus
 	return server.router, cleanup, nil
 }
 
-func localNodes(sources []config.Source, limit hotReadLimit) (query.Nodes, error) {
+func localNodes(sources []config.Source, limit hotReadLimit) (query.Nodes, func(), error) {
 	id, err := provideMachineID()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return query.NewLocalNodes(newLocal(id, sources, int64(limit))), nil
+	local, closeLocal := newLocal(id, sources, int64(limit))
+	return query.NewLocalNodes(local), closeLocal, nil
 }
 
 // queryCounters exposes frame cache and fan-out activity as counters.

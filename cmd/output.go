@@ -21,7 +21,7 @@ const (
 
 func jsonOutput(cmd *cobra.Command) bool {
 	format, _ := cmd.Flags().GetString(flagOutput)
-	return format == output.FormatJSON
+	return format == output.FormatJSON || format == output.FormatNDJSON
 }
 
 func newResultEncoder(cmd *cobra.Command) *output.ResultEncoder {
@@ -36,11 +36,11 @@ func (f *outputFormat) String() string { return string(*f) }
 func (f *outputFormat) Type() string   { return "string" }
 func (f *outputFormat) Set(value string) error {
 	switch value {
-	case output.FormatText, output.FormatJSON:
+	case output.FormatText, output.FormatJSON, output.FormatNDJSON:
 		*f = outputFormat(value)
 		return nil
 	default:
-		return fmt.Errorf("输出格式必须为 text 或 json")
+		return fmt.Errorf("输出格式必须为 text、json 或 ndjson")
 	}
 }
 

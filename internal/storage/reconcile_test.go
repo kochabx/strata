@@ -1,4 +1,4 @@
-package restore
+package storage
 
 import (
 	"context"

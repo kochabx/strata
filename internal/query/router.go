@@ -92,7 +92,7 @@ func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope str
 	if window := filter.TimeRange; window.Start != 0 || window.End != 0 {
 		listing.Files = slices.DeleteFunc(listing.Files, func(f strata.FileInfo) bool { return !window.Overlaps(f.BirthTime, f.ModifyTime.Unix()) })
 	}
-	slices.SortFunc(listing.Files, func(a, b strata.FileInfo) int { return cmp.Compare(localKey(a), localKey(b)) })
+	slices.SortFunc(listing.Files, compareNodeFiles)
 	return listing, nil
 }
 
@@ -101,8 +101,8 @@ func skipLocal(files []strata.FileInfo, c cursor) int {
 	if c.After == "" {
 		return 0
 	}
-	i, _ := slices.BinarySearchFunc(files, c.After, func(f strata.FileInfo, key string) int { return cmp.Compare(localKey(f), key) })
-	if i < len(files) && localKey(files[i]) == c.After {
+	i, _ := slices.BinarySearchFunc(files, c.After, compareLocalCursor)
+	if i < len(files) && compareLocalCursor(files[i], c.After) == 0 {
 		i++
 	}
 	return i

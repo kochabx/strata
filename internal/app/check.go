@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kochabx/strata/internal/cluster"
 	"github.com/kochabx/strata/internal/config"
 	"github.com/kochabx/strata/internal/storage/fs"
 	"github.com/kochabx/strata/internal/storage/postgres"
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
 )
 
 // CheckResult is one self-check outcome.
@@ -83,7 +83,7 @@ func Check(ctx context.Context, path, role string) []CheckResult {
 
 	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var db *gorm.DB
+	var db *pgxpool.Pool
 	if plan.mode.HasArchive() {
 		conn, cleanup, err := initializeCheckDatabase(checkCtx, path)
 		if err == nil {

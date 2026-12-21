@@ -3,14 +3,10 @@ package mcp
 import (
 	"context"
 	"net/http"
-	"time"
 
 	"github.com/kochabx/strata/internal/strata"
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-const principalExtra = "strata.principal"
 
 // HTTPHandler serves Streamable HTTP. The caller authenticates the request
 // first and stores the principal with strata.WithPrincipal; requests without
@@ -22,25 +18,19 @@ func HTTPHandler(server *mcpsdk.Server) http.Handler {
 		JSONResponse:                 true,
 		PropagateRequestCancellation: true,
 	})
-	verify := func(_ context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
-		principal := strata.PrincipalFrom(r.Context())
-		if principal == nil {
-			return nil, auth.ErrInvalidToken
+	authGuard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strata.PrincipalFrom(r.Context()) == nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
 		}
-		return &auth.TokenInfo{
-			UserID:     principal.Name,
-			Expiration: time.Now().Add(toolTimeout + time.Minute),
-			Extra:      map[string]any{principalExtra: principal},
-		}, nil
-	}
-	return http.NewCrossOriginProtection().Handler(auth.RequireBearerToken(verify, nil)(handler))
+		handler.ServeHTTP(w, r)
+	})
+	return http.NewCrossOriginProtection().Handler(authGuard)
 }
 
-func (t *tools) principal(extra *mcpsdk.RequestExtra) *strata.Principal {
-	if extra != nil && extra.TokenInfo != nil {
-		if p, ok := extra.TokenInfo.Extra[principalExtra].(*strata.Principal); ok {
-			return p
-		}
+func (t *tools) principal(ctx context.Context) *strata.Principal {
+	if p := strata.PrincipalFrom(ctx); p != nil {
+		return p
 	}
 	return t.opts.Principal
 }

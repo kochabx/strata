@@ -16,7 +16,6 @@ import (
 	"github.com/kochabx/strata/internal/storage/fs"
 	objects "github.com/kochabx/strata/internal/storage/s3"
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
 )
 
 type deniedReclaim struct{ ingest.FileProcessor }
@@ -60,7 +59,7 @@ func TestArchiveReclaimRecoveryAcrossServiceRestart(t *testing.T) {
 		store,
 		fs.NewScanner(fs.ScannerConfig{}, locker),
 		deniedReclaim{processor},
-		fs.NewPusher(store, nil, nil),
+		ingest.NewPusher(store, nil, nil),
 		ingest.WithAudit(repo, machine),
 	)
 	if err != nil {
@@ -76,16 +75,16 @@ func TestArchiveReclaimRecoveryAcrossServiceRestart(t *testing.T) {
 		t.Fatalf("records=%+v err=%v", records, err)
 	}
 	key := records[0].ObjectKey
-	if err := repo.db.Model(&reclaimRow{}).Where("id=?", records[0].ID).Update("next_attempt_at", gorm.Expr("clock_timestamp() - interval '1 minute'")).Error; err != nil {
+	if _, err := repo.pool.Exec(ctx, "UPDATE reclaim_records SET next_attempt_at = clock_timestamp() - interval '1 minute' WHERE id = $1", records[0].ID); err != nil {
 		t.Fatal(err)
 	}
 	second, err := ingest.NewService(
 		cfg,
-		NewRepository(repo.db),
+		NewRepository(repo.pool),
 		store,
 		fs.NewScanner(fs.ScannerConfig{}, locker),
 		processor,
-		fs.NewPusher(store, nil, nil),
+		ingest.NewPusher(store, nil, nil),
 		ingest.WithAudit(repo, machine),
 	)
 	if err != nil {
@@ -93,7 +92,7 @@ func TestArchiveReclaimRecoveryAcrossServiceRestart(t *testing.T) {
 	}
 	defer second.Close()
 	status, err := second.Status(ctx, summary.ID)
-	if err != nil || status.Status != ingest.JobComplete {
+	if err != nil || status.Status != strata.JobComplete {
 		t.Fatalf("persisted job=%+v err=%v", status, err)
 	}
 	result, err := second.RetryReclaim(ctx, records[0].ID)
@@ -184,7 +183,7 @@ func TestStoreGroupControlsQueryRestoreAndMerge(t *testing.T) {
 			},
 		},
 	}
-	service, err := ingest.NewService(cfg, repo, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), fs.NewPusher(store, nil, nil))
+	service, err := ingest.NewService(cfg, repo, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), ingest.NewPusher(store, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}

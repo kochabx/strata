@@ -65,7 +65,7 @@ func TestArchiveBucketAndScheduleValidation(t *testing.T) {
 }
 
 func TestOnlineRoleQueryAndDiscoverySettings(t *testing.T) {
-	t.Setenv("CLUSTER_TOKEN", testToken)
+	t.Setenv("STRATA_CLUSTER_TOKEN", testToken)
 	base := baseConfig + "cluster:\n  enabled: true\n  server:\n    discovery:\n      endpoints: ['dns:///agents.test:9090', '127.0.0.1:9090']\n      ttl: 2s\n"
 	path := writeConfig(t, base+"query: {readBytesPerSecond: 5MiB}\n")
 	if cfg, err := LoadAgent(t.Context(), path); err != nil || cfg.Query.ReadBytesPerSecond.Int64() != 5<<20 {
@@ -118,7 +118,7 @@ func TestExampleConfigurations(t *testing.T) {
 		})
 	}
 	t.Run("archive override", func(t *testing.T) {
-		t.Setenv("MODE", "archive")
+		t.Setenv("STRATA_MODE", "archive")
 		cfg, err := Load(t.Context(), "../../examples/local/hybrid.yaml")
 		if err != nil || cfg.Mode != strata.ModeArchive {
 			t.Fatalf("archive config=%v err=%v", cfg, err)
@@ -126,8 +126,8 @@ func TestExampleConfigurations(t *testing.T) {
 	})
 	for _, mode := range []strata.Mode{strata.ModeOnline, strata.ModeHybrid} {
 		t.Run(string(mode)+" cluster", func(t *testing.T) {
-			t.Setenv("CLUSTER_ENABLED", "true")
-			t.Setenv("SERVER_HTTP_ADDRESS", "127.0.0.1:18081")
+			t.Setenv("STRATA_CLUSTER_ENABLED", "true")
+			t.Setenv("STRATA_SERVER_HTTP_ADDRESS", "127.0.0.1:18081")
 			path := "../../examples/local/" + string(mode) + ".yaml"
 			agent, err := LoadAgent(t.Context(), path)
 			if err != nil || agent.Mode != mode || !agent.Cluster.Enabled || agent.Server.HTTP.Address != "127.0.0.1:18081" {

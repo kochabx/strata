@@ -11,6 +11,15 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
+func writePusherTestFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "app.log")
+	if err := os.WriteFile(path, []byte("hello strata\n"), 0o644); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+	return path
+}
+
 func TestRemoveExpiredUsesModificationTimeAndPreservesLinks(t *testing.T) {
 	for _, kind := range []string{"expired", "fresh", "symlink", "canceled", "locked"} {
 		t.Run(kind, func(t *testing.T) {

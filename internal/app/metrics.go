@@ -48,20 +48,26 @@ func (m *metricSampler) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.done != nil {
+		return nil
+	}
 	// The loop outlives the startup context; only Stop cancels it.
-	ctx, m.cancel = context.WithCancel(context.WithoutCancel(ctx))
-	m.done = make(chan struct{})
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	m.cancel, m.done = cancel, done
 	go func() {
-		defer close(m.done)
+		defer close(done)
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
-			if ctx.Err() != nil {
+			if runCtx.Err() != nil {
 				return
 			}
-			m.refresh(ctx)
+			m.refresh(runCtx)
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-ticker.C:
 			}
@@ -101,12 +107,15 @@ func (m *metricSampler) Snapshot() map[string]float64 {
 }
 
 func (m *metricSampler) Stop(ctx context.Context) error {
-	if m.cancel == nil {
+	m.mu.Lock()
+	cancel, done := m.cancel, m.done
+	m.mu.Unlock()
+	if cancel == nil {
 		return nil
 	}
-	m.cancel()
+	cancel()
 	select {
-	case <-m.done:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -158,8 +167,11 @@ func (m *runtimeMetrics) Snapshot() map[string]float64 {
 
 func (m *runtimeMetrics) Stop(ctx context.Context) error {
 	for _, group := range m.groups {
-		if group.cancel != nil {
-			group.cancel()
+		group.mu.Lock()
+		cancel := group.cancel
+		group.mu.Unlock()
+		if cancel != nil {
+			cancel()
 		}
 	}
 	var err error

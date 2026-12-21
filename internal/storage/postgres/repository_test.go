@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -127,11 +128,14 @@ func TestQueryErrorClassifiesRegexAndCancellation(t *testing.T) {
 
 func TestWalkObjectKeysReleasesConnectionAndExcludesNewInserts(t *testing.T) {
 	repo := testRepository(t)
-	sqlDB, err := repo.db.DB()
+	cfg := repo.pool.Config().Copy()
+	cfg.MaxConns = 1
+	singlePool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sqlDB.SetMaxOpenConns(1)
+	defer singlePool.Close()
+	singleRepo := NewRepository(singlePool)
 	for i := range 260 {
 		entry := &strata.File{
 			MachineID:   "walk-host",
@@ -140,21 +144,22 @@ func TestWalkObjectKeysReleasesConnectionAndExcludesNewInserts(t *testing.T) {
 			Fingerprint: fmt.Sprint(i),
 			Object:      strata.ArchivedObject{Key: fmt.Sprintf("walk/%d", i), Compressed: false},
 		}
-		if _, err := repo.Reserve(context.Background(), entry, ""); err != nil {
+		if _, err := singleRepo.Reserve(context.Background(), entry, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	count := 0
-	err = repo.WalkObjectKeys(ctx, "walk/", func(string) error {
+	err = singleRepo.WalkObjectKeys(ctx, "walk/", func(string) error {
 		count++
 		// Requires the sole connection, proving the cursor was released.
-		if err := repo.db.WithContext(ctx).Exec("SELECT 1").Error; err != nil {
+		var one int
+		if err := singlePool.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
 			return err
 		}
 		if count == 1 {
-			_, err := repo.Reserve(ctx, &strata.File{
+			_, err := singleRepo.Reserve(ctx, &strata.File{
 				MachineID:   "walk-host",
 				SourceName:  "files",
 				Name:        "new",
@@ -167,5 +172,27 @@ func TestWalkObjectKeysReleasesConnectionAndExcludesNewInserts(t *testing.T) {
 	})
 	if err != nil || count != 260 {
 		t.Fatalf("count=%d err=%v", count, err)
+	}
+}
+
+func TestBuildFilterWhereAndSchemaBaseline(t *testing.T) {
+	w, err := buildFilterWhere(strata.Filter{
+		MachineID:    "m1",
+		SourceName:   "logs",
+		DisplayGroup: "api",
+		Contains:     "err_100%",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := w.sql()
+	if !strings.Contains(sql, "state = 'committed'") || strings.Contains(sql, "deleted_at") {
+		t.Fatalf("unexpected filter SQL: %s", sql)
+	}
+	if len(w.args) != 4 {
+		t.Fatalf("args=%v, want 4", w.args)
+	}
+	if strings.Contains(schemaSQL, "deleted_at") || strings.Contains(schemaSQL, "idx_archives_recovery") {
+		t.Fatal("schema.sql still contains removed columns or redundant indexes")
 	}
 }

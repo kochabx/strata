@@ -33,13 +33,13 @@ type Options struct {
 	// Concurrency bounds simultaneous tool calls in this process; defaults to 4.
 	Concurrency int
 	Version     string
-	// MaxResultBytes bounds returned text per call; defaults to 256 KiB.
+	// MaxResultBytes bounds returned text per call; defaults to 64 KiB.
 	MaxResultBytes int
 }
 
 const (
 	defaultConcurrency    = 4
-	defaultMaxResultBytes = 256 << 10
+	defaultMaxResultBytes = 64 << 10
 	toolTimeout           = time.Minute
 )
 
@@ -55,9 +55,9 @@ const searchUsage = "Supply one body matcher. Use text for a case-sensitive subs
 	"Zero matching lines do not establish that a file is absent. Searchable masked fields can be matched with their full original value using text. Returned lines show the masked value."
 
 // serverInstructions is returned by server/discover.
-const serverInstructions = `Choose the tool by intent: list_files finds files, read_file views a known file, and search_content finds matching lines.
+const serverInstructions = `Choose the tool by intent: list_sources discovers accessible sources and nodes, list_files finds files, read_file views a known file, and search_content finds matching lines.
 
-- Respect source permissions. Use strata://sources when available to discover accessible sources and nodes.
+- Respect source permissions. Use list_sources or strata://sources to discover accessible sources and nodes.
 - Use dates from the request or filename to select the time window. For broad searches, cover the available live and archived logs.
 - Coverage complete means no gaps have been found through the current page. Coverage partial means a gap was found on this or an earlier page. Follow any non-null cursor for more results. Report no matches only after all pages returned zero matches and the final coverage is complete. Cold archives may require operator thawing.
 - Server policy may redact log contents.`
@@ -69,10 +69,10 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	server := mcpsdk.NewServer(
 		&mcpsdk.Implementation{Name: "strata", Version: cmp.Or(opts.Version, "2")},
 		&mcpsdk.ServerOptions{
-			Instructions:              serverInstructions,
-			SupportedProtocolVersions: []string{"2026-07-28"},
+			Instructions: serverInstructions,
 		},
 	)
+	t.registerSourceTools(server)
 	t.registerFileTools(server)
 	searchTool := &mcpsdk.Tool{
 		Name: "search_content",
@@ -80,12 +80,20 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 			"Searches live files and archives according to the deployment (scope all, local or archived). " +
 			"Pass since as a lookback or a timestamp with a timezone. Start with 24h if neither the request nor the filename indicates a time range. " +
 			searchUsage,
-		Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true},
+		Annotations: &mcpsdk.ToolAnnotations{
+			ReadOnlyHint:   true,
+			IdempotentHint: true,
+			OpenWorldHint:  new(false),
+		},
 	}
 	schema, err := jsonschema.For[searchArgs](nil)
 	if err != nil {
 		panic(err)
 	}
+	setScopeSchema(schema, opts.OnlineOnly)
+	setIntBounds(schema, "before_lines", 0, query.MaxContextLines)
+	setIntBounds(schema, "after_lines", 0, query.MaxContextLines)
+	setIntBounds(schema, "max_matches", 1, query.MaxMatchesLimit)
 	schema.Properties["max_matches"].Description = fmt.Sprintf(
 		"Matches returned per call across all files, 1 to %d, defaults to %d. Output size is limited to %d bytes. A non-null cursor continues the search.",
 		query.MaxMatchesLimit, query.DefaultMaxMatches, opts.MaxResultBytes,
@@ -103,18 +111,19 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		var result SearchContentResult
 		scope, filter, err := args.filter(!opts.OnlineOnly)
 		if err != nil {
-			return nil, result, err
+			return nil, result, sanitizeError(err)
 		}
-		if err := t.principal(req.Extra).CheckSource(filter.SourceName); err != nil {
-			return nil, result, err
+		principal := t.principal(ctx)
+		if err := principal.CheckSource(filter.SourceName); err != nil {
+			return nil, result, sanitizeError(err)
 		}
 		token, err := decodeToolCursor(args.Cursor)
 		if err != nil {
-			return nil, result, err
+			return nil, result, sanitizeError(err)
 		}
 		var page query.SearchResult
 		err = t.run(ctx, func(ctx context.Context) error {
-			page, err = reader.Search(strata.WithPrincipal(ctx, t.principal(req.Extra)), query.SearchRequest{
+			page, err = reader.Search(strata.WithPrincipal(ctx, principal), query.SearchRequest{
 				Scope: scope, Filter: filter, Text: args.Text, Regex: args.Regex,
 				Before: args.BeforeLines, After: args.AfterLines,
 				MaxMatches: args.MaxMatches, Cursor: token.Position,
@@ -122,10 +131,10 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 			return err
 		})
 		if err != nil {
-			return nil, result, err
+			return nil, result, sanitizeError(err)
 		}
 		result, err = t.renderSearchPage(page, token.Partial)
-		return nil, result, err
+		return nil, result, sanitizeError(err)
 	})
 
 	server.AddResource(&mcpsdk.Resource{
@@ -134,13 +143,18 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		Description: "Sources this token may read, and the live agents serving them.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
-		overview, err := t.sources(ctx, t.principal(req.Extra))
+		var overview SourcesOverview
+		err := t.run(ctx, func(ctx context.Context) error {
+			var err error
+			overview, err = t.sources(ctx, t.principal(ctx))
+			return err
+		})
 		if err != nil {
-			return nil, err
+			return nil, sanitizeError(err)
 		}
 		data, err := json.Marshal(overview)
 		if err != nil {
-			return nil, err
+			return nil, sanitizeError(err)
 		}
 		contents := &mcpsdk.ResourceContents{URI: sourcesURI, MIMEType: "application/json", Text: string(data)}
 		return &mcpsdk.ReadResourceResult{Contents: []*mcpsdk.ResourceContents{contents}}, nil

@@ -65,6 +65,8 @@ func forwardDiscovered(ctx context.Context, stream strata.FileStream, out chan<-
 	return context.Cause(ctx)
 }
 
+const maxDiskPressureCandidates = 4096
+
 func (p *Planner) diskCandidates(stream strata.FileStream) ([]*strata.LockedFile, error) {
 	var candidates []*strata.LockedFile
 	for file := range stream.Files {
@@ -72,7 +74,7 @@ func (p *Planner) diskCandidates(stream strata.FileStream) ([]*strata.LockedFile
 			file.Release()
 			continue
 		}
-		candidates = append(candidates, file)
+		candidates = keepLRUFile(candidates, file, maxDiskPressureCandidates)
 	}
 	if err := stream.Wait(); err != nil {
 		releaseLockedFiles(candidates)

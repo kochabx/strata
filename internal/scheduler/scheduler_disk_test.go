@@ -14,10 +14,10 @@ import (
 
 type diskFake struct {
 	calls int
-	run   func() (*ingest.Summary, error)
+	run   func() (*strata.Summary, error)
 }
 
-func (f *diskFake) Run(context.Context, *ingest.Command) (*ingest.Summary, error) {
+func (f *diskFake) Run(context.Context, *ingest.Command) (*strata.Summary, error) {
 	f.calls++
 	return f.run()
 }
@@ -31,11 +31,11 @@ func testDiskTask(f *diskFake) *DiskTask {
 
 func TestDiskTaskHysteresisAndActualSpaceGain(t *testing.T) {
 	percent, available := 85.0, uint64(100)
-	f := &diskFake{run: func() (*ingest.Summary, error) {
+	f := &diskFake{run: func() (*strata.Summary, error) {
 		before := available
 		percent = 69
 		available += 10
-		return &ingest.Summary{Stats: ingest.Stats{Deleted: 1}, Disk: &ingest.DiskReclaimResult{AvailableBefore: before}}, nil
+		return &strata.Summary{Stats: strata.Stats{Deleted: 1}, Disk: &strata.DiskReclaimResult{AvailableBefore: before}}, nil
 	}}
 	task := testDiskTask(f)
 	task.diskUsage = func(string) (*strata.DiskUsage, error) {
@@ -58,8 +58,8 @@ func TestDiskTaskHysteresisAndActualSpaceGain(t *testing.T) {
 
 func TestDiskTaskStalledReclaimAlertsAndResumesBelowHighWatermark(t *testing.T) {
 	percent, available := 85.0, uint64(100)
-	f := &diskFake{run: func() (*ingest.Summary, error) {
-		return &ingest.Summary{Disk: &ingest.DiskReclaimResult{AvailableBefore: available}}, nil
+	f := &diskFake{run: func() (*strata.Summary, error) {
+		return &strata.Summary{Disk: &strata.DiskReclaimResult{AvailableBefore: available}}, nil
 	}}
 	task := testDiskTask(f)
 	task.diskUsage = func(string) (*strata.DiskUsage, error) {
@@ -86,10 +86,10 @@ func TestDiskTaskStalledReclaimAlertsAndResumesBelowHighWatermark(t *testing.T) 
 
 func TestDiskTaskRunsOnceAndCollectsSourceFailures(t *testing.T) {
 	available := uint64(100)
-	f := &diskFake{run: func() (*ingest.Summary, error) {
+	f := &diskFake{run: func() (*strata.Summary, error) {
 		before := available
 		available++
-		return &ingest.Summary{Disk: &ingest.DiskReclaimResult{AvailableBefore: before}}, nil
+		return &strata.Summary{Disk: &strata.DiskReclaimResult{AvailableBefore: before}}, nil
 	}}
 	task := testDiskTask(f)
 	task.sources = append([]strata.SourceConfig{{Name: "bad", Path: "/bad"}}, task.sources...)
@@ -113,10 +113,10 @@ func TestDiskTaskUsesWorkerBaselineAndSkipsRecoveredTask(t *testing.T) {
 	log.SetDefault(log.New(log.WithWriter(&logs), log.WithNoColor(true)))
 	t.Cleanup(func() { log.SetDefault(previous) })
 	available, percent := uint64(100), 85.0
-	f := &diskFake{run: func() (*ingest.Summary, error) {
+	f := &diskFake{run: func() (*strata.Summary, error) {
 		// Earlier queued work freed 100 bytes; this task itself freed only 10.
 		available, percent = 210, 69
-		return &ingest.Summary{Disk: &ingest.DiskReclaimResult{AvailableBefore: 200}}, nil
+		return &strata.Summary{Disk: &strata.DiskReclaimResult{AvailableBefore: 200}}, nil
 	}}
 	task := testDiskTask(f)
 	task.diskUsage = func(string) (*strata.DiskUsage, error) {
@@ -129,9 +129,9 @@ func TestDiskTaskUsesWorkerBaselineAndSkipsRecoveredTask(t *testing.T) {
 		t.Fatalf("execution baseline log=%s calls=%d", logs.String(), f.calls)
 	}
 	available, percent = 100, 85
-	f.run = func() (*ingest.Summary, error) {
+	f.run = func() (*strata.Summary, error) {
 		available, percent = 500, 65
-		return &ingest.Summary{Disk: &ingest.DiskReclaimResult{Skipped: true, AvailableBefore: 500, UsedPercentBefore: 65}}, nil
+		return &strata.Summary{Disk: &strata.DiskReclaimResult{Skipped: true, AvailableBefore: 500, UsedPercentBefore: 65}}, nil
 	}
 	if err := task.Run(t.Context()); err != nil {
 		t.Fatal(err)

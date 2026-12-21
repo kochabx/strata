@@ -2,6 +2,8 @@ package content
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -115,7 +117,11 @@ func TestReadersAgreeForAllKinds(t *testing.T) {
 			t.Fatalf("%s total=%d err=%v", name, total, err)
 		}
 		tail, err := r.Tail(t.Context(), 2)
-		if err != nil || len(tail) != 2 || tail[1].Text != "last line without newline" || tail[0].Number != 3000 {
+		wantFirstLine := int64(3000)
+		if name == "plain" {
+			wantFirstLine = 0
+		}
+		if err != nil || len(tail) != 2 || tail[1].Text != "last line without newline" || tail[0].Number != wantFirstLine {
 			t.Fatalf("%s tail=%+v err=%v", name, tail, err)
 		}
 		lines, err := r.ReadLines(t.Context(), 1500, 1)
@@ -269,8 +275,12 @@ func TestScanRejectsBinary(t *testing.T) {
 
 func TestScanDeadlineReturnsCursor(t *testing.T) {
 	match, _ := Matcher{Text: "nothing"}.Compile()
-	res, err := Scan(t.Context(), bytes.NewReader(sampleLog(100)), Position{}, ScanOptions{Query: match, Deadline: time.Now().Add(-time.Second)})
-	if err != nil || res.Next == nil || res.Next.Line != 1 {
+	if _, err := Scan(t.Context(), bytes.NewReader(sampleLog(100)), Position{}, ScanOptions{Query: match, Deadline: time.Now().Add(-time.Second)}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired deadline err=%v, want DeadlineExceeded", err)
+	}
+	// When MaxBytes stops mid-scan after making progress, Next advances cleanly.
+	res, err := Scan(t.Context(), bytes.NewReader(sampleLog(100)), Position{}, ScanOptions{Query: match, MaxBytes: 128})
+	if err != nil || res.Next == nil || res.Next.Offset == 0 || res.Next.Line <= 1 {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 }
@@ -342,7 +352,7 @@ func TestPlainTailPreservesTerminatedBlankLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines, err := reader.Tail(t.Context(), 1)
-	if err != nil || len(lines) != 1 || lines[0].Number != 2 || lines[0].Text != "" {
+	if err != nil || len(lines) != 1 || lines[0].Number != 0 || lines[0].Text != "" {
 		t.Fatalf("tail = %+v, error = %v", lines, err)
 	}
 }

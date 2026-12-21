@@ -9,6 +9,7 @@ import (
 
 	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/strata"
+	"golang.org/x/sys/unix"
 )
 
 type Processor struct{ locker *FileLocker }
@@ -56,22 +57,19 @@ func (processor *Processor) Process(
 		})
 	}
 
-	stat, err := Stat(file.SourcePath)
-	if err != nil {
+	var raw unix.Statx_t
+	if err := unix.Statx(int(source.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &raw); err != nil {
 		releaseAll()
 		return nil, err
 	}
+	stat := fileStatFromStatx(raw)
 	info, err := source.Stat()
 	if err != nil {
 		releaseAll()
 		return nil, err
 	}
-	pathInfo, err := os.Stat(file.SourcePath)
+	pathInfo, err := os.Lstat(file.SourcePath)
 	if err != nil || !os.SameFile(info, pathInfo) {
-		releaseAll()
-		return nil, strata.ErrFileChanged
-	}
-	if info.Size() != stat.Size || info.ModTime().Unix() != stat.ModifyTime {
 		releaseAll()
 		return nil, strata.ErrFileChanged
 	}
@@ -144,9 +142,9 @@ func (s *localSource) Close() error {
 	return s.closeErr
 }
 
-// preparedSource requires the handle captured by Processor.Process; reopening
+// PreparedSource requires the handle captured by Processor.Process; reopening
 // the path would discard the prepared file's identity and mutation snapshot.
-func preparedSource(file *strata.PreparedArchive) (strata.SourceHandle, error) {
+func PreparedSource(file *strata.PreparedArchive) (strata.SourceHandle, error) {
 	if file == nil || file.OriginalFile == nil || file.Source == nil {
 		return nil, fmt.Errorf("%w: prepared archive requires an owned source handle", strata.ErrInvalidInput)
 	}

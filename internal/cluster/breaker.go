@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -19,8 +21,15 @@ var ErrNodeCoolingDown = errors.New("node recently unreachable; skipped during c
 
 func breakerKey(node strata.NodeLease) string { return node.MachineID + "/" + node.InstanceID }
 
+type endpointProvider interface {
+	breaker() *cooldownBreaker
+	failureKey(strata.NodeLease) string
+	nodeConnection(strata.NodeLease) (*grpc.ClientConn, error)
+}
+
 type cooldownBreaker struct {
 	mu       sync.Mutex
+	count    atomic.Int32
 	cooldown time.Duration
 	now      func() time.Time
 	failing  map[string]time.Time
@@ -31,13 +40,16 @@ func newCooldownBreaker(cooldown time.Duration) *cooldownBreaker {
 }
 
 func (c *Client) failureKey(node strata.NodeLease) string {
-	if _, ok := c.nodes.(*EndpointDiscovery); ok {
-		return node.AdvertiseURL
+	if provider, ok := c.nodes.(endpointProvider); ok {
+		return provider.failureKey(node)
 	}
 	return breakerKey(node)
 }
 
 func (b *cooldownBreaker) coolingDown(key string) bool {
+	if b.count.Load() == 0 {
+		return false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	failed, ok := b.failing[key]
@@ -46,6 +58,7 @@ func (b *cooldownBreaker) coolingDown(key string) bool {
 	}
 	if b.now().Sub(failed) >= b.cooldown {
 		delete(b.failing, key)
+		b.count.Store(int32(len(b.failing)))
 		return false
 	}
 	return true
@@ -64,5 +77,6 @@ func (b *cooldownBreaker) recordFailure(failureKey string, err error, parentCtx,
 		}
 	}
 	b.failing[failureKey] = now
+	b.count.Store(int32(len(b.failing)))
 	b.mu.Unlock()
 }

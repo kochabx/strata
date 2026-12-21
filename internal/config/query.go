@@ -1,7 +1,6 @@
 package config
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -51,11 +50,6 @@ type RedactRule struct {
 	Searchable bool `json:"searchable"`
 }
 
-// AgentQuery holds the query settings used by the agent.
-type AgentQuery struct {
-	ReadBytesPerSecond ByteSize `json:"readBytesPerSecond" validate:"min=0"`
-}
-
 // Builtin redaction rule names accepted by query.redact.builtins.
 var RedactBuiltins = []string{"bearer", "kv_secret", "aws_key", "private_key"}
 
@@ -84,37 +78,4 @@ func (q Query) validate() error {
 		}
 	}
 	return nil
-}
-
-// QuerySettings serves ls, search, cat, nodes and status. Sources are
-// optional: when present (single-host install) live files are read in
-// process; with cluster.enabled agents are reached over the internal RPC.
-type QuerySettings struct {
-	Mode     strata.Mode `json:"mode" default:"online" validate:"strata_mode"`
-	Database Database    `json:"database" validate:"-"`
-	Storage  Storage     `json:"storage" validate:"-"`
-	Query    Query       `json:"query"`
-	Cluster  Cluster     `json:"cluster" validate:"-"`
-	Sources  []Source    `json:"sources" validate:"-"`
-	Log      Log         `json:"log"`
-}
-
-func (c *QuerySettings) Validate(ctx context.Context) error {
-	if err := validateRole(ctx, c.Mode, c.Database, c.Storage, c.Cluster, false); err != nil {
-		return err
-	}
-	if err := c.Query.validate(); err != nil {
-		return err
-	}
-	if c.Mode.HasOnline() && !c.Cluster.Enabled {
-		if c.Mode == strata.ModeOnline && len(c.Sources) == 0 {
-			return fmt.Errorf("%w: online mode without a cluster requires sources", strata.ErrInvalidInput)
-		}
-		return validateSources(c.Sources)
-	}
-	return nil
-}
-
-func LoadQuery(ctx context.Context, path string) (*QuerySettings, error) {
-	return loadConfig[QuerySettings](ctx, path)
 }

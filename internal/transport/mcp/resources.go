@@ -52,7 +52,7 @@ func (t *tools) sources(ctx context.Context, principal *strata.Principal) (Sourc
 }
 
 func investigatePrompt(symptom, source, since string) string {
-	scope := "Omit source to search across sources with an unrestricted token. For a restricted token, use an allowed source."
+	scope := "Call list_sources first if you need to discover accessible sources. Omit source to search across sources with an unrestricted token, or pass an allowed source."
 	if source != "" {
 		scope = fmt.Sprintf("Use source %q.", source)
 	}
@@ -64,5 +64,6 @@ func investigatePrompt(symptom, source, since string) string {
 
 1. %s %s Call search_content with a literal or regex. Request context lines for error investigation; omit them for an exact lookup.
 2. While cursor is non-null, pass it with the same arguments. Report any coverage issues.
-3. Summarize the evidence with file names and matching excerpts.`, symptom, scope, window)
+3. Use read_file with the returned source, name, machine_id or archive_id (and line numbers) when you need surrounding log lines.
+4. Summarize the evidence with file names, line numbers, and matching excerpts.`, symptom, scope, window)
 }

@@ -554,9 +554,9 @@ var OpenAPIJSON = []byte(`{
       "BadRequest": {
         "description": "Invalid request",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -564,9 +564,9 @@ var OpenAPIJSON = []byte(`{
       "Conflict": {
         "description": "Resource already exists",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -574,9 +574,9 @@ var OpenAPIJSON = []byte(`{
       "NotFound": {
         "description": "Resource not found",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -584,9 +584,9 @@ var OpenAPIJSON = []byte(`{
       "RequestTimeout": {
         "description": "Request canceled",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -594,9 +594,9 @@ var OpenAPIJSON = []byte(`{
       "GatewayTimeout": {
         "description": "Operation timeout",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -604,9 +604,9 @@ var OpenAPIJSON = []byte(`{
       "InternalServerError": {
         "description": "Internal server error",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -614,9 +614,9 @@ var OpenAPIJSON = []byte(`{
       "Unauthorized": {
         "description": "Missing or invalid Bearer token",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -624,9 +624,9 @@ var OpenAPIJSON = []byte(`{
       "Forbidden": {
         "description": "The token may not read this source",
         "content": {
-          "application/json": {
+          "application/problem+json": {
             "schema": {
-              "$ref": "#/components/schemas/ResponseEnvelope"
+              "$ref": "#/components/schemas/ProblemDetails"
             }
           }
         }
@@ -724,12 +724,34 @@ var OpenAPIJSON = []byte(`{
         "type": "object",
         "properties": {
           "code": {
-            "type": "integer"
-          },
-          "msg": {
-            "type": "string"
+            "type": "string",
+            "example": "OK"
           },
           "data": {}
+        }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "description": "RFC 9457 Problem Details error response",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          }
         }
       },
       "ReclaimStats": {

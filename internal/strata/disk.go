@@ -4,12 +4,12 @@ import "fmt"
 
 // DiskUsage describes the capacity of the filesystem holding a path.
 type DiskUsage struct {
-	Path        string  // 路径
-	Total       uint64  // 总大小
-	Used        uint64  // 已使用
-	Free        uint64  // 文件系统剩余空间，包含保留块
-	Available   uint64  // 当前用户可用空间
-	UsedPercent float64 // 使用率
+	Path        string  // filesystem path
+	Total       uint64  // total capacity in bytes
+	Used        uint64  // used bytes
+	Free        uint64  // free bytes including reserved blocks
+	Available   uint64  // available bytes for unprivileged users
+	UsedPercent float64 // used percentage
 }
 
 // DiskUsageReader reports the disk usage of the filesystem holding a path.

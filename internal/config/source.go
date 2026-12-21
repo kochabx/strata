@@ -1,7 +1,6 @@
 package config
 
 import (
-	"context"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -84,35 +83,4 @@ func validateSources(sources []Source) error {
 		definitions[i] = definition
 	}
 	return strata.ValidateSources(definitions)
-}
-
-type PreviewSettings struct {
-	Sources []Source `json:"sources" validate:"required,min=1,dive"`
-	Log     Log      `json:"log"`
-}
-
-func (p *PreviewSettings) Validate(context.Context) error { return validateSources(p.Sources) }
-
-func LoadPreview(ctx context.Context, path string) (*PreviewSettings, error) {
-	return loadConfig[PreviewSettings](ctx, path)
-}
-
-// Query settings only apply source defaults and validation when they read
-// local sources. The other source-bearing loaders validate sources by tags.
-func sourcesForDefaults(candidate any) (sources []Source, validateTags bool) {
-	switch cfg := candidate.(type) {
-	case *Config:
-		return cfg.Sources, false
-	case *AgentConfig:
-		return cfg.Sources, false
-	case *ArchiveSettings:
-		return cfg.Sources, false
-	case *PreviewSettings:
-		return cfg.Sources, false
-	case *QuerySettings:
-		if cfg.Mode.HasOnline() && !cfg.Cluster.Enabled {
-			return cfg.Sources, true
-		}
-	}
-	return nil, false
 }

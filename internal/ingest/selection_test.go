@@ -98,7 +98,7 @@ func TestUploadSelectionAndLocalRetention(t *testing.T) {
 					},
 				},
 			}
-			service, err := NewService(cfg, repo, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), fs.NewPusher(store, nil, nil))
+			service, err := NewService(cfg, repo, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), NewPusher(store, nil, nil))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -164,7 +164,7 @@ func TestPeriodicReclaimBypassesUploadAgeGatesButHonorsScannerIgnore(t *testing.
 	scanner := fs.NewScanner(fs.ScannerConfig{
 		IgnorePatterns: []string{`ignored\.tmp$`},
 	}, locker)
-	service, err := NewService(cfg, repo, store, scanner, fs.NewProcessor(locker), fs.NewPusher(store, nil, nil))
+	service, err := NewService(cfg, repo, store, scanner, fs.NewProcessor(locker), NewPusher(store, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestPeriodicReclaimBypassesUploadAgeGatesButHonorsScannerIgnore(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err := service.taskTracker.Create(jobKindArchive, archiveProgress{})
+	current, err := service.taskTracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}

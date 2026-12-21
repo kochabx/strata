@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -12,18 +13,26 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
+const tailCacheBytes = 64 << 10
+
 type rangeClient interface {
 	GetObject(context.Context, *awss3.GetObjectInput, ...func(*awss3.Options)) (*awss3.GetObjectOutput, error)
 }
 
 // RangeReader implements io.ReaderAt over one object with HTTP Range requests.
-// Each ReadAt is one request; callers batch reads (frames, seek tables).
+// A 64 KiB tail suffix cache collapses seekable footer + table + index reads
+// into a single HTTP round-trip for typical archives.
 type RangeReader struct {
 	ctx    context.Context
 	client rangeClient
 	bucket string
 	key    string
 	size   int64
+
+	tailMu     sync.Mutex
+	tailLoaded bool
+	tailOff    int64
+	tail       []byte
 }
 
 // RangeReader opens key for random access. size is the stored object size.
@@ -43,17 +52,55 @@ func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	end := min(off+int64(len(p)), r.size) - 1
+	wantEnd := min(off+int64(len(p)), r.size)
+	if tailStart := max(int64(0), r.size-tailCacheBytes); off >= tailStart {
+		if data, base, ok := r.loadTail(tailStart); ok && off >= base {
+			n := copy(p, data[off-base:wantEnd-base])
+			if off+int64(n) >= r.size && n < len(p) {
+				return n, io.EOF
+			}
+			return n, nil
+		}
+	}
+	return r.fetchRange(p, off, wantEnd)
+}
+
+func (r *RangeReader) loadTail(tailStart int64) ([]byte, int64, bool) {
+	r.tailMu.Lock()
+	defer r.tailMu.Unlock()
+	if r.tailLoaded {
+		return r.tail, r.tailOff, r.tail != nil
+	}
+	buf := make([]byte, r.size-tailStart)
+	n, err := r.fetchRange(buf, tailStart, r.size)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, 0, false
+	}
+	r.tailLoaded = true
+	r.tailOff = tailStart
+	r.tail = buf[:n]
+	return r.tail, r.tailOff, true
+}
+
+func (r *RangeReader) fetchRange(p []byte, off, wantEnd int64) (int, error) {
+	end := wantEnd - 1
 	out, err := r.client.GetObject(r.ctx, &awss3.GetObjectInput{
 		Bucket: aws.String(r.bucket),
 		Key:    aws.String(r.key),
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
 	})
 	if err != nil {
-		return 0, mapGetError(r.key, err)
+		return 0, mapObjectError(r.key, err)
 	}
-	defer out.Body.Close()
-	n, err := io.ReadFull(out.Body, p[:end-off+1])
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(out.Body, 4<<10))
+		_ = out.Body.Close()
+	}()
+	// Reject an unrequested full-object 200 response when reading past offset 0.
+	if off > 0 && aws.ToString(out.ContentRange) == "" && aws.ToInt64(out.ContentLength) == r.size {
+		return 0, fmt.Errorf("read object %q range: server ignored Range header", r.key)
+	}
+	n, err := io.ReadFull(out.Body, p[:wantEnd-off])
 	if err != nil {
 		return n, fmt.Errorf("read object %q range: %w", r.key, err)
 	}
@@ -63,8 +110,11 @@ func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// mapGetError keeps the cold-storage error recognizable to callers.
-func mapGetError(key string, err error) error {
+// mapObjectError normalizes cold-storage and missing-object S3 errors.
+func mapObjectError(key string, err error) error {
+	if isNotFoundError(err) {
+		return fmt.Errorf("%w: object %q", strata.ErrNotFound, key)
+	}
 	if api, ok := errors.AsType[smithy.APIError](err); ok && api.ErrorCode() == "InvalidObjectState" {
 		return fmt.Errorf("%w: object %q: %w", strata.ErrObjectArchived, key, err)
 	}

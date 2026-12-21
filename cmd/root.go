@@ -19,7 +19,7 @@ var rootCmd = &cobra.Command{
 	SilenceUsage:  true,
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		if cmd.Name() == "help" || cmd.Name() == "version" ||
+		if cmd.Name() == "help" || cmd.Name() == "version" || cmd.Name() == "check" ||
 			(!cmd.Flags().Changed(flagConfig) && cmd.Flags().Lookup(flagServer) != nil && remoteMode(cmd)) {
 			return initializeDefaultLogging(cmd)
 		}
@@ -50,7 +50,7 @@ func init() {
 	rootCmd.SetUsageTemplate(commandUsageTemplate)
 	// 定义根命令标志
 	AddRootFlags(rootCmd)
-	rootCmd.PersistentFlags().VarP(new(outputFormat), "output", "o", "输出格式：text / json")
+	rootCmd.PersistentFlags().VarP(new(outputFormat), "output", "o", "输出格式：text / json / ndjson")
 	rootCmd.PersistentFlags().BoolP("help", "h", false, "显示帮助信息")
 }
 

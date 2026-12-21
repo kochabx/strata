@@ -227,7 +227,7 @@ func TestAgentLoadsWithoutServerMCP(t *testing.T) {
 }
 
 func TestSharedConfigSnapshotPreservesRoleSettings(t *testing.T) {
-	t.Setenv("CLUSTER_TOKEN", strings.Repeat("t", 32))
+	t.Setenv("STRATA_CLUSTER_TOKEN", strings.Repeat("t", 32))
 	path := writeSettings(t, `
 mode: hybrid
 server:

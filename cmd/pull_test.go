@@ -34,7 +34,7 @@ func TestWriteRestoreResult(t *testing.T) {
 					result.Restored = 0
 					result.Skipped = 0
 				}
-				if err := writeRestoreResult(cmd, result); err != nil {
+				if err := writeRestoreResult(cmd, newResultEncoder(cmd), result); err != nil {
 					t.Fatal(err)
 				}
 				if format == "json" {
@@ -64,7 +64,7 @@ func TestWriteRestoreFile(t *testing.T) {
 			cmd.Flags().String("output", format, "")
 			cmd.SetOut(&out)
 			file := app.PullFileResult{Path: "downloads/logs/1.txt", Outcome: outcome}
-			if err := writeRestoreFile(cmd, file); err != nil {
+			if err := writeRestoreFile(cmd, newResultEncoder(cmd), file); err != nil {
 				t.Fatal(err)
 			}
 			if format == "json" {
@@ -92,7 +92,7 @@ func TestFinishRestoreReportsPartialFailure(t *testing.T) {
 		cmd := &cobra.Command{}
 		cmd.Flags().String("output", format, "")
 		cmd.SetOut(&out)
-		err := finishRestore(cmd, app.PullResult{Restored: 2, Skipped: 1, Output: "downloads"}, cause)
+		err := finishRestore(cmd, newResultEncoder(cmd), app.PullResult{Restored: 2, Skipped: 1, Output: "downloads"}, cause)
 		if !errors.Is(err, cause) {
 			t.Fatalf("lost restore error: %v", err)
 		}
@@ -120,7 +120,7 @@ func TestFinishRestorePreservesOutputAndRestoreErrors(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.Flags().String("output", "json", "")
 	cmd.SetOut(restoreFailWriter{outputErr})
-	err := finishRestore(cmd, app.PullResult{}, cause)
+	err := finishRestore(cmd, newResultEncoder(cmd), app.PullResult{}, cause)
 	if !errors.Is(err, cause) || !errors.Is(err, outputErr) {
 		t.Fatalf("error=%v", err)
 	}

@@ -1,4 +1,4 @@
-package restore
+package storage
 
 import (
 	"context"
@@ -7,15 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/kochabx/strata/internal/pipeline"
+	"sync"
 )
-
-type ObjectInventory interface {
-	// Implementations must support concurrent IsManaged calls.
-	WalkObjects(context.Context, string, func(string) error) error
-	IsManaged(context.Context, string) (bool, error)
-}
 
 type ReconcileReport struct {
 	TempPeakBytes              int64    `json:"tempPeakBytes"`
@@ -72,7 +65,9 @@ func ReconcileStream(
 	budget := &inventoryBudget{options: opts}
 	defer func() {
 		if result != nil {
+			budget.mu.Lock()
 			result.TempPeakBytes = budget.peak
+			budget.mu.Unlock()
 		}
 	}()
 	dir, err := os.MkdirTemp(opts.TempDir, "strata-inventory-")
@@ -87,18 +82,40 @@ func ReconcileStream(
 	if err := os.Mkdir(objectDir, 0700); err != nil {
 		return nil, err
 	}
+
 	database, objects := newInventorySorter(dbDir), newInventorySorter(objectDir)
 	database.budget, objects.budget = budget, budget
-	if err := repo.WalkObjectKeys(ctx, prefix, func(key string) error {
-		if err := ctx.Err(); err != nil {
-			return err
+
+	walkCtx, cancelWalk := context.WithCancel(ctx)
+	defer cancelWalk()
+	var dbErr, invErr error
+	var walkWG sync.WaitGroup
+	walkWG.Go(func() {
+		dbErr = repo.WalkObjectKeys(walkCtx, prefix, func(key string) error {
+			if err := walkCtx.Err(); err != nil {
+				return err
+			}
+			if strings.HasPrefix(key, prefix) {
+				return database.add(key)
+			}
+			return nil
+		})
+		if dbErr != nil {
+			cancelWalk()
 		}
-		if strings.HasPrefix(key, prefix) {
-			return database.add(key)
-		}
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("read archive inventory: %w", err)
+	})
+	walkWG.Go(func() {
+		invErr = inventory.WalkObjects(walkCtx, prefix, func(key string) error {
+			if err := walkCtx.Err(); err != nil {
+				return err
+			}
+			return objects.add(key)
+		})
+	})
+	walkWG.Wait()
+
+	if dbErr != nil {
+		return nil, fmt.Errorf("read archive inventory: %w", dbErr)
 	}
 	report := &ReconcileReport{
 		Prefix:                     prefix,
@@ -106,14 +123,10 @@ func ReconcileStream(
 		MissingObjects:             []string{},
 		UnreferencedManagedObjects: []string{},
 	}
-	if err := inventory.WalkObjects(ctx, prefix, func(key string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return objects.add(key)
-	}); err != nil {
-		return report, fmt.Errorf("read object inventory (report incomplete): %w", err)
+	if invErr != nil {
+		return report, fmt.Errorf("read object inventory (report incomplete): %w", invErr)
 	}
+
 	db, err := database.finish(ctx)
 	if err != nil {
 		return report, err
@@ -124,6 +137,29 @@ func ReconcileStream(
 		return report, err
 	}
 	defer stored.file.Close()
+
+	const lookupConcurrency = 8
+	type lookupTask struct {
+		key     string
+		managed bool
+		err     error
+		done    chan struct{}
+	}
+	lookupCh := make(chan *lookupTask, lookupConcurrency*2)
+	var poolWG sync.WaitGroup
+	for range lookupConcurrency {
+		poolWG.Go(func() {
+			for task := range lookupCh {
+				task.managed, task.err = inventory.IsManaged(ctx, task.key)
+				close(task.done)
+			}
+		})
+	}
+	defer func() {
+		close(lookupCh)
+		poolWG.Wait()
+	}()
+
 	left, le := db.next()
 	right, re := stored.next()
 	event := func(kind, key string) error {
@@ -132,43 +168,26 @@ func ReconcileStream(
 		}
 		return emit(ReconcileEvent{Kind: kind, Key: key})
 	}
-	const lookupConcurrency = 8
-	pending := make([]string, 0, lookupConcurrency)
+	pending := make([]*lookupTask, 0, lookupConcurrency)
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		type lookup struct {
-			managed bool
-			err     error
-		}
-		results := make([]lookup, len(pending))
-		tasks := pipeline.NewTaskGroup()
-		taskCtx, cancel := tasks.Context(ctx)
-		defer cancel()
-		for i, key := range pending {
-			done, _ := tasks.Start()
-			go func() {
-				defer done()
-				results[i].managed, results[i].err = inventory.IsManaged(taskCtx, key)
-			}()
-		}
-		tasks.Drain()
-		for i, key := range pending {
-			result := results[i]
+		for _, task := range pending {
+			<-task.done
 			report.StoredObjects++
-			if result.err != nil {
-				return result.err
+			if task.err != nil {
+				return task.err
 			}
-			if !result.managed {
+			if !task.managed {
 				report.UnmanagedObjects++
 				continue
 			}
 			report.UnreferencedManagedCount++
 			if len(report.UnreferencedManagedObjects) < report.SampleLimit {
-				report.UnreferencedManagedObjects = append(report.UnreferencedManagedObjects, key)
+				report.UnreferencedManagedObjects = append(report.UnreferencedManagedObjects, task.key)
 			}
-			if err := event("unreferenced-managed", key); err != nil {
+			if err := event("unreferenced-managed", task.key); err != nil {
 				return err
 			}
 		}
@@ -208,9 +227,14 @@ func ReconcileStream(
 				return report, err
 			}
 			left, le = db.next()
-
 		default:
-			pending = append(pending, right)
+			task := &lookupTask{key: right, done: make(chan struct{})}
+			select {
+			case lookupCh <- task:
+			case <-ctx.Done():
+				return report, ctx.Err()
+			}
+			pending = append(pending, task)
 			if len(pending) == cap(pending) {
 				if err := flush(); err != nil {
 					return report, err

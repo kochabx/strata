@@ -12,15 +12,13 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kochabx/strata/internal/strata"
-	pgdriver "gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // Tests create and remove their own schema; STRATA_TEST_POSTGRES_DSN must point
 // to a dedicated test database with CREATE privileges.
-func testDatabase(t *testing.T) *gorm.DB {
+func testDatabase(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("STRATA_TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -29,35 +27,77 @@ func testDatabase(t *testing.T) *gorm.DB {
 		}
 		t.Skip("set STRATA_TEST_POSTGRES_DSN to run PostgreSQL integration tests")
 	}
-	admin, err := gorm.Open(pgdriver.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	schema := "strata_test_" + strings.ReplaceAll(uuid.NewV7().String(), "-", "")
-	if err := admin.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		admin.Close()
 		t.Fatal(err)
 	}
-	// Use a connection startup parameter, so every pooled connection uses this schema.
-	scoped := dsn + " search_path=" + schema + ",public"
-	if strings.Contains(dsn, "://") {
-		separator := "?"
-		if strings.Contains(dsn, "?") {
-			separator = "&"
-		}
-		scoped = dsn + separator + "search_path=" + schema + ",public"
-	}
-	db, err := gorm.Open(pgdriver.Open(scoped), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = map[string]string{}
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		admin.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		sqlDB, _ := db.DB()
-		_ = sqlDB.Close()
-		_ = admin.Exec("DROP SCHEMA " + schema + " CASCADE").Error
-		adminDB, _ := admin.DB()
-		_ = adminDB.Close()
+		pool.Close()
+		_, _ = admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		admin.Close()
 	})
-	return db
+	return pool
+}
+
+type seedArchive struct {
+	MachineID    string
+	SourceName   string
+	DisplayGroup string
+	Name         string
+	Fingerprint  string
+	Size         int64
+	BirthTime    int64
+	ModifyTime   int64
+	ObjectKey    string
+	ObjectSize   int64
+	Compressed   bool
+	State        strata.ArchiveState
+	LeaseToken   string
+	LeaseUntil   *time.Time
+}
+
+func seedArchives(t *testing.T, pool *pgxpool.Pool, rows []seedArchive) {
+	t.Helper()
+	ctx := context.Background()
+	for _, r := range rows {
+		state := r.State
+		if state == "" {
+			state = strata.ArchiveCommitted
+		}
+		if _, err := pool.Exec(ctx, `
+INSERT INTO archives (
+	machine_id, source_name, display_group, name, fingerprint,
+	meta_size, meta_birth_time, meta_modify_time, meta_change_time, meta_access_time,
+	object_key, object_size, object_compressed, state, lease_token, lease_until,
+	created_at, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,0,$9,$10,$11,$12,$13,$14,0,0)`,
+			r.MachineID, r.SourceName, r.DisplayGroup, r.Name, r.Fingerprint,
+			r.Size, r.BirthTime, r.ModifyTime,
+			r.ObjectKey, r.ObjectSize, r.Compressed, string(state), r.LeaseToken, r.LeaseUntil,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func testRepository(t *testing.T) *Repository {
@@ -91,24 +131,22 @@ func TestPostgresConcurrentMigrations(t *testing.T) {
 	}
 }
 
-func TestPostgresMigratesUnversionedSchemaWithoutLosingArchives(t *testing.T) {
+func TestPostgresReRunsMigrationWithoutLosingArchives(t *testing.T) {
 	db := testDatabase(t)
 	ctx := t.Context()
-	baseline, _, _ := strings.Cut(schemaSQL, "ALTER TABLE archives ADD COLUMN IF NOT EXISTS meta_modify_time")
-	legacy := strings.Replace(baseline, "    meta_modify_time bigint NOT NULL DEFAULT 0,\n", "", 1)
-	if err := db.Exec(legacy).Error; err != nil {
+	if err := NewMigrator(db).Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO archives
+	if _, err := db.Exec(ctx, `INSERT INTO archives
 		(machine_id,source_name,name,fingerprint,meta_size,meta_birth_time,meta_change_time,meta_access_time,object_key,object_size,created_at,updated_at)
-		VALUES ('node','source','app.log','hash',10,1,2,3,'archive',10,1,1)`).Error; err != nil {
+		VALUES ('node','source','app.log','hash',10,1,2,3,'archive',10,1,1)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewMigrator(db).Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var size int64
-	if err := db.Raw("SELECT meta_size FROM archives WHERE object_key = 'archive'").Scan(&size).Error; err != nil || size != 10 {
+	if err := db.QueryRow(ctx, "SELECT meta_size FROM archives WHERE object_key = 'archive'").Scan(&size); err != nil || size != 10 {
 		t.Fatalf("existing archive size=%d, err=%v", size, err)
 	}
 }
@@ -127,7 +165,7 @@ func TestPostgresLeaseRecoveryAndFencing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.db.Model(&fileRecord{}).Where("id = ?", first.ID).Update("lease_until", time.Now().Add(-time.Minute)).Error; err != nil {
+	if _, err := repo.pool.Exec(ctx, "UPDATE archives SET lease_until = $1 WHERE id = $2", time.Now().Add(-time.Minute), first.ID); err != nil {
 		t.Fatal(err)
 	}
 	next, err := repo.Reserve(ctx, candidate, "")
@@ -258,16 +296,20 @@ func TestPostgresQueryAndStreaming(t *testing.T) {
 func TestPostgresSchemaInitializationRollsBackFailure(t *testing.T) {
 	db := testDatabase(t)
 	ctx := context.Background()
-	if err := db.Exec("CREATE TABLE reclaim_records (id text PRIMARY KEY)").Error; err != nil {
+	if _, err := db.Exec(ctx, "CREATE TABLE reclaim_records (id text PRIMARY KEY)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewMigrator(db).Migrate(ctx); err == nil {
 		t.Fatal("incomplete table accepted")
 	}
-	if db.Migrator().HasTable("archives") || db.Migrator().HasTable("archive_jobs") {
+	var archivesTable *string
+	if err := db.QueryRow(ctx, "SELECT to_regclass('archives')").Scan(&archivesTable); err != nil {
+		t.Fatal(err)
+	}
+	if archivesTable != nil {
 		t.Fatal("failed initialization left partial schema")
 	}
-	if err := db.Exec("DROP TABLE reclaim_records").Error; err != nil {
+	if _, err := db.Exec(ctx, "DROP TABLE reclaim_records"); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewMigrator(db).Migrate(ctx); err != nil {
@@ -310,48 +352,46 @@ func TestPostgresInventoryIncludesPendingKeysAndEscapesPrefix(t *testing.T) {
 
 func TestPostgresWalkReleasesConnectionAndBoundsNewInserts(t *testing.T) {
 	repo := testRepository(t)
-	sqlDB, err := repo.db.DB()
+	cfg := repo.pool.Config().Copy()
+	cfg.MaxConns = 1
+	singlePool, err := pgxpool.NewWithConfig(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sqlDB.SetMaxOpenConns(1)
-	records := make([]fileRecord, 260)
+	defer singlePool.Close()
+	singleRepo := NewRepository(singlePool)
+	records := make([]seedArchive, 260)
 	for i := range records {
-		records[i] = fileRecord{
+		records[i] = seedArchive{
 			MachineID:   "host",
 			SourceName:  "files",
 			Name:        "log",
 			Fingerprint: fmt.Sprint(i),
 			State:       strata.ArchiveCommitted,
-			Metadata:    metadataRecord{BirthTime: int64(i / 2)},
-			Object:      objectRecord{Key: fmt.Sprint(i), Compressed: false},
+			BirthTime:   int64(i / 2),
+			ObjectKey:   fmt.Sprint(i),
 		}
 	}
-	if err := repo.db.CreateInBatches(records, 100).Error; err != nil {
-		t.Fatal(err)
-	}
+	seedArchives(t, singlePool, records)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var seen []int64
-	err = repo.Walk(ctx, strata.Filter{}, func(entry *strata.File) error {
+	err = singleRepo.Walk(ctx, strata.Filter{}, func(entry *strata.File) error {
 		// This would block with maxOpenConns=1 if Walk kept its query open.
 		var count int64
-		if err := repo.db.WithContext(ctx).Model(&fileRecord{}).Count(&count).Error; err != nil {
+		if err := singlePool.QueryRow(ctx, "SELECT count(*) FROM archives").Scan(&count); err != nil {
 			return err
 		}
 		if len(seen) == 0 {
-			extra := fileRecord{
+			seedArchives(t, singlePool, []seedArchive{{
 				MachineID:   "host",
 				SourceName:  "files",
 				Name:        "log",
 				Fingerprint: "late",
 				State:       strata.ArchiveCommitted,
-				Metadata:    metadataRecord{BirthTime: 1000},
-				Object:      objectRecord{Key: "late", Compressed: false},
-			}
-			if err := repo.db.WithContext(ctx).Create(&extra).Error; err != nil {
-				return err
-			}
+				BirthTime:   1000,
+				ObjectKey:   "late",
+			}})
 		}
 		seen = append(seen, entry.ID)
 		return nil
@@ -421,18 +461,12 @@ func TestPostgresSourceIdentityAndDisplayGroup(t *testing.T) {
 
 func TestPostgresMatchingCopies(t *testing.T) {
 	repo := testRepository(t)
-	records := []fileRecord{
-		{MachineID: "host", SourceName: "logs", Name: "a.log", Fingerprint: "first", State: strata.ArchiveCommitted, Metadata: metadataRecord{BirthTime: 1, Size: 7}},
-		{MachineID: "host", SourceName: "logs", Name: "a.log", Fingerprint: "latest", State: strata.ArchiveCommitted, Metadata: metadataRecord{BirthTime: 1, Size: 8}},
-		{MachineID: "host", SourceName: "logs", Name: "a.log", Fingerprint: "deleted", State: strata.ArchiveCommitted, DeletedAt: 10, Metadata: metadataRecord{BirthTime: 2, Size: 10}},
-		{MachineID: "other", SourceName: "logs", Name: "a.log", Fingerprint: "empty", State: strata.ArchiveCommitted, Metadata: metadataRecord{BirthTime: 2}},
+	records := []seedArchive{
+		{MachineID: "host", SourceName: "logs", Name: "a.log", Fingerprint: "first", State: strata.ArchiveCommitted, BirthTime: 1, Size: 7, ObjectKey: "first"},
+		{MachineID: "host", SourceName: "logs", Name: "a.log", Fingerprint: "latest", State: strata.ArchiveCommitted, BirthTime: 1, Size: 8, ObjectKey: "latest"},
+		{MachineID: "other", SourceName: "logs", Name: "a.log", Fingerprint: "empty", State: strata.ArchiveCommitted, BirthTime: 2, ObjectKey: "empty"},
 	}
-	for i := range records {
-		records[i].Object.Key = records[i].Fingerprint
-	}
-	if err := repo.db.WithContext(t.Context()).Create(&records).Error; err != nil {
-		t.Fatal(err)
-	}
+	seedArchives(t, repo.pool, records)
 	keys := make([]strata.ArchiveIdentity, 502)
 	for i := range keys {
 		keys[i] = strata.ArchiveIdentity{MachineID: "missing", SourceName: "logs", Name: fmt.Sprint(i), Fingerprint: "absent"}
@@ -440,9 +474,9 @@ func TestPostgresMatchingCopies(t *testing.T) {
 	for i, record := range records {
 		keys[i] = strata.ArchiveIdentity{MachineID: record.MachineID, SourceName: record.SourceName, Name: record.Name, Fingerprint: record.Fingerprint}
 	}
-	keys[501] = keys[3]
+	keys[501] = keys[2]
 	copies, err := repo.MatchingCopies(t.Context(), strata.Filter{TimeRange: strata.TimeRange{Start: 2}}, keys)
-	if err != nil || len(copies) != 1 || !copies[keys[3]] {
+	if err != nil || len(copies) != 1 || !copies[keys[2]] {
 		t.Fatalf("copies=%v err=%v", copies, err)
 	}
 }

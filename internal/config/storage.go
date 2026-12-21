@@ -1,22 +1,22 @@
 package config
 
-import (
-	"context"
-)
+import "time"
 
-// Database database configuration
+// Database configures the PostgreSQL connection pool.
 type Database struct {
-	Host     string `json:"host" default:"localhost"`
-	Port     int    `json:"port" default:"5432" validate:"min=1,max=65535"`
-	User     string `json:"user" default:"admin"`
-	Password string `json:"password" validate:"required"`
-	Name     string `json:"name" default:"strata"`
-	SSLMode  string `json:"sslMode" default:"disable"`
-	TimeZone string `json:"timezone" default:"Asia/Shanghai"`
-	LogLevel string `json:"logLevel" default:"silent" validate:"oneof=silent error warn info"` // SQL log level
+	Host               string        `json:"host" default:"localhost"`
+	Port               int           `json:"port" default:"5432" validate:"min=1,max=65535"`
+	User               string        `json:"user" default:"admin"`
+	Password           string        `json:"password" validate:"required"`
+	Name               string        `json:"name" default:"strata"`
+	SSLMode            string        `json:"sslMode" default:"disable"`
+	TimeZone           string        `json:"timezone" default:"Asia/Shanghai"`
+	MaxConns           int32         `json:"maxConns" validate:"min=0"`
+	MinConns           int32         `json:"minConns" validate:"min=0"`
+	SlowQueryThreshold time.Duration `json:"slowQueryThreshold" validate:"min=0"`
 }
 
-// Storage storage configuration
+// Storage configures object storage.
 type Storage struct {
 	S3 S3 `json:"s3"`
 }
@@ -38,46 +38,4 @@ type S3 struct {
 // S3Lifecycle configures expiration for objects tagged by Strata.
 type S3Lifecycle struct {
 	ExpirationDays int32 `json:"expirationDays" validate:"min=0"`
-}
-
-type StorageSettings struct {
-	Storage Storage `json:"storage"`
-	Log     Log     `json:"log"`
-}
-
-func LoadStorage(ctx context.Context, path string) (*StorageSettings, error) {
-	return loadConfig[StorageSettings](ctx, path)
-}
-
-type DatabaseStorageSettings struct {
-	Storage  Storage  `json:"storage"`
-	Database Database `json:"database"`
-	Log      Log      `json:"log"`
-}
-
-func LoadDatabaseStorage(ctx context.Context, path string) (*DatabaseStorageSettings, error) {
-	return loadConfig[DatabaseStorageSettings](ctx, path)
-}
-
-type DatabaseSettings struct {
-	Database Database `json:"database"`
-	Log      Log      `json:"log"`
-}
-
-func LoadDatabase(ctx context.Context, path string) (*DatabaseSettings, error) {
-	return loadConfig[DatabaseSettings](ctx, path)
-}
-
-// ThawSettings shares restore selection defaults without requiring local output settings.
-type ThawSettings struct {
-	Storage  Storage  `json:"storage"`
-	Database Database `json:"database"`
-	Log      Log      `json:"log"`
-	Restore  struct {
-		Mode string `json:"mode" default:"latest" validate:"oneof=latest merge"`
-	} `json:"restore"`
-}
-
-func LoadThaw(ctx context.Context, path string) (*ThawSettings, error) {
-	return loadConfig[ThawSettings](ctx, path)
 }

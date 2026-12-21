@@ -10,23 +10,15 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// Preserve the Strata HTTP response schema for existing clients.
-type responseEnvelope[T any] struct {
-	Code int    `json:"code"`
-	Msg  string `json:"msg"`
-	Data T      `json:"data,omitzero"`
-}
-
 func writeOK[T any](w http.ResponseWriter, data T) {
-	kithttp.JSON(w, http.StatusOK, responseEnvelope[T]{Code: http.StatusOK, Msg: "ok", Data: data})
+	kithttp.OK(w, data)
 }
 
-func writeFault(w http.ResponseWriter, problem *fault.Error) {
-	status := problem.HTTPStatus()
-	kithttp.JSON(w, status, responseEnvelope[any]{Code: status, Msg: problem.Message()})
+func writeFault(w http.ResponseWriter, r *http.Request, problem *fault.Error) {
+	kithttp.Fail(w, r, problem)
 }
 
-func writeError(w http.ResponseWriter, err error) {
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var problem *fault.Error
 	switch {
 	case errors.Is(err, strata.ErrNotFound):
@@ -44,15 +36,15 @@ func writeError(w http.ResponseWriter, err error) {
 	default:
 		problem = fault.Internal("internal server error")
 	}
-	writeFault(w, problem.WithCause(err))
+	writeFault(w, r, problem.WithCause(err))
 }
 
 // writeDetailed reports caller errors with their message, so search and read
 // clients learn what to fix; other errors stay generic.
-func writeDetailed(w http.ResponseWriter, err error) {
+func writeDetailed(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, strata.ErrInvalidInput) {
-		writeFault(w, fault.BadRequest(err.Error()).WithCause(err))
+		writeFault(w, r, fault.BadRequest(err.Error()).WithCause(err))
 		return
 	}
-	writeError(w, err)
+	writeError(w, r, err)
 }

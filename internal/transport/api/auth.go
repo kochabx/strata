@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/gin-gonic/gin"
 	"github.com/kochabx/kit/fault"
 	"github.com/kochabx/strata/internal/strata"
 )
@@ -70,30 +69,33 @@ func (k keyring) authenticate(r *http.Request) *strata.Principal {
 	return found
 }
 
-// requireAuth guards /v1/* routes with the {code,msg,data} envelope on failure.
-func (k keyring) requireAuth(realm string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		principal := k.authenticate(c.Request)
-		if principal == nil {
-			c.Header("WWW-Authenticate", `Bearer realm="`+realm+`"`)
-			writeFault(c.Writer, fault.Unauthorized("unauthorized"))
-			c.Abort()
-			return
-		}
-		c.Request = c.Request.WithContext(strata.WithPrincipal(c.Request.Context(), principal))
-		c.Next()
+const maxMCPBodyBytes = 1 << 20
+
+// requireAuth guards /v1/* routes with Problem Details on failure.
+func (k keyring) requireAuth(realm string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			principal := k.authenticate(r)
+			if principal == nil {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+realm+`"`)
+				writeFault(w, r, fault.Unauthorized("unauthorized"))
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(strata.WithPrincipal(r.Context(), principal)))
+		})
 	}
 }
 
-// mcpAuth wraps the MCP handler; the challenge is sent only on failure.
+// mcpAuth wraps the MCP handler and bounds request body size.
 func (k keyring) mcpAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal := k.authenticate(r)
 		if principal == nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="strata-mcp"`)
-			writeFault(w, fault.Unauthorized("unauthorized"))
+			writeFault(w, r, fault.Unauthorized("unauthorized"))
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
 		next.ServeHTTP(w, r.WithContext(strata.WithPrincipal(r.Context(), principal)))
 	})
 }

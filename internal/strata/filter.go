@@ -6,7 +6,11 @@ import (
 	"fmt"
 )
 
-const DefaultFileLimit = 1000
+const (
+	DefaultFileLimit = 1000
+	MaxPageLimit     = 1000
+	MaxPatternBytes  = 1024
+)
 
 // Query is a list request. Restore consumes criteria without pagination.
 type Query struct {
@@ -28,11 +32,32 @@ func (r TimeRange) Overlaps(birth, modify int64) bool {
 	return (r.Start == 0 || max(modify, birth) >= r.Start) && (r.End == 0 || birth < r.End)
 }
 
+func (r TimeRange) Validate() error {
+	if r.Start < 0 || r.End < 0 {
+		return fmt.Errorf("%w: time values must not be negative", ErrInvalidInput)
+	}
+	if r.End != 0 && r.Start >= r.End {
+		return fmt.Errorf("%w: end must be after start", ErrInvalidInput)
+	}
+	return nil
+}
+
 func (q Query) Validate() error {
 	if err := q.Filter.Validate(); err != nil {
 		return err
 	}
 	return q.PageRequest.Validate()
+}
+
+type Filter struct {
+	MachineID    string
+	DisplayGroup string
+	SourceName   string
+	Name         string
+	Fingerprint  string
+	Contains     string
+	Pattern      string
+	TimeRange    TimeRange
 }
 
 func (c Filter) HasCriteria() bool {
@@ -47,45 +72,6 @@ func (c Filter) HasCriteria() bool {
 		c.TimeRange.End != 0
 }
 
-func (p PageRequest) Validate() error {
-	if p.Limit < 0 {
-		return fmt.Errorf("%w: limit must not be negative", ErrInvalidInput)
-	}
-	_, err := DecodeCursor(p.Cursor)
-	return err
-}
-
-func (p PageRequest) EffectiveLimit() int {
-	if p.Limit == 0 {
-		return DefaultFileLimit
-	}
-	return p.Limit
-}
-
-func (r TimeRange) Validate() error {
-	if r.Start < 0 || r.End < 0 {
-		return fmt.Errorf("%w: time values must not be negative", ErrInvalidInput)
-	}
-	if r.End != 0 && r.Start >= r.End {
-		return fmt.Errorf("%w: end must be after start", ErrInvalidInput)
-	}
-	return nil
-}
-
-type Filter struct {
-	MachineID    string
-	DisplayGroup string
-	SourceName   string
-	Name         string
-	Fingerprint  string
-	Contains     string
-	Pattern      string
-	TimeRange    TimeRange
-}
-
-// MaxPatternBytes bounds a filename pattern.
-const MaxPatternBytes = 1024
-
 func (c Filter) Validate() error {
 	if len(c.Pattern) > MaxPatternBytes {
 		return fmt.Errorf("%w: pattern exceeds %d bytes", ErrInvalidInput, MaxPatternBytes)
@@ -96,6 +82,24 @@ func (c Filter) Validate() error {
 type PageRequest struct {
 	Limit  int
 	Cursor string
+}
+
+func (p PageRequest) Validate() error {
+	if p.Limit < 0 {
+		return fmt.Errorf("%w: limit must not be negative", ErrInvalidInput)
+	}
+	if p.Limit > MaxPageLimit {
+		return fmt.Errorf("%w: limit exceeds %d", ErrInvalidInput, MaxPageLimit)
+	}
+	_, err := DecodeCursor(p.Cursor)
+	return err
+}
+
+func (p PageRequest) EffectiveLimit() int {
+	if p.Limit == 0 {
+		return DefaultFileLimit
+	}
+	return p.Limit
 }
 
 type Page struct {

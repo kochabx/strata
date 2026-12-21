@@ -1,4 +1,4 @@
-package fs
+package ingest
 
 import (
 	"bytes"
@@ -12,6 +12,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/storage/fs"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -80,7 +81,7 @@ func TestPusherRemoveSourceDeletesSourceWhenEnabled(t *testing.T) {
 	path := writePusherTestFile(t)
 
 	file := preparePusherArchive(t, strata.ArchivePlan{File: &strata.SourceFile{SourcePath: path}, DeleteSource: true})
-	(SourceReclaimer{}).RemoveSource(t.Context(), file)
+	(fs.SourceReclaimer{}).RemoveSource(t.Context(), file)
 
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("source file should be deleted, stat error = %v", err)
@@ -90,7 +91,7 @@ func TestPusherRemoveSourceDeletesSourceWhenEnabled(t *testing.T) {
 func TestPusherRemoveSourceKeepsSourceWhenDisabled(t *testing.T) {
 	path := writePusherTestFile(t)
 
-	(SourceReclaimer{}).RemoveSource(context.Background(), &strata.PreparedArchive{
+	(fs.SourceReclaimer{}).RemoveSource(context.Background(), &strata.PreparedArchive{
 		OriginalFile: &strata.SourceFile{SourcePath: path},
 		Delete:       false,
 	})
@@ -107,24 +108,6 @@ func writePusherTestFile(t *testing.T) string {
 		t.Fatalf("write source file: %v", err)
 	}
 	return path
-}
-
-type noopObjectStore struct{}
-
-func (noopObjectStore) Put(ctx context.Context, key string, reader io.Reader, metadata strata.ObjectMetadata) error {
-	return nil
-}
-
-func (noopObjectStore) Get(ctx context.Context, key string, writer io.Writer) error {
-	return nil
-}
-
-func (noopObjectStore) Delete(ctx context.Context, name string) error {
-	return nil
-}
-
-func (noopObjectStore) Exists(ctx context.Context, name string) (bool, error) {
-	return false, nil
 }
 
 type captureObjectStore struct {
@@ -177,8 +160,8 @@ func TestRemoveSourcePreservesChangesAfterUpload(t *testing.T) {
 	for _, change := range []string{"append", "rotate", "unchanged"} {
 		t.Run(change, func(t *testing.T) {
 			path := writePusherTestFile(t)
-			locker := NewFileLocker()
-			processor := NewProcessor(locker)
+			locker := fs.NewFileLocker()
+			processor := fs.NewProcessor(locker)
 			file, err := processor.Process(context.Background(), &strata.ArchivePlan{
 				File:         &strata.SourceFile{SourceName: "source", Name: "app.log", SourcePath: path},
 				Compressed:   false,
@@ -212,7 +195,7 @@ func TestRemoveSourcePreservesChangesAfterUpload(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			(SourceReclaimer{}).RemoveSource(context.Background(), file)
+			(fs.SourceReclaimer{}).RemoveSource(context.Background(), file)
 			_, err = os.Stat(path)
 			if change == "unchanged" {
 				if !os.IsNotExist(err) {
@@ -227,13 +210,13 @@ func TestRemoveSourcePreservesChangesAfterUpload(t *testing.T) {
 
 func TestProcessorAcquiresLockForExplicitFile(t *testing.T) {
 	path := writePusherTestFile(t)
-	locker := NewFileLocker()
+	locker := fs.NewFileLocker()
 	if err := locker.TryLock(path); err != nil {
 		t.Fatal(err)
 	}
 	defer locker.Unlock(path)
 	file := strata.NewUnlockedFile(&strata.SourceFile{SourcePath: path})
-	processor := NewProcessor(locker)
+	processor := fs.NewProcessor(locker)
 	if _, err := processor.Process(context.Background(), &strata.ArchivePlan{File: file.File, Compressed: false}, file.ReleaseFunc()); !errors.Is(err, strata.ErrFileLocked) {
 		t.Fatalf("explicit file bypassed lock: %v", err)
 	}
@@ -297,7 +280,7 @@ func TestProcessorAndPusherUseConfiguredCompressionLevel(t *testing.T) {
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		processor := NewProcessor(NewFileLocker())
+		processor := fs.NewProcessor(fs.NewFileLocker())
 		file, err := processor.Process(context.Background(), &strata.ArchivePlan{
 			File:             &strata.SourceFile{SourcePath: path, SourceName: "demo", Name: "app.log"},
 			Compressed:       true,
@@ -329,7 +312,7 @@ func TestProcessorAndPusherUseConfiguredCompressionLevel(t *testing.T) {
 
 func preparePusherArchive(t *testing.T, plan strata.ArchivePlan) *strata.PreparedArchive {
 	t.Helper()
-	file, err := NewProcessor(NewFileLocker()).Process(t.Context(), &plan, nil)
+	file, err := fs.NewProcessor(fs.NewFileLocker()).Process(t.Context(), &plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +326,7 @@ func TestPusherAndReclaimerRequirePreparedSource(t *testing.T) {
 	if _, err := NewPusher(&captureObjectStore{}, nil, nil).Push(t.Context(), file); !errors.Is(err, strata.ErrInvalidInput) {
 		t.Fatalf("unprepared upload error=%v", err)
 	}
-	result := SourceReclaimer{}.RemoveSource(t.Context(), file)
+	result := fs.SourceReclaimer{}.RemoveSource(t.Context(), file)
 	if result.Outcome != strata.ReclaimFailed || !errors.Is(result.Err, strata.ErrInvalidInput) {
 		t.Fatalf("unprepared removal=%+v", result)
 	}
@@ -354,7 +337,7 @@ func TestPusherAndReclaimerRequirePreparedSource(t *testing.T) {
 
 func TestSeekableStreamDecodesAndIndexes(t *testing.T) {
 	data := bytes.Repeat([]byte("line of text\n"), 50000)
-	stream, err := NewSeekableStream(t.Context(), bytes.NewReader(data), 3, 64<<10)
+	stream, err := fs.NewSeekableStream(t.Context(), bytes.NewReader(data), 3, 64<<10)
 	if err != nil {
 		t.Fatal(err)
 	}

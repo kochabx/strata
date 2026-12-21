@@ -2,7 +2,6 @@ package ingest
 
 import (
 	"context"
-	"io"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -24,11 +23,34 @@ type ObjectLookup interface {
 	Exists(context.Context, string) (bool, error)
 }
 
-// ObjectStore is the composition-root view; use cases request narrower ports.
-type ObjectStore interface {
-	Exists(ctx context.Context, key string) (bool, error)
-	Put(ctx context.Context, key string, reader io.Reader, metadata strata.ObjectMetadata) error
-	Get(ctx context.Context, key string, writer io.Writer) error
+// ObjectRemover is an optional capability for cleaning up orphan objects when
+// an upload succeeds locally or remotely but cannot be committed.
+type ObjectRemover interface {
+	Delete(context.Context, string) error
+}
+
+type JobAuditStore interface {
+	SaveJob(context.Context, strata.JobRecord) error
+	LoadJob(context.Context, string) (*strata.JobRecord, error)
+	ListJobs(context.Context, string, int) ([]strata.JobRecord, error)
+	PruneAudit(context.Context, time.Time) error
+}
+
+type ReclaimAuditStore interface {
+	CreateReclaim(context.Context, *strata.ReclaimRecord) error
+	FinishReclaim(context.Context, *strata.ReclaimRecord) error
+	ListReclaim(context.Context, string, bool, int) ([]strata.ReclaimRecord, error)
+	LoadReclaim(context.Context, string) (*strata.ReclaimRecord, error)
+	ClaimReclaim(context.Context, string, string) (*strata.ReclaimRecord, error)
+}
+
+type ReclaimLeaseRenewer interface {
+	RenewReclaim(context.Context, string, string) error
+}
+
+type AuditStore interface {
+	JobAuditStore
+	ReclaimAuditStore
 }
 
 type FileScanner interface {

@@ -60,7 +60,7 @@ func TestOnlyCoreRoutes(t *testing.T) {
 		{http.MethodGet, "/v1/archive-jobs/task-1"},
 		{http.MethodPost, "/v1/files/read"},
 	} {
-		if response := do(handler, removed.method, removed.path, "", ""); response.Code != http.StatusNotFound {
+		if response := do(handler, removed.method, removed.path, "", ""); response.Code != http.StatusNotFound && response.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s %s: %d", removed.method, removed.path, response.Code)
 		}
 	}
@@ -78,18 +78,19 @@ func TestWriteErrorMapsDomainErrors(t *testing.T) {
 	}
 	for _, test := range tests {
 		recorder := httptest.NewRecorder()
-		writeError(recorder, test.err)
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		writeError(recorder, req, test.err)
 		if recorder.Code != test.want {
 			t.Fatalf("error %v returned HTTP %d, want %d", test.err, recorder.Code, test.want)
 		}
 		var response struct {
-			Code int `json:"code"`
+			Status int `json:"status"`
 		}
 		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
 		}
-		if response.Code != test.want {
-			t.Fatalf("error %v mapped to %d, want %d", test.err, response.Code, test.want)
+		if response.Status != test.want {
+			t.Fatalf("error %v mapped to %d, want %d", test.err, response.Status, test.want)
 		}
 	}
 }

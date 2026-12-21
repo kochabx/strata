@@ -30,11 +30,12 @@ var pullCmd = &cobra.Command{
 			return errors.New("需要至少一个过滤条件")
 		}
 		return withPullRuntime(cmd, func(runtime *app.PullRuntime) error {
+			encoder := newResultEncoder(cmd)
 			request := &app.PullCommand{
 				Criteria: filter.Filter,
 				Mode:     app.PullMode(mode),
 				OnFile: func(file app.PullFileResult) error {
-					return writeRestoreFile(cmd, file)
+					return writeRestoreFile(cmd, encoder, file)
 				},
 			}
 			if cmd.Flags().Changed(flagDecompress) {
@@ -42,7 +43,7 @@ var pullCmd = &cobra.Command{
 				request.Decompress = &value
 			}
 			summary, err := runtime.Service.RestoreWithResult(cmd.Context(), request)
-			return finishRestore(cmd, summary, err)
+			return finishRestore(cmd, encoder, summary, err)
 		})
 	},
 }
@@ -55,10 +56,9 @@ func init() {
 	pullCmd.Flags().Bool(flagDecompress, true, "解压 zstd 内容；显式指定时覆盖配置")
 }
 
-func writeRestoreResult(cmd *cobra.Command, summary app.PullResult) error {
-	asJSON := jsonOutput(cmd)
-	if asJSON {
-		return newResultEncoder(cmd).Encode(summary)
+func writeRestoreResult(cmd *cobra.Command, encoder *output.ResultEncoder, summary app.PullResult) error {
+	if jsonOutput(cmd) {
+		return encoder.Encode(summary)
 	}
 	if summary.Restored == 0 && summary.Skipped == 0 {
 		return writeSuccess(cmd, "未匹配到可恢复的归档文件")
@@ -66,10 +66,9 @@ func writeRestoreResult(cmd *cobra.Command, summary app.PullResult) error {
 	return output.RestoreSummary(cmd.OutOrStdout(), summary.Output, summary.Restored, summary.Skipped, summary.ElapsedMS, true)
 }
 
-func writeRestoreFile(cmd *cobra.Command, file app.PullFileResult) error {
-	asJSON := jsonOutput(cmd)
-	if asJSON {
-		return newResultEncoder(cmd).Encode(file)
+func writeRestoreFile(cmd *cobra.Command, encoder *output.ResultEncoder, file app.PullFileResult) error {
+	if jsonOutput(cmd) {
+		return encoder.Encode(file)
 	}
 	if file.Outcome == app.PullFileSkipped {
 		return output.Skip(cmd.OutOrStdout(), "跳过： %s（文件已存在）", file.Path)
@@ -77,14 +76,13 @@ func writeRestoreFile(cmd *cobra.Command, file app.PullFileResult) error {
 	return output.Success(cmd.OutOrStdout(), "已恢复： %s", file.Path)
 }
 
-func finishRestore(cmd *cobra.Command, summary app.PullResult, restoreErr error) error {
+func finishRestore(cmd *cobra.Command, encoder *output.ResultEncoder, summary app.PullResult, restoreErr error) error {
 	if restoreErr == nil {
-		return writeRestoreResult(cmd, summary)
+		return writeRestoreResult(cmd, encoder, summary)
 	}
-	asJSON := jsonOutput(cmd)
 	var outputErr error
-	if asJSON {
-		outputErr = newResultEncoder(cmd).Encode(struct {
+	if jsonOutput(cmd) {
+		outputErr = encoder.Encode(struct {
 			app.PullResult
 			Complete bool   `json:"complete"`
 			Error    string `json:"error"`

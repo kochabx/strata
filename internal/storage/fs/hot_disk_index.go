@@ -3,6 +3,7 @@ package fs
 import (
 	"bufio"
 	"cmp"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -18,10 +19,12 @@ const (
 	hotDiskIdle       = 2 * time.Minute
 	hotDiskMaxBytes   = 512 << 20
 	hotDiskRecordSize = 32
+	hotDiskReadBuf    = 32 << 10
 )
 
 type hotDiskRun struct {
 	offset int64
+	end    int64
 	count  int
 }
 
@@ -97,15 +100,16 @@ func (d *hotDiskIndex) appendRun(ctx context.Context, entries []hotIndexEntry) e
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	d.runs = append(d.runs, hotDiskRun{d.size, len(entries)})
+	d.runs = append(d.runs, hotDiskRun{offset: d.size, end: end, count: len(entries)})
 	d.size = end
 	return nil
 }
 
 type hotDiskCursor struct {
-	next      int64
+	br        *bufio.Reader
 	remaining int
 	entry     hotIndexEntry
+	nameBuf   []byte
 }
 
 func (d *hotDiskIndex) offset(run hotDiskRun, i int) (int64, error) {
@@ -114,35 +118,73 @@ func (d *hotDiskIndex) offset(run hotDiskRun, i int) (int64, error) {
 	return int64(binary.LittleEndian.Uint64(raw[:])), err
 }
 
+func (d *hotDiskIndex) readAtEntry(offset int64) (hotIndexEntry, error) {
+	var raw [hotDiskRecordSize]byte
+	if _, err := d.file.ReadAt(raw[:], offset); err != nil {
+		return hotIndexEntry{}, err
+	}
+	n := int(binary.LittleEndian.Uint32(raw[:]))
+	if n < 0 || n > hotDiskMaxBytes || offset+hotDiskRecordSize+int64(n) > d.size {
+		return hotIndexEntry{}, errors.New("invalid online file index record")
+	}
+	name := make([]byte, n)
+	if _, err := d.file.ReadAt(name, offset+hotDiskRecordSize); err != nil {
+		return hotIndexEntry{}, err
+	}
+	return decodeDiskEntry(raw, string(name)), nil
+}
+
+func decodeDiskEntry(raw [hotDiskRecordSize]byte, name string) hotIndexEntry {
+	return hotIndexEntry{
+		name:     name,
+		size:     int64(binary.LittleEndian.Uint64(raw[8:])),
+		born:     int64(binary.LittleEndian.Uint64(raw[16:])),
+		modified: time.Unix(int64(binary.LittleEndian.Uint64(raw[24:])), int64(binary.LittleEndian.Uint32(raw[4:]))),
+	}
+}
+
 func (d *hotDiskIndex) advance(c *hotDiskCursor) error {
 	if c.remaining == 0 {
 		return io.EOF
 	}
 	var raw [hotDiskRecordSize]byte
-	if _, err := d.file.ReadAt(raw[:], c.next); err != nil {
+	if _, err := io.ReadFull(c.br, raw[:]); err != nil {
 		return err
 	}
 	n := int(binary.LittleEndian.Uint32(raw[:]))
-	if n < 0 || n > hotDiskMaxBytes || c.next+hotDiskRecordSize+int64(n) > d.size {
+	if n < 0 || n > hotDiskMaxBytes {
 		return errors.New("invalid online file index record")
 	}
-	name := make([]byte, n)
-	if _, err := d.file.ReadAt(name, c.next+hotDiskRecordSize); err != nil {
+	if cap(c.nameBuf) < n {
+		c.nameBuf = make([]byte, n)
+	} else {
+		c.nameBuf = c.nameBuf[:n]
+	}
+	if _, err := io.ReadFull(c.br, c.nameBuf); err != nil {
 		return err
 	}
-	c.entry = hotIndexEntry{
-		name:     string(name),
-		size:     int64(binary.LittleEndian.Uint64(raw[8:])),
-		born:     int64(binary.LittleEndian.Uint64(raw[16:])),
-		modified: time.Unix(int64(binary.LittleEndian.Uint64(raw[24:])), int64(binary.LittleEndian.Uint32(raw[4:]))),
-	}
-	c.next += int64(hotDiskRecordSize + n)
+	c.entry = decodeDiskEntry(raw, string(c.nameBuf))
 	c.remaining--
 	return nil
 }
 
+type hotDiskHeap []*hotDiskCursor
+
+func (h hotDiskHeap) Len() int           { return len(h) }
+func (h hotDiskHeap) Less(i, j int) bool { return h[i].entry.name < h[j].entry.name }
+func (h hotDiskHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *hotDiskHeap) Push(x any)        { *h = append(*h, x.(*hotDiskCursor)) }
+func (h *hotDiskHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return item
+}
+
 func (d *hotDiskIndex) list(ctx context.Context, after string, visit func(hotIndexEntry) bool) error {
-	cursors := make([]hotDiskCursor, 0, len(d.runs))
+	cursors := make(hotDiskHeap, 0, len(d.runs))
 	for _, run := range d.runs {
 		lo, hi := 0, run.count
 		for lo < hi {
@@ -154,11 +196,11 @@ func (d *hotDiskIndex) list(ctx context.Context, after string, visit func(hotInd
 			if err != nil {
 				return err
 			}
-			cursor := hotDiskCursor{next: offset, remaining: 1}
-			if err := d.advance(&cursor); err != nil {
+			entry, err := d.readAtEntry(offset)
+			if err != nil {
 				return err
 			}
-			if cursor.entry.name <= after {
+			if entry.name <= after {
 				lo = mid + 1
 			} else {
 				hi = mid
@@ -171,30 +213,32 @@ func (d *hotDiskIndex) list(ctx context.Context, after string, visit func(hotInd
 		if err != nil {
 			return err
 		}
-		cursor := hotDiskCursor{next: offset, remaining: run.count - lo}
-		if err := d.advance(&cursor); err != nil {
+		sr := io.NewSectionReader(d.file, offset, run.end-offset)
+		cursor := &hotDiskCursor{
+			br:        bufio.NewReaderSize(sr, hotDiskReadBuf),
+			remaining: run.count - lo,
+		}
+		if err := d.advance(cursor); err != nil {
 			return err
 		}
 		cursors = append(cursors, cursor)
 	}
+	heap.Init(&cursors)
 	for len(cursors) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		first := 0
-		for i := 1; i < len(cursors); i++ {
-			if cursors[i].entry.name < cursors[first].entry.name {
-				first = i
-			}
-		}
-		if !visit(cursors[first].entry) {
+		top := cursors[0]
+		if !visit(top.entry) {
 			return nil
 		}
-		if cursors[first].remaining == 0 {
-			cursors[first] = cursors[len(cursors)-1]
-			cursors = cursors[:len(cursors)-1]
-		} else if err := d.advance(&cursors[first]); err != nil {
-			return err
+		if top.remaining == 0 {
+			heap.Pop(&cursors)
+		} else {
+			if err := d.advance(top); err != nil {
+				return err
+			}
+			heap.Fix(&cursors, 0)
 		}
 	}
 	return nil

@@ -86,12 +86,21 @@ func (h *Heartbeat) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	h.mu.Lock()
+	if h.done != nil {
+		h.mu.Unlock()
+		return nil
+	}
+	h.mu.Unlock()
 	if err := h.store.RenewNode(ctx, h.lease, h.ttl); err != nil {
 		return fmt.Errorf("register agent node: %w", err)
 	}
 	log.Info("Agent node registered", "machine_id", h.lease.MachineID, "advertise_url", h.lease.AdvertiseURL)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.done != nil {
+		return nil
+	}
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	h.cancel, h.done = cancel, make(chan struct{})
 	go h.loop(runCtx, h.done)
@@ -157,15 +166,48 @@ func ResolveAdvertiseURL(advertise, listen string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+func isVirtualInterface(name string) bool {
+	for _, prefix := range []string{"docker", "veth", "br-", "virbr", "cni", "flannel", "cali", "tunl"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func detectIPv4() (string, error) {
-	addrs, err := net.InterfaceAddrs()
+	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "", err
 	}
-	for _, addr := range addrs {
-		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
-			return ipnet.IP.String(), nil
+	var fallback string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
 		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipnet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipnet.IP.To4()
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if !isVirtualInterface(iface.Name) {
+				return ip.String(), nil
+			}
+			if fallback == "" {
+				fallback = ip.String()
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
 	}
 	return "", fmt.Errorf("%w: no non-loopback IPv4 address; set cluster.advertiseUrl", strata.ErrInvalidInput)
 }

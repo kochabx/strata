@@ -3,32 +3,59 @@ package postgres
 import (
 	"context"
 	"errors"
-	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
-
-func identityQuery(db *gorm.DB, identity strata.ArchiveIdentity) *gorm.DB {
-	return db.Where("machine_id = ? AND source_name = ? AND name = ? AND fingerprint = ?", identity.MachineID, identity.SourceName, identity.Name, identity.Fingerprint)
-}
 
 func (d *Repository) FindByIdentity(
 	ctx context.Context,
 	identity strata.ArchiveIdentity,
 ) (*strata.ArchiveReservation, error) {
-	var record fileRecord
-	err := identityQuery(d.db.WithContext(ctx), identity).Take(&record).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, strata.ErrNotFound
-	}
+	row := d.pool.QueryRow(ctx,
+		`SELECT `+reservationColumns+` FROM archives WHERE machine_id = $1 AND source_name = $2 AND name = $3 AND fingerprint = $4`,
+		identity.MachineID, identity.SourceName, identity.Name, identity.Fingerprint,
+	)
+	res, err := scanReservation(row)
 	if err != nil {
-		return nil, err
+		return nil, queryError(ctx, err)
 	}
-	return record.reservation(), nil
+	return res, nil
 }
+
+const reserveSQL = `
+INSERT INTO archives (
+	machine_id, source_name, display_group, name, fingerprint,
+	meta_size, meta_birth_time, meta_modify_time, meta_change_time, meta_access_time,
+	object_key, object_size, object_compressed, object_seekable,
+	object_availability, state, lease_token, lease_until,
+	created_at, updated_at
+) VALUES (
+	$1, $2, $3, $4, $5,
+	$6, $7, $8, $9, $10,
+	$11, $12, $13, $14,
+	'unknown', 'pending', $15, clock_timestamp() + ($16 * interval '1 millisecond'),
+	EXTRACT(EPOCH FROM clock_timestamp())::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint
+)
+ON CONFLICT (machine_id, source_name, name, fingerprint) DO UPDATE SET
+	lease_token = EXCLUDED.lease_token,
+	lease_until = EXCLUDED.lease_until,
+	updated_at = EXCLUDED.updated_at,
+	state = CASE WHEN archives.state = 'uploaded' THEN archives.state ELSE 'pending' END,
+	meta_size = CASE WHEN archives.state = 'uploaded' THEN archives.meta_size ELSE EXCLUDED.meta_size END,
+	meta_birth_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_birth_time ELSE EXCLUDED.meta_birth_time END,
+	meta_modify_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_modify_time ELSE EXCLUDED.meta_modify_time END,
+	meta_change_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_change_time ELSE EXCLUDED.meta_change_time END,
+	meta_access_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_access_time ELSE EXCLUDED.meta_access_time END,
+	display_group = CASE WHEN archives.state = 'uploaded' THEN archives.display_group ELSE EXCLUDED.display_group END,
+	object_key = CASE WHEN archives.state = 'uploaded' THEN archives.object_key ELSE EXCLUDED.object_key END,
+	object_size = CASE WHEN archives.state = 'uploaded' THEN archives.object_size ELSE EXCLUDED.object_size END,
+	object_compressed = CASE WHEN archives.state = 'uploaded' THEN archives.object_compressed ELSE EXCLUDED.object_compressed END,
+	object_seekable = CASE WHEN archives.state = 'uploaded' THEN archives.object_seekable ELSE EXCLUDED.object_seekable END
+WHERE (archives.state <> 'committed' OR ($17 <> '' AND archives.object_key = $17))
+  AND (archives.lease_token = '' OR archives.lease_until IS NULL OR archives.lease_until <= clock_timestamp())
+RETURNING ` + reservationColumns
 
 // Reserve holds a row lock only while claiming the lease, never during I/O.
 func (d *Repository) Reserve(
@@ -45,103 +72,91 @@ func (d *Repository) Reserve(
 	if candidate.Object.Key == "" {
 		return nil, strata.ErrInvalidInput
 	}
-	var result *strata.ArchiveReservation
-	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		record := recordFromDomain(candidate)
-		record.ID = 0
-		record.State = strata.ArchivePending
-		record.LeaseToken = ""
-		record.LeaseUntil = time.Time{}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(record).Error; err != nil {
-			return err
-		}
-		var current fileRecord
-		if err := identityQuery(tx, candidate.Identity()).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&current).Error; err != nil {
-			return err
-		}
-		if current.State == strata.ArchiveCommitted && (expectedKey == "" || current.Object.Key != expectedKey) {
-			result = current.reservation()
-			return nil
-		}
-		// Database time avoids host-clock skew between archiving processes.
-		var now time.Time
-		if err := tx.Raw("SELECT clock_timestamp()").Scan(&now).Error; err != nil {
-			return err
-		}
-		if current.LeaseToken != "" && current.LeaseUntil.After(now) {
-			return strata.ErrArchiveBusy
-		}
-		current.LeaseToken = uuid.NewV7().String()
-		current.LeaseUntil = now.Add(strata.ArchiveLeaseDuration)
-		if current.State != strata.ArchiveUploaded {
-			current.State = strata.ArchivePending
-			current.Metadata = record.Metadata
-			current.DisplayGroup = record.DisplayGroup
-			current.Object = record.Object
-		}
-		if err := tx.Save(&current).Error; err != nil {
-			return err
-		}
-		result = current.reservation()
-		return nil
-	})
-	return result, err
-}
-
-func (d *Repository) leased(ctx context.Context, id int64, token string) *gorm.DB {
-	q := d.db.WithContext(ctx).Model(&fileRecord{}).Where("id = ? AND lease_token = ? AND state <> ?", id, token, strata.ArchiveCommitted)
-	return q.Where("lease_until > clock_timestamp()")
-}
-
-func leaseResult(result *gorm.DB) error {
-	if result.Error != nil {
-		return result.Error
+	token := uuid.NewV7().String()
+	row := d.pool.QueryRow(ctx, reserveSQL,
+		candidate.MachineID, candidate.SourceName, candidate.DisplayGroup, candidate.Name, candidate.Fingerprint,
+		candidate.Metadata.Size, candidate.Metadata.BirthTime, candidate.Metadata.ModifyTime, candidate.Metadata.ChangeTime, candidate.Metadata.AccessTime,
+		candidate.Object.Key, candidate.Object.Size, candidate.Object.Compressed, candidate.Object.Seekable,
+		token, strata.ArchiveLeaseDuration.Milliseconds(), expectedKey,
+	)
+	res, err := scanReservation(row)
+	if err == nil {
+		return res, nil
 	}
-	if result.RowsAffected != 1 {
-		return strata.ErrArchiveBusy
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, queryError(ctx, err)
 	}
-	return nil
+	// Conflict predicate rejected the update: either committed (not matching expectedKey) or busy lease.
+	current, findErr := d.FindByIdentity(ctx, candidate.Identity())
+	if findErr != nil {
+		return nil, findErr
+	}
+	if current.State == strata.ArchiveCommitted && (expectedKey == "" || current.Object.Key != expectedKey) {
+		return current, nil
+	}
+	return nil, strata.ErrArchiveBusy
 }
 
 func (d *Repository) Renew(ctx context.Context, id int64, token string) error {
-	result := d.leased(ctx, id, token).Update(
-		"lease_until",
-		gorm.Expr("clock_timestamp() + (? * interval '1 second')", strata.ArchiveLeaseDuration.Seconds()),
+	tag, err := d.pool.Exec(ctx,
+		`UPDATE archives SET lease_until = clock_timestamp() + ($1 * interval '1 millisecond')
+		 WHERE id = $2 AND lease_token = $3 AND state <> $4 AND lease_until > clock_timestamp()`,
+		strata.ArchiveLeaseDuration.Milliseconds(), id, token, string(strata.ArchiveCommitted),
 	)
-	return leaseResult(result)
+	if err != nil {
+		return queryError(ctx, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return strata.ErrArchiveBusy
+	}
+	return nil
 }
 
 func (d *Repository) MarkUploaded(ctx context.Context, entry *strata.ArchiveReservation) error {
 	if entry == nil || entry.Object.Size < 0 {
 		return strata.ErrInvalidInput
 	}
-	return leaseResult(d.leased(ctx, entry.ID, entry.LeaseToken).
-		Where("object_key = ? AND object_compressed = ?", entry.Object.Key, entry.Object.Compressed).
-		Updates(map[string]any{
-			"state":             strata.ArchiveUploaded,
-			"object_key":        entry.Object.Key,
-			"object_size":       entry.Object.Size,
-			"object_compressed": entry.Object.Compressed,
-			"object_seekable":   entry.Object.Seekable,
-		}))
+	tag, err := d.pool.Exec(ctx,
+		`UPDATE archives SET state = $1, object_size = $2, object_seekable = $3, updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
+		 WHERE id = $4 AND lease_token = $5 AND state <> $6 AND lease_until > clock_timestamp()
+		   AND object_key = $7 AND object_compressed = $8`,
+		string(strata.ArchiveUploaded), entry.Object.Size, entry.Object.Seekable,
+		entry.ID, entry.LeaseToken, string(strata.ArchiveCommitted),
+		entry.Object.Key, entry.Object.Compressed,
+	)
+	if err != nil {
+		return queryError(ctx, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return strata.ErrArchiveBusy
+	}
+	return nil
 }
 
 func (d *Repository) Commit(ctx context.Context, id int64, token string) error {
-	return leaseResult(d.leased(ctx, id, token).
-		Where("state = ?", strata.ArchiveUploaded).
-		Updates(map[string]any{
-			"state":               strata.ArchiveCommitted,
-			"lease_token":         "",
-			"lease_until":         nil,
-			"object_availability": strata.ObjectAvailable,
-			"object_checked_at":   gorm.Expr("clock_timestamp()"),
-			"object_expires_at":   nil,
-		}))
+	tag, err := d.pool.Exec(ctx,
+		`UPDATE archives
+		 SET state = $1, lease_token = '', lease_until = NULL,
+		     object_availability = $2, object_checked_at = clock_timestamp(), object_expires_at = NULL,
+		     updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
+		 WHERE id = $3 AND lease_token = $4 AND state = $5 AND lease_until > clock_timestamp()`,
+		string(strata.ArchiveCommitted), string(strata.ObjectAvailable),
+		id, token, string(strata.ArchiveUploaded),
+	)
+	if err != nil {
+		return queryError(ctx, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return strata.ErrArchiveBusy
+	}
+	return nil
 }
 
 func (d *Repository) Release(ctx context.Context, id int64, token string) error {
-	return d.db.WithContext(ctx).
-		Model(&fileRecord{}).
-		Where("id = ? AND lease_token = ? AND state <> ?", id, token, strata.ArchiveCommitted).
-		Updates(map[string]any{"lease_token": "", "lease_until": nil}).Error
+	_, err := d.pool.Exec(ctx,
+		`UPDATE archives SET lease_token = '', lease_until = NULL
+		 WHERE id = $1 AND lease_token = $2 AND state <> $3`,
+		id, token, string(strata.ArchiveCommitted),
+	)
+	return queryError(ctx, err)
 }

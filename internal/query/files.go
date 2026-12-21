@@ -128,9 +128,7 @@ func archiveIdentity(f strata.FileInfo) strata.ArchiveIdentity {
 }
 
 func (r *Router) archivedCopies(ctx context.Context, scope strata.Scope, filter strata.Filter, files []strata.FileInfo, warnings *[]strata.NodeWarning) map[strata.ArchiveIdentity]bool {
-	repo, ok := r.deps.Archives.(interface {
-		MatchingCopies(context.Context, strata.Filter, []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error)
-	})
+	repo, ok := r.deps.Archives.(CopyMatcher)
 	if !ok || !scope.Includes(strata.LocationArchived) {
 		return nil
 	}

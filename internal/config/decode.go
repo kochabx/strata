@@ -31,21 +31,9 @@ func (d configDecoder) Decode(data []byte, values map[string]any) error {
 	}
 	expanded := expandConfigValues(values, "").(map[string]any)
 	// Decode the raw map so unknown null/empty keys are checked before Viper
-	// omits them from AllSettings. Business validation stays command-specific.
+	// omits them from AllSettings. Business validation stays scope-specific.
 	var schema Config
-	decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
-		Result:           &schema,
-		TagName:          "json",
-		Squash:           true,
-		ErrorUnused:      true,
-		WeaklyTypedInput: true,
-		DecodeHook: mapstructure.ComposeDecodeHookFunc(
-			mapstructure.StringToTimeDurationHookFunc(),
-			mapstructure.StringToWeakSliceHookFunc(","),
-			mapstructure.TextUnmarshallerHookFunc(),
-			compressionLevelHook,
-		),
-	})
+	decoder, err := mapstructure.NewDecoder(newDecoderConfig(&schema, true))
 	if err != nil {
 		return err
 	}
@@ -55,6 +43,29 @@ func (d configDecoder) Decode(data []byte, values map[string]any) error {
 	clear(values)
 	maps.Copy(values, expanded)
 	return nil
+}
+
+func newDecoderConfig(result any, errorUnused bool) *mapstructure.DecoderConfig {
+	return &mapstructure.DecoderConfig{
+		Result:           result,
+		TagName:          "json",
+		Squash:           true,
+		ErrorUnused:      errorUnused,
+		WeaklyTypedInput: true,
+		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			mapstructure.StringToTimeDurationHookFunc(),
+			mapstructure.StringToWeakSliceHookFunc(","),
+			mapstructure.TextUnmarshallerHookFunc(),
+			compressionLevelHook,
+		),
+	}
+}
+
+func configureMapstructure(c *mapstructure.DecoderConfig) {
+	base := newDecoderConfig(c.Result, false)
+	c.TagName = base.TagName
+	c.Squash = base.Squash
+	c.DecodeHook = mapstructure.ComposeDecodeHookFunc(c.DecodeHook, mapstructure.TextUnmarshallerHookFunc(), compressionLevelHook)
 }
 
 // Reject weak conversions such as true becoming compression level 1.

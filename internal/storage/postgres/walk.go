@@ -2,181 +2,224 @@ package postgres
 
 import (
 	"context"
-	"errors"
-	"iter"
+	"fmt"
+	"slices"
 
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
 )
-
-// Files iterates committed archives matching the filter in (source, name,
-// birth time, id) order; breaking out of the loop stops the query.
-func (d *Repository) Files(ctx context.Context, filter strata.Filter) iter.Seq2[*strata.File, error] {
-	return walkSeq(ctx, filter, d.Walk)
-}
-
-// LatestFiles iterates the newest committed version of each logical file.
-func (d *Repository) LatestFiles(ctx context.Context, filter strata.Filter) iter.Seq2[*strata.File, error] {
-	return walkSeq(ctx, filter, d.WalkLatest)
-}
-
-var errStopWalk = errors.New("stop walk")
-
-func walkSeq(
-	ctx context.Context,
-	filter strata.Filter,
-	walk func(context.Context, strata.Filter, func(*strata.File) error) error,
-) iter.Seq2[*strata.File, error] {
-	return func(yield func(*strata.File, error) bool) {
-		err := walk(ctx, filter, func(file *strata.File) error {
-			if !yield(file, nil) {
-				return errStopWalk
-			}
-			return nil
-		})
-		if err != nil && !errors.Is(err, errStopWalk) {
-			yield(nil, err)
-		}
-	}
-}
 
 // Walk releases its database connection before invoking slow consumers. A fixed
 // ID upper bound excludes new inserts; concurrent repairs are not a snapshot.
 func (d *Repository) Walk(ctx context.Context, criteria strata.Filter, visit func(*strata.File) error) error {
-	q, err := d.filtered(ctx, criteria)
+	base, err := buildFilterWhere(criteria)
 	if err != nil {
 		return err
 	}
 	var upper int64
-	if err := q.Select("COALESCE(MAX(id),0)").Scan(&upper).Error; err != nil {
+	if err := d.pool.QueryRow(ctx, "SELECT COALESCE(MAX(id), 0) FROM archives WHERE "+committedArchiveSQL).Scan(&upper); err != nil {
 		return queryError(ctx, err)
 	}
 	if upper == 0 {
 		return nil
 	}
 	const batchSize = 128
-	var last *fileRecord
+	var last *strata.File
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		q, err := d.filtered(ctx, criteria)
-		if err != nil {
-			return err
+		w := &whereBuilder{
+			clauses: slices.Clone(base.clauses),
+			args:    slices.Clone(base.args),
 		}
-		q = q.Where("id <= ?", upper)
+		w.add("id <= $1", upper)
 		if last != nil {
-			q = q.Where("(source_name,name,meta_birth_time,id) > (?,?,?,?)", last.SourceName, last.Name, last.Metadata.BirthTime, last.ID)
+			w.add("(source_name, name, meta_birth_time, id) > ($1, $2, $3, $4)", last.SourceName, last.Name, last.Metadata.BirthTime, last.ID)
 		}
-		var batch []fileRecord
-		page := q.Order("source_name").Order("name").Order("meta_birth_time").Order("id").Limit(batchSize)
-		if err := page.Find(&batch).Error; err != nil {
+		limitArg := len(w.args) + 1
+		sql := fmt.Sprintf("SELECT %s FROM archives WHERE %s ORDER BY source_name, name, meta_birth_time, id LIMIT $%d",
+			archiveColumns, w.sql(), limitArg)
+		args := append(w.args, batchSize)
+
+		rows, err := d.pool.Query(ctx, sql, args...)
+		if err != nil {
 			return queryError(ctx, err)
 		}
-		for i := range batch {
+		batch := make([]*strata.File, 0, batchSize)
+		for rows.Next() {
+			f, err := scanFile(rows)
+			if err != nil {
+				rows.Close()
+				return queryError(ctx, err)
+			}
+			batch = append(batch, f)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return queryError(ctx, err)
+		}
+		rows.Close()
+
+		for _, f := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := visit(batch[i].domain()); err != nil {
+			if err := visit(f); err != nil {
 				return err
 			}
 		}
 		if len(batch) < batchSize {
 			return nil
 		}
-		copy := batch[len(batch)-1]
-		last = &copy
+		last = batch[len(batch)-1]
 	}
 }
 
 // WalkLatest selects the maximum committed ID within the filter for each logical
 // file. Group-key pagination releases connections before invoking consumers.
 func (d *Repository) WalkLatest(ctx context.Context, criteria strata.Filter, visit func(*strata.File) error) error {
-	q, err := d.filtered(ctx, criteria)
+	base, err := buildFilterWhere(criteria)
 	if err != nil {
 		return err
 	}
 	var upper int64
-	if err := q.Select("COALESCE(MAX(id),0)").Scan(&upper).Error; err != nil {
+	if err := d.pool.QueryRow(ctx, "SELECT COALESCE(MAX(id), 0) FROM archives WHERE "+committedArchiveSQL).Scan(&upper); err != nil {
 		return queryError(ctx, err)
 	}
+	if upper == 0 {
+		return nil
+	}
 	const batchSize = 128
-	var last *fileRecord
-	for upper > 0 {
+	var last *strata.File
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		q, err := d.filtered(ctx, criteria)
-		if err != nil {
-			return err
+		w := &whereBuilder{
+			clauses: slices.Clone(base.clauses),
+			args:    slices.Clone(base.args),
 		}
-		q = q.Where("id <= ?", upper)
+		w.add("id <= $1", upper)
 		if last != nil {
-			q = q.Where("(source_name,name) > (?,?)", last.SourceName, last.Name)
+			w.add("(source_name, name) > ($1, $2)", last.SourceName, last.Name)
 		}
-		var batch []fileRecord
-		latest := q.Select("DISTINCT ON (source_name,name) *").
-			Order("source_name").Order("name").Order("id DESC").
-			Limit(batchSize)
-		if err := latest.Find(&batch).Error; err != nil {
+		limitArg := len(w.args) + 1
+		sql := fmt.Sprintf("SELECT DISTINCT ON (source_name, name) %s FROM archives WHERE %s ORDER BY source_name, name, id DESC LIMIT $%d",
+			archiveColumns, w.sql(), limitArg)
+		args := append(w.args, batchSize)
+
+		rows, err := d.pool.Query(ctx, sql, args...)
+		if err != nil {
 			return queryError(ctx, err)
 		}
-		for i := range batch {
+		batch := make([]*strata.File, 0, batchSize)
+		for rows.Next() {
+			f, err := scanFile(rows)
+			if err != nil {
+				rows.Close()
+				return queryError(ctx, err)
+			}
+			batch = append(batch, f)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return queryError(ctx, err)
+		}
+		rows.Close()
+
+		for _, f := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := visit(batch[i].domain()); err != nil {
+			if err := visit(f); err != nil {
 				return err
 			}
 		}
 		if len(batch) < batchSize {
 			return nil
 		}
-		copy := batch[len(batch)-1]
-		last = &copy
+		last = batch[len(batch)-1]
 	}
-	return nil
 }
 
-// WalkObjectKeys releases each batch before visiting keys. Pending references are
-// included; an initial ID bound excludes new inserts, but repairs are not a snapshot.
+// WalkObjectKeys releases each batch before visiting keys using (object_key, id)
+// keyset pagination aligned with idx_archives_object_key.
 func (d *Repository) WalkObjectKeys(ctx context.Context, prefix string, visit func(string) error) error {
-	base := func() *gorm.DB {
-		q := d.db.WithContext(ctx).Model(&fileRecord{}).Where("object_key <> ''")
-		if prefix != "" {
-			q = q.Where(`object_key LIKE ? ESCAPE '\'`, escapeLikePattern(prefix)+"%")
-		}
-		return q
-	}
 	var upper int64
-	if err := base().Select("COALESCE(MAX(id),0)").Scan(&upper).Error; err != nil {
+	if err := d.pool.QueryRow(ctx, "SELECT COALESCE(MAX(id), 0) FROM archives").Scan(&upper); err != nil {
 		return queryError(ctx, err)
 	}
+	if upper == 0 {
+		return nil
+	}
 	const batchSize = 256
-	var after int64
-	for after < upper {
+	var lastKey string
+	var lastID int64
+	hasCursor := false
+	likePattern := escapeLikePattern(prefix) + "%"
+
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var batch []struct {
-			ID        int64
-			ObjectKey string
+		var (
+			sql  string
+			args []any
+		)
+		if prefix != "" {
+			if !hasCursor {
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND object_key LIKE $1 ESCAPE '\' AND id <= $2 ORDER BY object_key, id LIMIT $3`
+				args = []any{likePattern, upper, batchSize}
+			} else {
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND object_key LIKE $1 ESCAPE '\' AND id <= $2 AND (object_key, id) > ($3, $4) ORDER BY object_key, id LIMIT $5`
+				args = []any{likePattern, upper, lastKey, lastID, batchSize}
+			}
+		} else {
+			if !hasCursor {
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND id <= $1 ORDER BY object_key, id LIMIT $2`
+				args = []any{upper, batchSize}
+			} else {
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND id <= $1 AND (object_key, id) > ($2, $3) ORDER BY object_key, id LIMIT $4`
+				args = []any{upper, lastKey, lastID, batchSize}
+			}
 		}
-		if err := base().Select("id, object_key").Where("id > ? AND id <= ?", after, upper).Order("id").Limit(batchSize).Find(&batch).Error; err != nil {
-			return err
+
+		rows, err := d.pool.Query(ctx, sql, args...)
+		if err != nil {
+			return queryError(ctx, err)
 		}
+		type keyRow struct {
+			id  int64
+			key string
+		}
+		batch := make([]keyRow, 0, batchSize)
+		for rows.Next() {
+			var r keyRow
+			if err := rows.Scan(&r.id, &r.key); err != nil {
+				rows.Close()
+				return queryError(ctx, err)
+			}
+			batch = append(batch, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return queryError(ctx, err)
+		}
+		rows.Close()
+
 		for _, row := range batch {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := visit(row.ObjectKey); err != nil {
+			if err := visit(row.key); err != nil {
 				return err
 			}
-			after = row.ID
+			lastKey = row.key
+			lastID = row.id
+			hasCursor = true
 		}
 		if len(batch) < batchSize {
 			return nil
 		}
 	}
-	return nil
 }

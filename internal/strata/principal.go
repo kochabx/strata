@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 )
 
 // Principal is an authenticated caller and its policy.
@@ -19,11 +18,10 @@ func (p *Principal) CheckSource(source string) error {
 	if p == nil || len(p.AllowedSources) == 0 || slices.Contains(p.AllowedSources, source) {
 		return nil
 	}
-	allowed := strings.Join(p.AllowedSources, ", ")
 	if source == "" {
-		return fmt.Errorf("%w: source is required; allowed sources: %s", ErrForbidden, allowed)
+		return fmt.Errorf("%w: source is required for this credential", ErrForbidden)
 	}
-	return fmt.Errorf("%w: source %q is not allowed; allowed sources: %s", ErrForbidden, source, allowed)
+	return fmt.Errorf("%w: source is not allowed for this credential", ErrForbidden)
 }
 
 // Sources filters names down to the allowed ones.

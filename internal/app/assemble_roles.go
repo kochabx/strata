@@ -91,13 +91,17 @@ func assembleAgent(ctx context.Context, mode strata.Mode, db config.Database, st
 		}
 		nodes = backend.repository
 	}
-	local := provideLocal(mode, id, sources, limit)
+	local, closeLocal := provideLocal(mode, id, sources, limit)
 	agent, err := provideClusterAgent(mode, clusterCfg, id, local, sources, nodes)
 	if err != nil {
+		closeLocal()
 		cleanup()
 		return agentDependencies{}, nil, err
 	}
-	return agentDependencies{backend: backend, service: service, local: local, agent: agent}, cleanup, nil
+	return agentDependencies{backend: backend, service: service, local: local, agent: agent}, func() {
+		closeLocal()
+		cleanup()
+	}, nil
 }
 
 func initializeServer(ctx context.Context, path string) (*app.Application, func(), error) {

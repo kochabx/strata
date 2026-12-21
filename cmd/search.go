@@ -6,7 +6,6 @@ import (
 
 	"github.com/kochabx/strata/internal/app"
 	"github.com/kochabx/strata/internal/output"
-	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
 	"github.com/spf13/cobra"
 )
@@ -110,7 +109,7 @@ func newSearchCommand() *cobra.Command {
 	command.Flags().IntVarP(&context, "context", "C", 0, "同时设置 -B 与 -A")
 	command.Flags().StringVar(&scope, "scope", "all", "检索范围：all / local / archived")
 	maxMatchesUsage := fmt.Sprintf("每次请求返回的匹配总数（1–%d，不传时由服务端决定，默认 %d）",
-		query.MaxMatchesLimit, query.DefaultMaxMatches)
+		app.MaxMatchesLimit, app.DefaultMaxMatches)
 	command.Flags().IntVar(&maxMatches, "max-matches", 0, maxMatchesUsage)
 	command.Flags().StringVar(&cursor, "cursor", "", "从上次输出的游标继续")
 	command.Flags().BoolVar(&once, "once", false, "只执行一次请求，输出续扫游标")

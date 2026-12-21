@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/kochabx/strata/internal/restore"
+	"github.com/kochabx/strata/internal/storage"
 	"github.com/kochabx/strata/internal/storage/fs"
 	"github.com/kochabx/strata/internal/storage/s3"
 )
@@ -39,25 +39,25 @@ func NewStorageAdmin(ctx context.Context, configPath string) (StorageAdmin, erro
 }
 
 type reconcileRuntime struct {
-	repo      restore.ArchiveInventoryReader
-	inventory restore.ObjectInventory
+	repo      storage.ArchiveInventoryReader
+	inventory storage.ObjectInventory
 }
 
-func newReconcileRuntime(repo restore.ArchiveInventoryReader, inventory restore.ObjectInventory) *reconcileRuntime {
+func newReconcileRuntime(repo storage.ArchiveInventoryReader, inventory storage.ObjectInventory) *reconcileRuntime {
 	return &reconcileRuntime{repo: repo, inventory: inventory}
 }
 
 // ReconcileStorage compares database references with object storage inventory.
-func ReconcileStorage(ctx context.Context, configPath, prefix string) (*restore.ReconcileReport, error) {
+func ReconcileStorage(ctx context.Context, configPath, prefix string) (*storage.ReconcileReport, error) {
 	return ReconcileStorageStream(ctx, configPath, prefix, nil)
 }
 
 func ReconcileStorageStream(
 	ctx context.Context,
 	configPath, prefix string,
-	emit func(restore.ReconcileEvent) error,
-	options ...restore.ReconcileOptions,
-) (*restore.ReconcileReport, error) {
+	emit func(storage.ReconcileEvent) error,
+	options ...storage.ReconcileOptions,
+) (*storage.ReconcileReport, error) {
 	if err := requireArchive(ctx, configPath); err != nil {
 		return nil, err
 	}
@@ -66,7 +66,7 @@ func ReconcileStorageStream(
 		return nil, err
 	}
 	defer cleanup()
-	opts := restore.DefaultReconcileOptions()
+	opts := storage.DefaultReconcileOptions()
 	switch len(options) {
 	case 0:
 	case 1:
@@ -75,5 +75,5 @@ func ReconcileStorageStream(
 		return nil, fmt.Errorf("expected at most one reconcile options value")
 	}
 	opts.DiskSpace = fs.AvailableDiskBytes
-	return restore.ReconcileStream(ctx, runtime.repo, runtime.inventory, prefix, emit, opts)
+	return storage.ReconcileStream(ctx, runtime.repo, runtime.inventory, prefix, emit, opts)
 }

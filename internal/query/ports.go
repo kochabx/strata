@@ -42,3 +42,21 @@ type ThawStatusReader interface {
 type JobReader interface {
 	JobStatus(ctx context.Context, id string) (any, error)
 }
+
+// CopyMatcher is an optional ArchiveReader capability that filters out live
+// files whose fingerprint already exists as a committed archive.
+type CopyMatcher interface {
+	MatchingCopies(context.Context, strata.Filter, []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error)
+}
+
+// SnapshotContext is an optional Nodes capability that pins a per-node
+// file-listing snapshot across a multi-step query.
+type SnapshotContext interface {
+	WithNodeSnapshot(context.Context) context.Context
+}
+
+// FingerprintProvider is an optional local-store capability that computes a
+// file's archive-deduplication fingerprint on demand.
+type FingerprintProvider interface {
+	SnapshotFingerprint(context.Context, strata.FileInfo) string
+}

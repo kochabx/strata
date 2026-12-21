@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/input"
 	"github.com/kochabx/strata/internal/strata"
 )
@@ -29,6 +31,24 @@ func (t *tools) run(ctx context.Context, fn func(context.Context) error) error {
 		return ctx.Err()
 	}
 	return fn(ctx)
+}
+
+func sanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, strata.ErrInvalidInput),
+		errors.Is(err, strata.ErrNotFound),
+		errors.Is(err, strata.ErrForbidden),
+		errors.Is(err, strata.ErrFileSnapshotExpired),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, context.Canceled):
+		return err
+	default:
+		log.Warn("MCP tool internal error", "error", err)
+		return errors.New("internal error; check server logs")
+	}
 }
 
 type fileFilters struct {

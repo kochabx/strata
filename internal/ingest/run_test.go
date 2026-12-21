@@ -64,7 +64,7 @@ func expectWorkerStart(t *testing.T, store *workerObjectStore, name string) {
 	}
 }
 
-func waitWorkerStatus(t *testing.T, s *Service, id string, want JobStatus) {
+func waitWorkerStatus(t *testing.T, s *Service, id string, want strata.JobStatus) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -84,11 +84,11 @@ func waitWorkerStatus(t *testing.T, s *Service, id string, want JobStatus) {
 type workerAudit struct {
 	AuditStore
 	mu      sync.Mutex
-	jobs    map[string]JobRecord
+	jobs    map[string]strata.JobRecord
 	saveErr error
 }
 
-func (a *workerAudit) SaveJob(ctx context.Context, record JobRecord) error {
+func (a *workerAudit) SaveJob(ctx context.Context, record strata.JobRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func (a *workerAudit) SaveJob(ctx context.Context, record JobRecord) error {
 	return nil
 }
 
-func (a *workerAudit) job(id string) JobRecord {
+func (a *workerAudit) job(id string) strata.JobRecord {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.jobs[id]
@@ -109,7 +109,7 @@ func (a *workerAudit) job(id string) JobRecord {
 
 func TestArchiveRunPersistenceFailureDoesNotExecute(t *testing.T) {
 	s, store, command := runTestService(t)
-	audit := &workerAudit{jobs: make(map[string]JobRecord), saveErr: errors.New("database unavailable")}
+	audit := &workerAudit{jobs: make(map[string]strata.JobRecord), saveErr: errors.New("database unavailable")}
 	s.audit = audit
 	if ref, err := s.Run(t.Context(), command("rejected.log")); ref != nil || !errors.Is(err, audit.saveErr) {
 		t.Fatalf("persistence failure admission = (%+v, %v)", ref, err)
@@ -128,7 +128,7 @@ func TestArchiveRunPersistenceFailureDoesNotExecute(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectWorkerStart(t, store, "next.log")
-	waitWorkerStatus(t, s, ref.ID, JobComplete)
+	waitWorkerStatus(t, s, ref.ID, strata.JobComplete)
 }
 
 type blockingAdmissionAudit struct {
@@ -137,8 +137,8 @@ type blockingAdmissionAudit struct {
 	calls   atomic.Int32
 }
 
-func (a *blockingAdmissionAudit) SaveJob(ctx context.Context, record JobRecord) error {
-	if record.Job.Status != JobPending {
+func (a *blockingAdmissionAudit) SaveJob(ctx context.Context, record strata.JobRecord) error {
+	if record.Job.Status != strata.JobPending {
 		return nil
 	}
 	if a.calls.Add(1) == 1 {
@@ -177,8 +177,8 @@ func TestArchiveRunShutdownCancelsAdmission(t *testing.T) {
 
 type slowFinalAudit struct{ workerAudit }
 
-func (a *slowFinalAudit) SaveJob(ctx context.Context, job JobRecord) error {
-	if job.Job.Status == JobCanceled || job.Job.Status == JobFailed {
+func (a *slowFinalAudit) SaveJob(ctx context.Context, job strata.JobRecord) error {
+	if job.Job.Status == strata.JobCanceled || job.Job.Status == strata.JobFailed {
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -187,7 +187,7 @@ func (a *slowFinalAudit) SaveJob(ctx context.Context, job JobRecord) error {
 
 func TestShutdownFinalWritesShareDeadline(t *testing.T) {
 	s, store, command := runTestService(t)
-	s.audit = &slowFinalAudit{workerAudit: workerAudit{jobs: make(map[string]JobRecord)}}
+	s.audit = &slowFinalAudit{workerAudit: workerAudit{jobs: make(map[string]strata.JobRecord)}}
 	run := launchRun(s, t.Context(), command("active.log"))
 	expectWorkerStart(t, store, "active.log")
 	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
@@ -217,7 +217,7 @@ func TestDiskArchiveReturnsExecutionSpaceBaseline(t *testing.T) {
 	}
 	command("candidate.log")
 	type outcome struct {
-		summary *Summary
+		summary *strata.Summary
 		err     error
 	}
 	done := make(chan outcome, 1)
@@ -253,7 +253,7 @@ func TestDiskArchiveRecheckFailureDoesNotBlockNextTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectWorkerStart(t, store, "next.log")
-	waitWorkerStatus(t, s, ref.ID, JobComplete)
+	waitWorkerStatus(t, s, ref.ID, strata.JobComplete)
 }
 
 func TestDiskRecheckCancellationDoesNotCompleteTheJob(t *testing.T) {
@@ -271,7 +271,7 @@ func TestDiskRecheckCancellationDoesNotCompleteTheJob(t *testing.T) {
 		t.Fatalf("canceled recheck result=%+v error=%v", summary, err)
 	}
 	<-checked
-	waitWorkerStatus(t, s, summary.ID, JobCanceled)
+	waitWorkerStatus(t, s, summary.ID, strata.JobCanceled)
 }
 
 type committedAdmissionAudit struct {
@@ -281,7 +281,7 @@ type committedAdmissionAudit struct {
 	first     sync.Once
 }
 
-func (a *committedAdmissionAudit) SaveJob(ctx context.Context, record JobRecord) error {
+func (a *committedAdmissionAudit) SaveJob(ctx context.Context, record strata.JobRecord) error {
 	if err := a.workerAudit.SaveJob(ctx, record); err != nil {
 		return err
 	}
@@ -298,7 +298,7 @@ func TestCanceledAdmissionPersistsItsTerminalState(t *testing.T) {
 			s, store, command := runTestService(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			audit := &committedAdmissionAudit{workerAudit: workerAudit{jobs: make(map[string]JobRecord)}, cancel: cancel, uncertain: uncertain}
+			audit := &committedAdmissionAudit{workerAudit: workerAudit{jobs: make(map[string]strata.JobRecord)}, cancel: cancel, uncertain: uncertain}
 			s.audit = audit
 			if ref, err := s.Run(ctx, command("rejected.log")); ref != nil || !errors.Is(err, context.Canceled) {
 				t.Fatalf("admission=%+v error=%v", ref, err)
@@ -309,7 +309,7 @@ func TestCanceledAdmissionPersistsItsTerminalState(t *testing.T) {
 				t.Fatalf("jobs=%v", audit.jobs)
 			}
 			for _, record := range audit.jobs {
-				if record.Job.Status != JobCanceled || record.Job.FinishedAt == nil {
+				if record.Job.Status != strata.JobCanceled || record.Job.FinishedAt == nil {
 					t.Fatalf("orphaned pending job: %+v", record)
 				}
 			}
@@ -323,7 +323,7 @@ func TestCanceledAdmissionPersistsItsTerminalState(t *testing.T) {
 }
 
 type runOutcome struct {
-	summary *Summary
+	summary *strata.Summary
 	err     error
 }
 
@@ -349,7 +349,7 @@ func receiveRun(t *testing.T, done <-chan runOutcome) runOutcome {
 
 func TestRunSerializesAndCancelsWaitingCaller(t *testing.T) {
 	s, store, command := runTestService(t)
-	audit := &workerAudit{jobs: make(map[string]JobRecord)}
+	audit := &workerAudit{jobs: make(map[string]strata.JobRecord)}
 	s.audit = audit
 	first := launchRun(s, t.Context(), command("first.log"))
 	expectWorkerStart(t, store, "first.log")

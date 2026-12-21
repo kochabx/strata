@@ -1,4 +1,4 @@
-package fs
+package ingest
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 
 	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/storage/fs"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -17,11 +18,11 @@ type ObjectUploader interface {
 
 type Pusher struct {
 	storage       ObjectUploader
-	readLimiter   *ByteLimiter
-	uploadLimiter *ByteLimiter
+	readLimiter   *fs.ByteLimiter
+	uploadLimiter *fs.ByteLimiter
 }
 
-func NewPusher(storage ObjectUploader, readLimiter, uploadLimiter *ByteLimiter) *Pusher {
+func NewPusher(storage ObjectUploader, readLimiter, uploadLimiter *fs.ByteLimiter) *Pusher {
 	return &Pusher{storage: storage, readLimiter: readLimiter, uploadLimiter: uploadLimiter}
 }
 
@@ -29,7 +30,7 @@ func (pusher *Pusher) Push(
 	ctx context.Context,
 	procFile *strata.PreparedArchive,
 ) (object strata.ArchivedObject, retErr error) {
-	src, err := preparedSource(procFile)
+	src, err := fs.PreparedSource(procFile)
 	if err != nil {
 		return object, err
 	}
@@ -37,7 +38,7 @@ func (pusher *Pusher) Push(
 	var reader io.ReadCloser
 	size := procFile.OriginalFile.Metadata.Size
 	sourceCounter := &countingReadCloser{
-		ReadCloser: io.NopCloser(NewRateLimitedReader(ctx, strata.ContextReader(ctx, src), pusher.readLimiter)),
+		ReadCloser: io.NopCloser(fs.NewRateLimitedReader(ctx, strata.ContextReader(ctx, src), pusher.readLimiter)),
 	}
 	var uploadCounter *countingReadCloser
 	defer func() {
@@ -53,7 +54,7 @@ func (pusher *Pusher) Push(
 		if procFile.CompressionLevel != nil {
 			level = *procFile.CompressionLevel
 		}
-		zstdReader, err := NewSeekableStream(ctx, srcReader, level, content.DefaultFrameSize)
+		zstdReader, err := fs.NewSeekableStream(ctx, srcReader, level, content.DefaultFrameSize)
 		if err != nil {
 			return object, err
 		}
@@ -85,7 +86,7 @@ func (pusher *Pusher) Push(
 		Size:       object.Size,
 	}
 
-	uploadCounter = &countingReadCloser{ReadCloser: io.NopCloser(NewRateLimitedReader(ctx, reader, pusher.uploadLimiter))}
+	uploadCounter = &countingReadCloser{ReadCloser: io.NopCloser(fs.NewRateLimitedReader(ctx, reader, pusher.uploadLimiter))}
 	if err := pusher.storage.Put(ctx, procFile.ObjectKey, uploadCounter, metadata); err != nil {
 		return object, err
 	}

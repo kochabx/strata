@@ -28,17 +28,24 @@ type discoveryTarget struct {
 }
 
 type EndpointDiscovery struct {
-	routes  map[string]discoveryTarget
-	cfg     DiscoveryConfig
-	dial    []grpc.DialOption
-	breaker *cooldownBreaker
+	routes map[string]discoveryTarget
+	cfg    DiscoveryConfig
+	dial   []grpc.DialOption
+	cb     *cooldownBreaker
 
 	gate    chan struct{}
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	closed  bool
 	conns   map[discoveryTarget]*grpc.ClientConn
+	misses  map[discoveryTarget]int
+	active  map[discoveryTarget]bool
 	nodes   []strata.NodeLease
 	expires time.Time
+}
+
+func (d *EndpointDiscovery) breaker() *cooldownBreaker { return d.cb }
+func (d *EndpointDiscovery) failureKey(node strata.NodeLease) string {
+	return node.AdvertiseURL
 }
 
 func NewEndpointDiscovery(cfg DiscoveryConfig) (*EndpointDiscovery, error) {
@@ -55,35 +62,81 @@ func NewEndpointDiscovery(cfg DiscoveryConfig) (*EndpointDiscovery, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &EndpointDiscovery{cfg: cfg, dial: dial, breaker: newCooldownBreaker(cfg.Client.Cooldown), gate: make(chan struct{}, 1), conns: make(map[discoveryTarget]*grpc.ClientConn)}, nil
+	return &EndpointDiscovery{
+		cfg:    cfg,
+		dial:   dial,
+		cb:     newCooldownBreaker(cfg.Client.Cooldown),
+		gate:   make(chan struct{}, 1),
+		conns:  make(map[discoveryTarget]*grpc.ClientConn),
+		misses: make(map[discoveryTarget]int),
+		active: make(map[discoveryTarget]bool),
+	}, nil
 }
 
 func (d *EndpointDiscovery) ListActiveNodes(ctx context.Context) ([]strata.NodeLease, error) {
-	select {
-	case d.gate <- struct{}{}:
-		defer func() { <-d.gate }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	d.mu.Lock()
+	d.mu.RLock()
 	if d.closed {
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return nil, net.ErrClosed
 	}
 	if time.Now().Before(d.expires) {
 		nodes := cloneLeases(d.nodes)
-		d.mu.Unlock()
+		d.mu.RUnlock()
 		return nodes, nil
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
+	select {
+	case d.gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		<-d.gate
+		return nil, net.ErrClosed
+	}
+	if time.Now().Before(d.expires) {
+		nodes := cloneLeases(d.nodes)
+		d.mu.RUnlock()
+		<-d.gate
+		return nodes, nil
+	}
+	d.mu.RUnlock()
+
+	type refreshResult struct {
+		nodes []strata.NodeLease
+		err   error
+	}
+	done := make(chan refreshResult, 1)
+	refreshTimeout := max(d.cfg.Client.NodeTimeout*2, 10*time.Second)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	go func() {
+		defer func() {
+			cancel()
+			<-d.gate
+		}()
+		nodes, err := d.refresh(refreshCtx)
+		done <- refreshResult{nodes: nodes, err: err}
+	}()
+
+	select {
+	case res := <-done:
+		return res.nodes, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (d *EndpointDiscovery) refresh(ctx context.Context) ([]strata.NodeLease, error) {
 	targets := d.targets(ctx)
 	leases := make([]strata.NodeLease, len(targets))
 	sem := make(chan struct{}, d.cfg.Client.Concurrency)
 	var wg sync.WaitGroup
 	for i, target := range targets {
-		if d.breaker.coolingDown(target.address) {
+		if d.cb.coolingDown(target.address) {
 			continue
 		}
 		select {
@@ -102,7 +155,7 @@ func (d *EndpointDiscovery) ListActiveNodes(ctx context.Context) ([]strata.NodeL
 			defer cancel()
 			info, err := pb.NewAgentServiceClient(conn).Info(nodeCtx, &pb.InfoRequest{})
 			if err != nil {
-				d.breaker.recordFailure(target.address, err, ctx, nodeCtx)
+				d.cb.recordFailure(target.address, err, ctx, nodeCtx)
 				return
 			}
 			if info.GetMachineId() == "" {
@@ -115,6 +168,13 @@ func (d *EndpointDiscovery) ListActiveNodes(ctx context.Context) ([]strata.NodeL
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	var evicted []*grpc.ClientConn
+	defer func() {
+		for _, conn := range evicted {
+			_ = conn.Close()
+		}
+	}()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -131,6 +191,7 @@ func (d *EndpointDiscovery) ListActiveNodes(ctx context.Context) ([]strata.NodeL
 			continue
 		}
 		active[targets[i]] = true
+		delete(d.misses, targets[i])
 		if _, ok := d.routes[node.MachineID]; ok {
 			continue
 		}
@@ -138,11 +199,31 @@ func (d *EndpointDiscovery) ListActiveNodes(ctx context.Context) ([]strata.NodeL
 		node.UpdatedAt = now
 		d.nodes = append(d.nodes, node)
 	}
+	inTargets := make(map[discoveryTarget]bool, len(targets))
+	for _, target := range targets {
+		inTargets[target] = true
+	}
 	for target, conn := range d.conns {
-		if !active[target] {
-			_ = conn.Close()
-			delete(d.conns, target)
+		if active[target] {
+			continue
 		}
+		if !inTargets[target] || !d.active[target] {
+			evicted = append(evicted, conn)
+			delete(d.conns, target)
+			delete(d.misses, target)
+			delete(d.active, target)
+			continue
+		}
+		d.misses[target]++
+		if d.misses[target] >= 2 {
+			evicted = append(evicted, conn)
+			delete(d.conns, target)
+			delete(d.misses, target)
+			delete(d.active, target)
+		}
+	}
+	for target := range active {
+		d.active[target] = true
 	}
 	return cloneLeases(d.nodes), nil
 }
@@ -221,8 +302,8 @@ func (d *EndpointDiscovery) Close() error {
 }
 
 func (d *EndpointDiscovery) nodeConnection(node strata.NodeLease) (*grpc.ClientConn, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	if d.closed {
 		return nil, net.ErrClosed
 	}

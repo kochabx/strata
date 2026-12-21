@@ -138,13 +138,16 @@ func (v *foldView) reset() { v.ready = false }
 
 func (v *foldView) of(line []byte) *foldView {
 	if !v.ready {
-		v.special = bytes.Contains(line, foldSpecials[0]) || bytes.Contains(line, foldSpecials[1])
 		v.lower = append(v.lower[:0], line...)
+		hasHigh := false
 		for i, b := range v.lower {
 			if 'A' <= b && b <= 'Z' {
 				v.lower[i] = b + 'a' - 'A'
+			} else if b >= utf8.RuneSelf {
+				hasHigh = true
 			}
 		}
+		v.special = hasHigh && (bytes.Contains(line, foldSpecials[0]) || bytes.Contains(line, foldSpecials[1]))
 		v.ready = true
 	}
 	return v

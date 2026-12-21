@@ -60,6 +60,9 @@ const MaxExcerptBytes = 1024
 
 // ScanFrom seeds context preceding the cursor before scanning new matches.
 func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions) (ScanResult, error) {
+	if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
+		return ScanResult{}, context.DeadlineExceeded
+	}
 	var preceding []Line
 	if start.Line > 1 && opts.Before > 0 {
 		count := min(opts.Before, 5, int(start.Line-1))
@@ -91,30 +94,25 @@ func (r *Reader) scanStreamWithContext(ctx context.Context, start Position, opts
 		return ScanResult{}, err
 	}
 	defer src.Close()
-	buffered := bufio.NewReaderSize(strata.ContextReader(ctx, src), 64<<10)
-	lead := &io.LimitedReader{R: buffered, N: start.Offset}
-	br := bufio.NewReaderSize(lead, 64<<10)
-	ring := make([]Line, count)
+	br := bufio.NewReaderSize(strata.ContextReader(ctx, src), 64<<10)
+	lead := &io.LimitedReader{R: br, N: start.Offset}
+	leadBR := bufio.NewReaderSize(lead, 4096)
+	ring := newContextRing(count)
 	number := int64(1)
 	for {
-		text, truncated, err := readLine(br)
+		raw, consumed, truncated, err := readRawLine(leadBR)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return ScanResult{}, err
 		}
-		if err == nil || text != "" || truncated {
-			ring[(number-1)%int64(count)] = Line{Number: number, Text: text, Truncated: truncated}
+		if consumed > 0 {
+			ring.push(number, raw, truncated)
 			number++
 		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
 	}
-	preceding := ring[:min(number-1, int64(count))]
-	if number-1 > int64(count) {
-		i := (number - 1) % int64(count)
-		preceding = append(ring[i:count:count], ring[:i]...)
-	}
-	return scan(ctx, buffered, start, opts, preceding)
+	return scanBuffered(ctx, br, start, opts, ring)
 }
 
 // Scan reads lines from src, which starts at position start, and returns hits.
@@ -124,6 +122,18 @@ func Scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions) 
 }
 
 func scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions, preceding []Line) (ScanResult, error) {
+	br := bufio.NewReaderSize(strata.ContextReader(ctx, src), 64<<10)
+	ring := newContextRing(min(max(opts.Before, 0), 5))
+	for _, line := range preceding {
+		ring.push(line.Number, []byte(line.Text), line.Truncated)
+	}
+	return scanBuffered(ctx, br, start, opts, ring)
+}
+
+func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts ScanOptions, ring *contextRing) (ScanResult, error) {
+	if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
+		return ScanResult{}, context.DeadlineExceeded
+	}
 	if start.Line < 1 {
 		start.Line = 1
 	}
@@ -131,7 +141,6 @@ func scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions, 
 		opts.MaxMatches = 10
 	}
 	opts.Before, opts.After = min(max(opts.Before, 0), 5), min(max(opts.After, 0), 5)
-	br := bufio.NewReaderSize(strata.ContextReader(ctx, src), 64<<10)
 	if start.Offset == 0 {
 		head, err := br.Peek(SniffBytes)
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
@@ -141,19 +150,22 @@ func scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions, 
 			return ScanResult{}, ErrBinary
 		}
 	}
-	q, redactor, source := opts.Query, opts.Redactor, opts.Source
-	shown := func(raw []byte) string { return excerpt(redactor.Output(source, decode(raw)), 0) }
-	result := ScanResult{Hits: []Hit{}}
-	ring := newContextRing(opts.Before)
-	for _, line := range preceding {
-		ring.push(line.Number, []byte(line.Text), line.Truncated)
+	q, source := opts.Query, opts.Source
+	redactor := opts.Redactor.ForSource(source)
+	var outView foldView
+	shown := func(raw []byte) string {
+		if redactor == nil {
+			return excerpt(decode(raw), 0)
+		}
+		return excerpt(redactor.apply(source, redactor.apply(source, decode(raw), false, &outView), true, &outView), 0)
 	}
+	result := ScanResult{Hits: []Hit{}}
 	var view foldView
 	var resume *Position
 	pos := start
 	for {
 		needAfter := len(result.Hits) > 0 && len(result.Hits[len(result.Hits)-1].After) < opts.After
-		if resume == nil && (opts.MaxBytes > 0 && result.Scanned >= opts.MaxBytes || !opts.Deadline.IsZero() && (pos == start || pos.Line&0xfff == 0) && time.Now().After(opts.Deadline)) {
+		if resume == nil && pos != start && (opts.MaxBytes > 0 && result.Scanned >= opts.MaxBytes || !opts.Deadline.IsZero() && pos.Line&0xfff == 0 && time.Now().After(opts.Deadline)) {
 			resume = new(pos)
 		}
 		if resume != nil && !needAfter {
@@ -175,7 +187,7 @@ func scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions, 
 
 		if resume == nil {
 			if q.admits(raw, redactor, source, &view) {
-				match, out := redactor.views(source, decode(raw), q.literal != nil)
+				match, out := redactor.views(source, decode(raw), q.literal != nil, &outView)
 				if matched := q.match(match); matched >= 0 {
 					if len(result.Hits) == opts.MaxMatches {
 						result.More = true

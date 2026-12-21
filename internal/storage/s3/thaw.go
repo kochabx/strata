@@ -22,6 +22,19 @@ type thawClient interface {
 
 var restoreExpiry = regexp.MustCompile(`expiry-date="([^"]+)"`)
 
+func parseExpiryHeader(header string) (time.Time, bool, error) {
+	match := restoreExpiry.FindStringSubmatch(header)
+	if len(match) != 2 {
+		return time.Time{}, false, nil
+	}
+	for _, layout := range []string{time.RFC1123, time.RFC1123Z} {
+		if expiry, err := time.Parse(layout, match[1]); err == nil {
+			return expiry, true, nil
+		}
+	}
+	return time.Time{}, false, fmt.Errorf("unrecognized expiry timestamp %q", match[1])
+}
+
 func readThawStatus(out *awss3.HeadObjectOutput, now time.Time) (strata.ThawStatus, error) {
 	status := strata.ThawStatus{StorageClass: string(out.StorageClass), State: strata.ThawAvailable}
 	if status.StorageClass == "" {
@@ -38,11 +51,11 @@ func readThawStatus(out *awss3.HeadObjectOutput, now time.Time) (strata.ThawStat
 	if strings.Contains(header, `ongoing-request="true"`) {
 		status.State = strata.ThawInProgress
 	} else if strings.Contains(header, `ongoing-request="false"`) {
-		if match := restoreExpiry.FindStringSubmatch(header); len(match) == 2 {
-			expiry, err := time.Parse(time.RFC1123, match[1])
-			if err != nil {
-				return status, fmt.Errorf("invalid restore expiry: %w", err)
-			}
+		expiry, ok, err := parseExpiryHeader(header)
+		if err != nil {
+			return status, fmt.Errorf("invalid restore expiry: %w", err)
+		}
+		if ok {
 			status.ExpiresAt = expiry.UTC().Format(time.RFC3339)
 			if !expiry.After(now) {
 				return status, nil
@@ -63,6 +76,9 @@ func inspectThaw(
 ) (strata.ThawStatus, *awss3.HeadObjectOutput, error) {
 	out, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 	if err != nil {
+		if isNotFoundError(err) {
+			return strata.ThawStatus{}, nil, fmt.Errorf("%w: object %q", strata.ErrNotFound, key)
+		}
 		return strata.ThawStatus{}, nil, fmt.Errorf("head object %q: %w", key, err)
 	}
 	status, err := readThawStatus(out, time.Now())

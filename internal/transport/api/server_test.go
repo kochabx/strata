@@ -140,7 +140,7 @@ func TestUnifiedAuthAndRBAC(t *testing.T) {
 	// Every /v1 route requires a token and answers with the envelope and a challenge.
 	for _, path := range []string{"/v1/files?source=api", "/v1/nodes", "/v1/status?job_id=x"} {
 		resp := do(handler, http.MethodGet, path, "", "")
-		if resp.Code != http.StatusUnauthorized || !strings.Contains(resp.Header().Get("WWW-Authenticate"), "Bearer") || !strings.Contains(resp.Body.String(), `"code":401`) {
+		if resp.Code != http.StatusUnauthorized || !strings.Contains(resp.Header().Get("WWW-Authenticate"), "Bearer") || !strings.Contains(resp.Body.String(), `"status":401`) {
 			t.Errorf("%s status=%d body=%s", path, resp.Code, resp.Body)
 		}
 	}
@@ -155,7 +155,7 @@ func TestUnifiedAuthAndRBAC(t *testing.T) {
 		"/v1/files?source=secret":              http.StatusForbidden,
 		"/v1/files?source=api":                 http.StatusOK,
 		"/v1/files/read?source=api&name=a.log": http.StatusOK,
-		"/v1/files/read?archive_id=9":          http.StatusForbidden,
+		"/v1/files/read?archive_id=9":          http.StatusNotFound,
 	} {
 		if resp := do(handler, http.MethodGet, path, "Bearer "+apiToken, ""); resp.Code != want {
 			t.Errorf("%s status=%d, want %d: %s", path, resp.Code, want, resp.Body)
@@ -188,10 +188,10 @@ func TestFileEndpoints(t *testing.T) {
 		t.Fatalf("request=%+v", req)
 	}
 	var envelope struct {
-		Code int                `json:"code"`
+		Code string             `json:"code"`
 		Data query.SearchResult `json:"data"`
 	}
-	if err := json.Unmarshal(resp.Body.Bytes(), &envelope); err != nil || envelope.Code != 200 || envelope.Data.NextCursor != "n" || envelope.Data.Files[0].Matches[0].Line != 4 {
+	if err := json.Unmarshal(resp.Body.Bytes(), &envelope); err != nil || envelope.Code != "OK" || envelope.Data.NextCursor != "n" || envelope.Data.Files[0].Matches[0].Line != 4 {
 		t.Fatalf("envelope=%+v err=%v", envelope, err)
 	}
 	// Filters match the CLI: filename pattern and fingerprint pass through.

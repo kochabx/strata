@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
@@ -70,4 +71,14 @@ func decodeCursor(value string) (cursor, error) {
 
 func localKey(f strata.FileInfo) string {
 	return strata.LocalFileCursor(f.MachineID, strata.LocalFileCursor(f.Source, f.Name))
+}
+
+func compareNodeFiles(a, b strata.FileInfo) int {
+	return cmp.Or(cmp.Compare(a.MachineID, b.MachineID), cmp.Compare(a.Source, b.Source), cmp.Compare(a.Name, b.Name))
+}
+
+func compareLocalCursor(f strata.FileInfo, after string) int {
+	machine, rest, _ := strata.CutFileCursor(after)
+	source, name, _ := strata.CutFileCursor(rest)
+	return cmp.Or(cmp.Compare(f.MachineID, machine), cmp.Compare(f.Source, source), cmp.Compare(f.Name, name))
 }

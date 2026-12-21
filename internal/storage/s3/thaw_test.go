@@ -252,8 +252,8 @@ func TestColdStorageGetProvidesThawHint(t *testing.T) {
 		},
 	})
 	store := &Store{client: client, bucket: "bucket"}
-	if err := store.Get(context.Background(), "cold", io.Discard); !errors.Is(err, strata.ErrObjectArchived) || !strings.Contains(err.Error(), "strata storage thaw") {
-		t.Fatalf("missing thaw hint: %v", err)
+	if err := store.Get(context.Background(), "cold", io.Discard); !errors.Is(err, strata.ErrObjectArchived) {
+		t.Fatalf("expected ErrObjectArchived, got: %v", err)
 	}
 }
 

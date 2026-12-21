@@ -98,7 +98,7 @@ func TestByteSize(t *testing.T) {
 	}
 
 	path := writeConfig(t, baseConfig+"query:\n  scanChunkBytes: 64MiB\n  cache:\n    maxBytes: 1073741824\narchive:\n  limits:\n    readBytesPerSecond: 10MB\n")
-	t.Setenv("RESTORE_MINFREEBYTES", "2GiB")
+	t.Setenv("STRATA_RESTORE_MINFREEBYTES", "2GiB")
 	cfg, err := Load(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)

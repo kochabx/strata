@@ -88,7 +88,7 @@ func TestFileToolsWithRealOnlineLogs(t *testing.T) {
 	if value, ok := wire["cursor"]; !ok || value != nil || search.Coverage != coverageComplete {
 		t.Fatalf("unexpected final search page: %v", wire)
 	}
-	if len(search.Matches) != 1 || search.Matches[0].File != name {
+	if len(search.Files) != 1 || len(search.Files[0].Matches) != 1 || search.Files[0].Name != name || search.Files[0].Matches[0].Line == 0 {
 		t.Fatalf("unexpected search: %+v", search)
 	}
 }

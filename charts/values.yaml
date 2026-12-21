@@ -28,7 +28,6 @@ agent:
       name: strata
       sslMode: require
       timezone: Asia/Shanghai
-      logLevel: silent
     storage:
       s3:
         region: us-east-1
@@ -139,7 +138,6 @@ server:
       name: strata
       sslMode: require
       timezone: Asia/Shanghai
-      logLevel: silent
     storage:
       s3:
         region: us-east-1

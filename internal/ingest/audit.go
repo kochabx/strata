@@ -13,18 +13,6 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-type AuditStore interface {
-	SaveJob(context.Context, JobRecord) error
-	LoadJob(context.Context, string) (*JobRecord, error)
-	ListJobs(context.Context, string, int) ([]JobRecord, error)
-	CreateReclaim(context.Context, *ReclaimRecord) error
-	FinishReclaim(context.Context, *ReclaimRecord) error
-	ListReclaim(context.Context, string, bool, int) ([]ReclaimRecord, error)
-	LoadReclaim(context.Context, string) (*ReclaimRecord, error)
-	ClaimReclaim(context.Context, string, string) (*ReclaimRecord, error)
-	PruneAudit(context.Context, time.Time) error
-}
-
 type Option func(*Service)
 
 // WithDiskUsage injects the reader used to recheck disk pressure before reclaim.
@@ -39,8 +27,8 @@ func WithAudit(store AuditStore, machineID string) Option {
 	}
 }
 
-func jobFromSnapshot(snapshot jobSnapshot[archiveProgress]) *Job {
-	return &Job{
+func jobFromSnapshot(snapshot jobSnapshot) *strata.Job {
+	return &strata.Job{
 		Status:     snapshot.Status,
 		CreatedAt:  snapshot.CreatedAt,
 		StartedAt:  snapshot.StartedAt,
@@ -73,7 +61,7 @@ func (s *Service) persistJob(ctx context.Context, id string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return s.audit.SaveJob(ctx, JobRecord{
+	return s.audit.SaveJob(ctx, strata.JobRecord{
 		ID:        id,
 		MachineID: s.machineID,
 		UpdatedAt: snapshot.CapturedAt,
@@ -83,12 +71,12 @@ func (s *Service) persistJob(ctx context.Context, id string) error {
 
 // quietScheduledRun is a scheduled or disk-pressure run that has uploaded and
 // reclaimed nothing and has seen no error. Manual runs are always audited.
-func quietScheduledRun(snapshot jobSnapshot[archiveProgress]) bool {
+func quietScheduledRun(snapshot jobSnapshot) bool {
 	progress := snapshot.Progress
 	if progress.Mode != strata.ArchiveModeScheduled && progress.Mode != strata.ArchiveModeDiskPressure {
 		return false
 	}
-	if snapshot.Status == JobFailed || snapshot.Status == JobCanceled || snapshot.Error != "" {
+	if snapshot.Status == strata.JobFailed || snapshot.Status == strata.JobCanceled || snapshot.Error != "" {
 		return false
 	}
 	stats, reclaim := progress.Stats, progress.Stats.Reclaim
@@ -114,7 +102,7 @@ func (s *Service) reclaimArchived(ctx context.Context, taskID string, file *stra
 	if s.audit == nil {
 		return s.processor.RemoveSource(ctx, file)
 	}
-	record := &ReclaimRecord{
+	record := &strata.ReclaimRecord{
 		ID:          uuid.NewV7().String(),
 		TaskID:      taskID,
 		MachineID:   file.Entry.MachineID,
@@ -140,19 +128,21 @@ func (s *Service) reclaimArchived(ctx context.Context, taskID string, file *stra
 	return result
 }
 
-func (s *Service) finishReclaim(ctx context.Context, record *ReclaimRecord, result strata.ReclaimResult) error {
+func (s *Service) finishReclaim(ctx context.Context, record *strata.ReclaimRecord, result strata.ReclaimResult) error {
 	record.Outcome, record.Reason, record.Error = result.Outcome, result.Reason, ""
 	if result.Err != nil {
 		record.Error = result.Err.Error()
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	joined, stopJoin := s.cleanupContext(ctx)
+	defer stopJoin()
+	ctx, cancel := context.WithTimeout(joined, 10*time.Second)
 	defer cancel()
 	return s.audit.FinishReclaim(ctx, record)
 }
 
 // RetryReclaim never trusts an old local path alone: current rules, producer,
 // committed reference, remote existence and the sampled snapshot must all match.
-func (s *Service) RetryReclaim(ctx context.Context, id string) (*ReclaimRecord, error) {
+func (s *Service) RetryReclaim(ctx context.Context, id string) (*strata.ReclaimRecord, error) {
 	if s.audit == nil {
 		return nil, fmt.Errorf("reclaim audit is unavailable")
 	}
@@ -160,18 +150,34 @@ func (s *Service) RetryReclaim(ctx context.Context, id string) (*ReclaimRecord, 
 	if err != nil {
 		return nil, err
 	}
-	result := s.retryReclaim(ctx, record)
+	workCtx, cancel := context.WithCancelCause(ctx)
+	var done <-chan struct{}
+	if renewer, ok := s.audit.(ReclaimLeaseRenewer); ok {
+		done = keepLease(workCtx, cancel, strata.ArchiveLeaseRenewInterval, func(renewCtx context.Context) error {
+			return renewer.RenewReclaim(renewCtx, record.ID, record.LeaseToken)
+		})
+	} else {
+		ch := make(chan struct{})
+		close(ch)
+		done = ch
+	}
+	result := s.retryReclaim(workCtx, record)
+	cancel(nil)
+	<-done
 	err = s.finishReclaim(ctx, record, result)
 	return record, errors.Join(err, result.Err)
 }
 
-func (s *Service) retryReclaim(ctx context.Context, r *ReclaimRecord) strata.ReclaimResult {
+func (s *Service) retryReclaim(ctx context.Context, r *strata.ReclaimRecord) strata.ReclaimResult {
 	changed := func(err error) strata.ReclaimResult {
 		return strata.ReclaimResult{Outcome: strata.ReclaimChanged, Reason: strata.ReclaimSourceChanged, Err: err}
 	}
 	source := s.planner.sourceByName(r.SourceName)
 	if source == nil || !source.Policy.DeleteSource {
 		return strata.ReclaimResult{Outcome: strata.ReclaimRetained, Reason: strata.ReclaimPolicyDisabled}
+	}
+	if info, err := os.Stat(r.Path); err == nil && info.IsDir() {
+		return changed(strata.ErrFileChanged)
 	}
 	// Discover resolves containment, symlinks and regular-file restrictions.
 	stream, err := s.planner.Discover(ctx, &Command{
@@ -284,7 +290,7 @@ func (s *Service) auditExcluded(
 	if s.audit == nil || !retry {
 		return
 	}
-	record := &ReclaimRecord{
+	record := &strata.ReclaimRecord{
 		ID:         uuid.NewV7().String(),
 		TaskID:     taskID,
 		MachineID:  file.MachineID,
@@ -293,7 +299,9 @@ func (s *Service) auditExcluded(
 		Path:       file.SourcePath,
 		Phase:      strata.ReclaimPhaseExcluded,
 	}
-	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	joined, stopJoin := s.cleanupContext(ctx)
+	defer stopJoin()
+	auditCtx, cancel := context.WithTimeout(joined, 10*time.Second)
 	defer cancel()
 	err := s.audit.CreateReclaim(auditCtx, record)
 	if err == nil {

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/kochabx/kit/fault"
 	"github.com/kochabx/strata/internal/input"
 	"github.com/kochabx/strata/internal/query"
@@ -38,39 +37,46 @@ func NewFileHandler(files FileReader) *FileHandler {
 	return &FileHandler{files: files}
 }
 
-func (h *FileHandler) RegisterRoutes(router gin.IRoutes) {
+func (h *FileHandler) RegisterRoutes(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
 	if h == nil {
 		return
 	}
-	router.GET(FilesPath, h.List)
-	router.POST(SearchPath, h.Search)
-	router.GET(ReadPath, h.Read)
-	router.GET(NodesPath, h.Nodes)
-	router.GET(StatusPath, h.Status)
+	handle := func(pattern string, fn http.HandlerFunc) {
+		if wrap != nil {
+			mux.Handle(pattern, wrap(fn))
+		} else {
+			mux.HandleFunc(pattern, fn)
+		}
+	}
+	handle("GET "+FilesPath, h.List)
+	handle("POST "+SearchPath, h.Search)
+	handle("GET "+ReadPath, h.Read)
+	handle("GET "+NodesPath, h.Nodes)
+	handle("GET "+StatusPath, h.Status)
 }
 
-func (h *FileHandler) List(c *gin.Context) {
-	filter, err := filterFromQuery(c.Request)
+func (h *FileHandler) List(w http.ResponseWriter, r *http.Request) {
+	filter, err := filterFromQuery(r)
 	if err != nil {
-		writeFault(c.Writer, fault.BadRequest(err.Error()))
+		writeFault(w, r, fault.BadRequest(err.Error()))
 		return
 	}
-	scope, err := strata.ParseScope(c.Query("scope"))
+	scope, err := strata.ParseScope(r.URL.Query().Get("scope"))
 	if err != nil {
-		writeDetailed(c.Writer, err)
+		writeDetailed(w, r, err)
 		return
 	}
-	if err := strata.PrincipalFrom(c.Request.Context()).CheckSource(filter.SourceName); err != nil {
-		writeError(c.Writer, err)
+	if err := strata.PrincipalFrom(r.Context()).CheckSource(filter.SourceName); err != nil {
+		writeError(w, r, err)
 		return
 	}
 	req := query.FilesRequest{Scope: scope, Filter: filter.Filter, Limit: filter.Limit, Cursor: filter.Cursor}
-	result, err := h.files.Files(c.Request.Context(), req)
+	result, err := h.files.Files(r.Context(), req)
 	if err != nil {
-		writeRequestError(c, err)
+		writeRequestError(w, r, err)
 		return
 	}
-	writeOK(c.Writer, result)
+	writeOK(w, result)
 }
 
 // SearchBody is the POST /v1/files/search request.
@@ -123,31 +129,31 @@ func (b SearchBody) request() (query.SearchRequest, error) {
 	}, nil
 }
 
-func (h *FileHandler) Search(c *gin.Context) {
+func (h *FileHandler) Search(w http.ResponseWriter, r *http.Request) {
 	var body SearchBody
-	if err := json.UnmarshalRead(http.MaxBytesReader(c.Writer, c.Request.Body, maxSearchBody), &body); err != nil {
-		writeFault(c.Writer, fault.BadRequest("invalid search body").WithCause(err))
+	if err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, maxSearchBody), &body); err != nil {
+		writeFault(w, r, fault.BadRequest("invalid search body").WithCause(err))
 		return
 	}
 	req, err := body.request()
 	if err != nil {
-		writeDetailed(c.Writer, err)
+		writeDetailed(w, r, err)
 		return
 	}
-	if err := strata.PrincipalFrom(c.Request.Context()).CheckSource(req.Filter.SourceName); err != nil {
-		writeError(c.Writer, err)
+	if err := strata.PrincipalFrom(r.Context()).CheckSource(req.Filter.SourceName); err != nil {
+		writeError(w, r, err)
 		return
 	}
-	result, err := h.files.Search(c.Request.Context(), req)
+	result, err := h.files.Search(r.Context(), req)
 	if err != nil {
-		writeRequestError(c, err)
+		writeRequestError(w, r, err)
 		return
 	}
-	writeOK(c.Writer, result)
+	writeOK(w, result)
 }
 
-func intParam(c *gin.Context, key string) (int64, error) {
-	value := strings.TrimSpace(c.Query(key))
+func intParam(r *http.Request, key string) (int64, error) {
+	value := strings.TrimSpace(r.URL.Query().Get(key))
 	if value == "" {
 		return 0, nil
 	}
@@ -158,18 +164,19 @@ func intParam(c *gin.Context, key string) (int64, error) {
 	return n, nil
 }
 
-func (h *FileHandler) Read(c *gin.Context) {
+func (h *FileHandler) Read(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
 	req := query.ReadRequest{
-		Location:  strata.Location(c.Query("location")),
-		MachineID: c.Query("machine_id"),
-		Source:    c.Query("source"),
-		Name:      c.Query("name"),
+		Location:  strata.Location(q.Get("location")),
+		MachineID: q.Get("machine_id"),
+		Source:    q.Get("source"),
+		Name:      q.Get("name"),
 	}
 	var values [4]int64
 	for i, key := range []string{"archive_id", "from", "count", "tail"} {
-		n, err := intParam(c, key)
+		n, err := intParam(r, key)
 		if err != nil {
-			writeDetailed(c.Writer, err)
+			writeDetailed(w, r, err)
 			return
 		}
 		values[i] = n
@@ -178,26 +185,25 @@ func (h *FileHandler) Read(c *gin.Context) {
 	switch req.Location {
 	case "", strata.LocationLocal, strata.LocationArchived:
 	default:
-		writeFault(c.Writer, fault.BadRequest("location must be local or archived"))
+		writeFault(w, r, fault.BadRequest("location must be local or archived"))
 		return
 	}
-	principal := strata.PrincipalFrom(c.Request.Context())
+	principal := strata.PrincipalFrom(r.Context())
 	if req.ArchiveID == 0 {
 		if err := principal.CheckSource(req.Source); err != nil {
-			writeError(c.Writer, err)
+			writeError(w, r, err)
 			return
 		}
 	}
-	result, err := h.files.Read(c.Request.Context(), req)
-	if err == nil {
-		// Reads by archive ID learn the source only from the record.
-		err = principal.CheckSource(result.File.Source)
+	result, err := h.files.Read(r.Context(), req)
+	if err == nil && principal.CheckSource(result.File.Source) != nil {
+		err = fmt.Errorf("%w: archive %d", strata.ErrNotFound, req.ArchiveID)
 	}
 	if err != nil {
-		writeRequestError(c, err)
+		writeRequestError(w, r, err)
 		return
 	}
-	writeOK(c.Writer, result)
+	writeOK(w, result)
 }
 
 // NodeResponse is one live agent.
@@ -206,13 +212,13 @@ type NodeResponse struct {
 	LeaseRemainingSeconds int64 `json:"lease_remaining_seconds"`
 }
 
-func (h *FileHandler) Nodes(c *gin.Context) {
-	nodes, err := h.files.ListNodes(c.Request.Context())
+func (h *FileHandler) Nodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := h.files.ListNodes(r.Context())
 	if err != nil {
-		writeRequestError(c, err)
+		writeRequestError(w, r, err)
 		return
 	}
-	principal := strata.PrincipalFrom(c.Request.Context())
+	principal := strata.PrincipalFrom(r.Context())
 	out := make([]NodeResponse, 0, len(nodes))
 	for _, node := range nodes {
 		node.Sources = principal.Sources(node.Sources)
@@ -225,37 +231,37 @@ func (h *FileHandler) Nodes(c *gin.Context) {
 		}
 		out = append(out, NodeResponse{NodeLease: node, LeaseRemainingSeconds: remaining})
 	}
-	writeOK(c.Writer, out)
+	writeOK(w, out)
 }
 
-func (h *FileHandler) Status(c *gin.Context) {
-	id, err := intParam(c, "archive_id")
+func (h *FileHandler) Status(w http.ResponseWriter, r *http.Request) {
+	id, err := intParam(r, "archive_id")
 	if err != nil {
-		writeDetailed(c.Writer, err)
+		writeDetailed(w, r, err)
 		return
 	}
-	jobID := c.Query("job_id")
-	principal := strata.PrincipalFrom(c.Request.Context())
+	jobID := r.URL.Query().Get("job_id")
+	principal := strata.PrincipalFrom(r.Context())
 	if jobID != "" && principal != nil && len(principal.AllowedSources) > 0 {
-		writeDetailed(c.Writer, fmt.Errorf("%w: job status requires unrestricted source access", strata.ErrForbidden))
+		writeError(w, r, strata.ErrForbidden)
 		return
 	}
-	result, err := h.files.CheckStatus(c.Request.Context(), query.StatusRequest{JobID: jobID, ArchiveID: id})
-	if err == nil && result.Archive != nil {
-		err = strata.PrincipalFrom(c.Request.Context()).CheckSource(result.Archive.File.Source)
+	result, err := h.files.CheckStatus(r.Context(), query.StatusRequest{JobID: jobID, ArchiveID: id})
+	if err == nil && result.Archive != nil && principal.CheckSource(result.Archive.File.Source) != nil {
+		err = fmt.Errorf("%w: archive %d", strata.ErrNotFound, id)
 	}
 	if err != nil {
-		writeRequestError(c, err)
+		writeRequestError(w, r, err)
 		return
 	}
-	writeOK(c.Writer, result)
+	writeOK(w, result)
 }
 
-func writeRequestError(c *gin.Context, err error) {
-	if ctxErr := c.Request.Context().Err(); ctxErr != nil {
+func writeRequestError(w http.ResponseWriter, r *http.Request, err error) {
+	if ctxErr := r.Context().Err(); ctxErr != nil {
 		err = ctxErr
 	}
-	writeDetailed(c.Writer, err)
+	writeDetailed(w, r, err)
 }
 
 func filterFromQuery(r *http.Request) (strata.Query, error) {

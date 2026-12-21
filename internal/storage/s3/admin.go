@@ -29,9 +29,20 @@ func NewAdmin(ctx context.Context, cfg Config) (*Admin, error) {
 	if cfg.ExpirationDays < 0 {
 		return nil, fmt.Errorf("expirationDays must be non-negative")
 	}
-	client, err := newClient(ctx, cfg)
+	client, err := NewClient(ctx, cfg)
 	if err != nil {
 		return nil, err
+	}
+	return NewAdminFromClient(client, cfg)
+}
+
+// NewAdminFromClient constructs an Admin reusing an existing S3 client.
+func NewAdminFromClient(client *awss3.Client, cfg Config) (*Admin, error) {
+	if cfg.ExpirationDays < 0 {
+		return nil, fmt.Errorf("expirationDays must be non-negative")
+	}
+	if client == nil {
+		return nil, fmt.Errorf("S3 client is nil")
 	}
 	return &Admin{
 		config: cfg,
@@ -53,13 +64,24 @@ func (m *Admin) Status(ctx context.Context) (*StorageStatus, error) {
 		return nil, err
 	}
 	plan := planLifecycle(m.config.Bucket, m.config.ExpirationDays, existing)
-	state := map[string]string{
-		"create":    "missing",
-		"update":    "drifted",
-		"unchanged": "in-sync",
-		"unmanaged": "unmanaged",
-	}[plan.Action]
-	return &StorageStatus{m.config.Bucket, m.config.Region, m.config.ExpirationDays, state, existing.Rules}, nil
+	var state string
+	switch plan.Action {
+	case "create":
+		state = "missing"
+	case "update":
+		state = "drifted"
+	case "unchanged":
+		state = "in-sync"
+	case "unmanaged":
+		state = "unmanaged"
+	}
+	return &StorageStatus{
+		Bucket:         m.config.Bucket,
+		Region:         m.config.Region,
+		ExpirationDays: m.config.ExpirationDays,
+		LifecycleState: state,
+		Rules:          existing.Rules,
+	}, nil
 }
 
 func (m *Admin) Apply(ctx context.Context, dryRun bool) (*LifecyclePlan, error) {

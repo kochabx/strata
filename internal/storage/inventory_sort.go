@@ -1,11 +1,10 @@
-package restore
+package storage
 
 import (
 	"bufio"
 	"container/heap"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -13,14 +12,20 @@ import (
 	"slices"
 )
 
-// External merge sort bounds both memory (2048 keys) and open files (16 runs).
-// JSON encoding preserves keys containing whitespace or newlines.
+// External merge sort bounds both memory (4 MiB / 65536 keys) and open files
+// (16 runs). Binary length-prefixed encoding preserves arbitrary key bytes.
+const (
+	maxSortChunkBytes = 4 << 20
+	maxSortChunkKeys  = 65536
+)
+
 type inventorySorter struct {
-	dir      string
-	chunk    []string
-	runs     []string
-	sequence int
-	budget   *inventoryBudget
+	dir        string
+	chunk      []string
+	chunkBytes int64
+	runs       []string
+	sequence   int
+	budget     *inventoryBudget
 }
 
 func newInventorySorter(dir string) *inventorySorter { return &inventorySorter{dir: dir} }
@@ -30,7 +35,8 @@ func (s *inventorySorter) add(key string) error {
 		return fmt.Errorf("inventory contains an empty object key")
 	}
 	s.chunk = append(s.chunk, key)
-	if len(s.chunk) >= 2048 {
+	s.chunkBytes += int64(len(key)) + 4
+	if s.chunkBytes >= maxSortChunkBytes || len(s.chunk) >= maxSortChunkKeys {
 		return s.flush()
 	}
 	return nil
@@ -38,7 +44,16 @@ func (s *inventorySorter) add(key string) error {
 
 func (s *inventorySorter) nextPath() string {
 	s.sequence++
-	return filepath.Join(s.dir, fmt.Sprintf("%d.jsonl", s.sequence))
+	return filepath.Join(s.dir, fmt.Sprintf("%d.bin", s.sequence))
+}
+
+func writeBinaryKey(w *bufio.Writer, lenBuf *[4]byte, key string) error {
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(key)))
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return err
+	}
+	_, err := w.WriteString(key)
+	return err
 }
 
 func (s *inventorySorter) flush() error {
@@ -51,14 +66,14 @@ func (s *inventorySorter) flush() error {
 	if err != nil {
 		return err
 	}
-	w := bufio.NewWriter(inventoryWriter{f, s.budget})
-	encoder := jsontext.NewEncoder(w)
+	w := bufio.NewWriter(&inventoryWriter{file: f, budget: s.budget})
+	var lenBuf [4]byte
 	var previous string
 	for _, key := range s.chunk {
 		if key == previous {
 			continue
 		}
-		if err = json.MarshalEncode(encoder, key); err != nil {
+		if err = writeBinaryKey(w, &lenBuf, key); err != nil {
 			break
 		}
 		previous = key
@@ -75,12 +90,15 @@ func (s *inventorySorter) flush() error {
 	}
 	s.runs = append(s.runs, path)
 	s.chunk = nil
+	s.chunkBytes = 0
 	return nil
 }
 
 type sortedKeys struct {
-	file    *os.File
-	decoder *jsontext.Decoder
+	file   *os.File
+	reader *bufio.Reader
+	lenBuf [4]byte
+	buf    []byte
 }
 
 func openSortedKeys(path string) (*sortedKeys, error) {
@@ -88,13 +106,26 @@ func openSortedKeys(path string) (*sortedKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sortedKeys{f, jsontext.NewDecoder(bufio.NewReader(f))}, nil
+	return &sortedKeys{file: f, reader: bufio.NewReader(f)}, nil
 }
 
 func (s *sortedKeys) next() (string, error) {
-	var key string
-	err := json.UnmarshalDecode(s.decoder, &key)
-	return key, err
+	if _, err := io.ReadFull(s.reader, s.lenBuf[:]); err != nil {
+		return "", err
+	}
+	n := int(binary.LittleEndian.Uint32(s.lenBuf[:]))
+	if cap(s.buf) < n {
+		s.buf = make([]byte, n)
+	} else {
+		s.buf = s.buf[:n]
+	}
+	if _, err := io.ReadFull(s.reader, s.buf); err != nil {
+		if err == io.EOF {
+			return "", io.ErrUnexpectedEOF
+		}
+		return "", err
+	}
+	return string(s.buf), nil
 }
 
 type mergeKey struct {
@@ -104,14 +135,10 @@ type mergeKey struct {
 
 type keyHeap []mergeKey
 
-func (h keyHeap) Len() int { return len(h) }
-
+func (h keyHeap) Len() int           { return len(h) }
 func (h keyHeap) Less(i, j int) bool { return h[i].key < h[j].key }
-
-func (h keyHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-
-func (h *keyHeap) Push(v any) { *h = append(*h, v.(mergeKey)) }
-
+func (h keyHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *keyHeap) Push(v any)        { *h = append(*h, v.(mergeKey)) }
 func (h *keyHeap) Pop() any {
 	old := *h
 	n := len(old)
@@ -145,8 +172,8 @@ func mergeInventory(ctx context.Context, paths []string, target string, budget *
 	if err != nil {
 		return err
 	}
-	w := bufio.NewWriter(inventoryWriter{out, budget})
-	encoder := jsontext.NewEncoder(w)
+	w := bufio.NewWriter(&inventoryWriter{file: out, budget: budget})
+	var lenBuf [4]byte
 	var previous string
 	for h.Len() > 0 {
 		if err = ctx.Err(); err != nil {
@@ -154,7 +181,7 @@ func mergeInventory(ctx context.Context, paths []string, target string, budget *
 		}
 		item := heap.Pop(h).(mergeKey)
 		if item.key != previous {
-			if err = json.MarshalEncode(encoder, item.key); err != nil {
+			if err = writeBinaryKey(w, &lenBuf, item.key); err != nil {
 				break
 			}
 			previous = item.key
@@ -189,34 +216,36 @@ func (s *inventorySorter) finish(ctx context.Context) (*sortedKeys, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = f.Close(); err != nil {
+		if err := f.Close(); err != nil {
 			return nil, err
 		}
-		s.runs = []string{path}
+		return openSortedKeys(path)
 	}
+	const maxOpenRuns = 16
 	for len(s.runs) > 1 {
-		next := []string{}
-		for start := 0; start < len(s.runs); start += 16 {
-			group := s.runs[start:min(start+16, len(s.runs))]
-			path := s.nextPath()
-			if err := mergeInventory(ctx, group, path, s.budget); err != nil {
+		nextRuns := make([]string, 0, (len(s.runs)+maxOpenRuns-1)/maxOpenRuns)
+		for i := 0; i < len(s.runs); i += maxOpenRuns {
+			batch := s.runs[i:min(i+maxOpenRuns, len(s.runs))]
+			if len(batch) == 1 {
+				nextRuns = append(nextRuns, batch[0])
+				continue
+			}
+			target := s.nextPath()
+			if err := mergeInventory(ctx, batch, target, s.budget); err != nil {
 				return nil, err
 			}
-			for _, old := range group {
-				if err := s.remove(old); err != nil {
+			for _, run := range batch {
+				if s.budget != nil {
+					if err := s.budget.remove(run); err != nil {
+						return nil, err
+					}
+				} else if err := os.Remove(run); err != nil {
 					return nil, err
 				}
 			}
-			next = append(next, path)
+			nextRuns = append(nextRuns, target)
 		}
-		s.runs = next
+		s.runs = nextRuns
 	}
 	return openSortedKeys(s.runs[0])
-}
-
-func (s *inventorySorter) remove(path string) error {
-	if s.budget != nil {
-		return s.budget.remove(path)
-	}
-	return os.Remove(path)
 }

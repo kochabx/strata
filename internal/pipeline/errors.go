@@ -3,12 +3,11 @@ package pipeline
 import (
 	"fmt"
 	"sync"
-	"sync/atomic"
 )
 
 type Errors struct {
-	count atomic.Int64
 	mu    sync.Mutex
+	count int64
 	first error
 }
 
@@ -16,23 +15,23 @@ func (e *Errors) Add(err error) {
 	if err == nil {
 		return
 	}
-	e.count.Add(1)
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.count++
 	if e.first == nil {
 		e.first = err
 	}
+	e.mu.Unlock()
 }
 
 func (e *Errors) Err() error {
-	count := e.count.Load()
+	e.mu.Lock()
+	count, first := e.count, e.first
+	e.mu.Unlock()
 	if count == 0 {
 		return nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.first == nil {
+	if first == nil {
 		return fmt.Errorf("pipeline failed with %d error(s)", count)
 	}
-	return fmt.Errorf("pipeline failed with %d error(s): %w", count, e.first)
+	return fmt.Errorf("pipeline failed with %d error(s): %w", count, first)
 }

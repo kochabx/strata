@@ -4,10 +4,38 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/kochabx/strata/internal/pipeline"
 	"github.com/kochabx/strata/internal/strata"
+)
+
+// ArchiveHistoryReader visits committed records grouped by source and name,
+// ordered by birth time and ID within each group across producer machines.
+type ArchiveHistoryReader interface {
+	Walk(context.Context, strata.Filter, func(*strata.File) error) error
+}
+
+// ArchiveRestoreReader returns selected latest versions directly from storage.
+type ArchiveRestoreReader interface {
+	ArchiveHistoryReader
+	WalkLatest(context.Context, strata.Filter, func(*strata.File) error) error
+}
+
+type ObjectReader interface {
+	Get(context.Context, string, io.Writer) error
+}
+
+// DiskSpace reads available bytes on an already-open output file's filesystem.
+type DiskSpace func(*os.File) (uint64, error)
+
+type Mode = strata.RestoreMode
+
+const (
+	ModeLatest Mode = strata.RestoreModeLatest
+	ModeMerge  Mode = strata.RestoreModeMerge
 )
 
 type Service struct {
@@ -16,13 +44,6 @@ type Service struct {
 	storage ObjectReader
 	tasks   *pipeline.TaskGroup
 }
-
-type Mode string
-
-const (
-	ModeLatest Mode = "latest"
-	ModeMerge  Mode = "merge"
-)
 
 type Command struct {
 	Criteria   strata.Filter
@@ -166,6 +187,18 @@ func (s *Service) restore(
 		return errors.Join(cause, errs.Err())
 	}
 	return errs.Err()
+}
+
+func (s *Service) walkEntries(
+	ctx context.Context,
+	criteria strata.Filter,
+	mode Mode,
+	visit func(*strata.File) error,
+) error {
+	if mode == ModeLatest {
+		return s.repo.WalkLatest(ctx, criteria, visit)
+	}
+	return s.repo.Walk(ctx, criteria, visit)
 }
 
 func (s *Service) Close() {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,30 +48,61 @@ func (h *HotFile) Close() error { return h.file.Close() }
 // rejects ".." and symlinks that escape the source directory.
 type HotFiles struct {
 	sources      map[string]strata.SourceConfig
+	sourceNames  []string
 	limiter      *ByteLimiter
 	indexes      map[string]*hotIndex
 	now          func() time.Time
 	newDiskIndex func() (*hotDiskIndex, error)
+	baseCtx      context.Context
+	baseCancel   context.CancelFunc
 }
 
 // NewHotFiles serves the given sources; readBytesPerSecond 0 disables limiting.
 func NewHotFiles(sources []strata.SourceConfig, readBytesPerSecond int64) *HotFiles {
 	byName := make(map[string]strata.SourceConfig, len(sources))
+	names := make([]string, 0, len(sources))
 	indexes := make(map[string]*hotIndex, len(sources))
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	h := &HotFiles{
+		sources:      byName,
+		limiter:      NewByteLimiter(readBytesPerSecond),
+		indexes:      indexes,
+		now:          time.Now,
+		newDiskIndex: newHotDiskIndex,
+		baseCtx:      baseCtx,
+		baseCancel:   baseCancel,
+	}
 	for _, source := range sources {
 		byName[source.Name] = source
-		indexes[source.Name] = &hotIndex{}
+		names = append(names, source.Name)
+		indexes[source.Name] = &hotIndex{now: h.now}
 	}
-	return &HotFiles{sources: byName, limiter: NewByteLimiter(readBytesPerSecond), indexes: indexes, now: time.Now, newDiskIndex: newHotDiskIndex}
+	slices.Sort(names)
+	h.sourceNames = names
+	return h
 }
 
-// Sources lists served source names.
-func (h *HotFiles) Sources() []string {
-	names := make([]string, 0, len(h.sources))
-	for name := range h.sources {
-		names = append(names, name)
+// Close cancels background snapshot builds and releases any retained disk-index
+// timers and temporary file descriptors.
+func (h *HotFiles) Close() error {
+	if h == nil {
+		return nil
 	}
-	return names
+	if h.baseCancel != nil {
+		h.baseCancel()
+	}
+	var errs []error
+	for _, name := range h.sourceNames {
+		if idx := h.indexes[name]; idx != nil {
+			errs = append(errs, idx.close())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Sources lists served source names in sorted order.
+func (h *HotFiles) Sources() []string {
+	return slices.Clone(h.sourceNames)
 }
 
 // openRoot returns the sandbox root and, for single-file sources, the file name.
@@ -91,8 +123,8 @@ func (h *HotFiles) openRoot(source string) (*os.Root, string, error) {
 	return root, filepath.Base(config.Path), err
 }
 
-// List iterates regular files and optionally reports the version of each
-// source snapshot before yielding its files.
+// List iterates regular files in sorted source order and optionally reports the
+// version of each source snapshot before yielding its files.
 func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest, snapshot func(source, version string)) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		if req.Snapshot != "" {
@@ -102,15 +134,32 @@ func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest, snaps
 				return
 			}
 		}
-		for name := range h.sources {
+		remaining := req.Limit
+		for _, name := range h.sourceNames {
 			if req.Source != "" && name != req.Source {
 				continue
 			}
+			sourceReq := req
+			if req.Limit > 0 {
+				sourceReq.Limit = remaining
+			}
+			wrappedYield := yield
+			if req.Limit > 0 {
+				wrappedYield = func(f strata.FileInfo, err error) bool {
+					if err == nil {
+						remaining--
+					}
+					return yield(f, err)
+				}
+			}
 			if req.TrackSnapshot || req.Snapshot != "" || req.Name == "" && req.Limit > 0 {
-				if !h.indexedSource(ctx, name, req, snapshot, yield) {
+				if !h.indexedSource(ctx, name, sourceReq, snapshot, wrappedYield) {
 					return
 				}
-			} else if !h.listSource(ctx, name, req, yield) {
+			} else if !h.listSource(ctx, name, sourceReq, wrappedYield) {
+				return
+			}
+			if req.Limit > 0 && remaining <= 0 {
 				return
 			}
 		}
@@ -297,7 +346,7 @@ func (h *HotFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) s
 	}
 	initial := raw
 	sourcePath := h.sources[f.Source].Path
-	if info, err := os.Stat(sourcePath); err == nil && info.IsDir() {
+	if filepath.Base(sourcePath) != f.Name {
 		sourcePath = filepath.Join(sourcePath, filepath.FromSlash(f.Name))
 	}
 	sample := io.NewSectionReader(file, 0, f.Size)

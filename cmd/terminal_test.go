@@ -51,7 +51,7 @@ func TestHelpVersionAndRestoreDisableColor(t *testing.T) {
 				t.Fatal(err)
 			}
 			out.WriteString(versionText(command))
-			if err := writeRestoreFile(command, app.PullFileResult{Path: "app.log", Outcome: "skipped"}); err != nil {
+			if err := writeRestoreFile(command, newResultEncoder(command), app.PullFileResult{Path: "app.log", Outcome: "skipped"}); err != nil {
 				t.Fatal(err)
 			}
 			if err := output.Warn(&out, "节点未响应"); err != nil {

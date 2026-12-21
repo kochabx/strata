@@ -12,7 +12,7 @@ import (
 	kitapp "github.com/kochabx/kit/app"
 	"github.com/kochabx/kit/cx"
 	"github.com/kochabx/kit/log"
-	kitdb "github.com/kochabx/kit/x/store/gorm"
+	"github.com/kochabx/kit/x/store/pg"
 	kithttp "github.com/kochabx/kit/x/transport/http"
 	"github.com/kochabx/strata/internal/cluster"
 	"github.com/kochabx/strata/internal/config"
@@ -104,18 +104,32 @@ func (a *clusterAgent) Stop(ctx context.Context) error {
 	return errors.Join(a.heartbeat.Stop(ctx), a.server.Stop(ctx))
 }
 
+func (a *clusterAgent) Done() <-chan struct{} {
+	if a.server == nil {
+		return nil
+	}
+	return a.server.Done()
+}
+
+func (a *clusterAgent) Err() error {
+	if a.server == nil {
+		return nil
+	}
+	return a.server.Err()
+}
+
 type hotReadLimit int64
 
 func queryReadLimit(cfg config.Query) hotReadLimit {
 	return hotReadLimit(cfg.ReadBytesPerSecond.Int64())
 }
-func agentReadLimit(cfg config.AgentQuery) hotReadLimit {
+func agentReadLimit(cfg config.Query) hotReadLimit {
 	return hotReadLimit(cfg.ReadBytesPerSecond.Int64())
 }
 
-func provideLocal(mode strata.Mode, id machineID, sources []config.Source, limit hotReadLimit) *query.Local {
+func provideLocal(mode strata.Mode, id machineID, sources []config.Source, limit hotReadLimit) (*query.Local, func()) {
 	if !mode.HasOnline() {
-		return nil
+		return nil, func() {}
 	}
 	return newLocal(id, sources, int64(limit))
 }
@@ -199,12 +213,12 @@ func withQuery(
 	return cfg
 }
 
-func schemaReady(db *kitdb.Client) func(context.Context) error {
-	return func(ctx context.Context) error { return postgres.CheckSchema(ctx, db.DB()) }
+func schemaReady(db *pg.Client) func(context.Context) error {
+	return func(ctx context.Context) error { return postgres.CheckSchema(ctx, db.Pool()) }
 }
 
 // provideRunHTTPConfig: `strata run` checks the schema and local sources.
-func provideRunHTTPConfig(cfg *config.Config, db *kitdb.Client, metrics *runtimeMetrics, router *query.Router, service *ingest.Service) api.Config {
+func provideRunHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeMetrics, router *query.Router, service *ingest.Service) api.Config {
 	out := withQuery(httpConfig(cfg.Server, roleReady(db, cfg.Sources), metrics.Snapshot), router, nil)
 	if service != nil {
 		out.Observations = service
@@ -212,7 +226,7 @@ func provideRunHTTPConfig(cfg *config.Config, db *kitdb.Client, metrics *runtime
 	return out
 }
 
-func roleReady(db *kitdb.Client, sources []config.Source) func(context.Context) error {
+func roleReady(db *pg.Client, sources []config.Source) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if db != nil {
 			if err := schemaReady(db)(ctx); err != nil {
@@ -223,7 +237,7 @@ func roleReady(db *kitdb.Client, sources []config.Source) func(context.Context) 
 	}
 }
 
-func provideAgentHTTPConfig(cfg *config.AgentConfig, db *kitdb.Client, metrics *runtimeMetrics, service *ingest.Service) api.Config {
+func provideAgentHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeMetrics, service *ingest.Service) api.Config {
 	out := httpConfig(config.Server{HTTP: cfg.Server.HTTP}, roleReady(db, cfg.Sources), metrics.Snapshot)
 	if service != nil {
 		out.Observations = service
@@ -240,7 +254,7 @@ type serverQuery struct {
 func (*serverQuery) Start(context.Context) error  { return nil }
 func (q *serverQuery) Stop(context.Context) error { q.cleanup(); return nil }
 
-func provideServerHTTPConfig(cfg *config.ServerConfig, db *kitdb.Client, metrics *runtimeMetrics, q *serverQuery) api.Config {
+func provideServerHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeMetrics, q *serverQuery) api.Config {
 	return withQuery(httpConfig(cfg.Server, roleReady(db, nil), metrics.Snapshot), q.router, q.client)
 }
 
@@ -276,13 +290,13 @@ func buildApplication(
 	)
 }
 
-var databaseKey = cx.NewKey[*kitdb.Client]("db")
+var databaseKey = cx.NewKey[*pg.Client]("db")
 var archiveServiceKey = cx.NewKey[*ingest.Service]("archive-service")
 
 // newArchiveWorkerApplication registers the shared lifecycle for run and agent.
 func newArchiveWorkerApplication(
 	cfg config.Archive,
-	db *kitdb.Client,
+	db *pg.Client,
 	metrics *runtimeMetrics,
 	service *ingest.Service,
 	scheduler *scheduler.Scheduler,
@@ -300,7 +314,7 @@ func newArchiveWorkerApplication(
 
 // newServerApplication: `strata server`, the stateless query plane.
 func newServerApplication(
-	db *kitdb.Client,
+	db *pg.Client,
 	q *serverQuery,
 	metrics *runtimeMetrics,
 	server *kithttp.Server,

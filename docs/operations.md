@@ -147,7 +147,7 @@ strata -c config.yaml storage check
 strata -c config.local.yaml admin migrate
 ```
 
-`internal/storage/postgres/schema.sql` 定义数据库基线。`strata admin migrate` 通过 advisory lock 串行执行未应用的迁移，并在同一事务中写入 `strata_schema_migrations`。失败会回滚本次调用的变更。应用启动不会自动修改数据库。
+`internal/storage/postgres/schema.sql` 定义数据库幂等基线。`strata admin migrate` 通过 advisory lock 在事务内直接执行基线 SQL 并校验表与字段；失败会回滚本次调用的变更。应用启动不会自动修改数据库。
 
 显式命名的 CHECK 约束采用 `<表名>_<字段名>_check`，保留约束类型后缀，例如：
 

@@ -3,16 +3,19 @@ package restore
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"sync"
 	"uuid"
 
+	"github.com/kochabx/strata/internal/content"
 	"github.com/kochabx/strata/internal/strata"
 )
 
 type restoreDownload struct {
 	entry        *strata.File
 	path, target string
+	decompressed bool
 	err          error
 	done         chan struct{}
 }
@@ -102,8 +105,44 @@ func (s *Service) download(ctx context.Context, session *restoreSession, job *re
 	if cfg.Timeout > 0 {
 		fileCtx, cancel = context.WithTimeout(ctx, cfg.Timeout)
 	}
+	defer cancel()
 	writer := &spaceWriter{ctx: fileCtx, file: file, minFree: cfg.MinFreeBytes, diskSpace: cfg.DiskSpace, budget: &session.budget, name: job.path}
-	err = s.storage.Get(fileCtx, job.entry.Object.Key, writer)
-	cancel()
+	if cfg.Mode == ModeLatest && cfg.Decompress && job.entry.Object.Compressed {
+		err = s.downloadDecompressed(fileCtx, job.entry.Object.Key, writer)
+		if err == nil {
+			job.decompressed = true
+		}
+	} else {
+		err = s.storage.Get(fileCtx, job.entry.Object.Key, writer)
+	}
+	if err == nil && session.durable {
+		err = file.Sync()
+	}
 	return errors.Join(err, file.Close())
+}
+
+func (s *Service) downloadDecompressed(ctx context.Context, key string, dst io.Writer) error {
+	pr, pw := io.Pipe()
+	getErrCh := make(chan error, 1)
+	go func() {
+		err := s.storage.Get(ctx, key, pw)
+		_ = pw.CloseWithError(err)
+		getErrCh <- err
+	}()
+	decoder, err := content.NewDecoder(strata.ContextReader(ctx, pr))
+	if err != nil {
+		_ = pr.CloseWithError(err)
+		return errors.Join(err, <-getErrCh)
+	}
+	_, copyErr := io.Copy(dst, strata.ContextReader(ctx, decoder))
+	if copyErr != nil {
+		_ = pr.CloseWithError(copyErr)
+	}
+	decoder.Close()
+	_ = pr.Close()
+	getErr := <-getErrCh
+	if copyErr != nil {
+		return copyErr
+	}
+	return getErr
 }

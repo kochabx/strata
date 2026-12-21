@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
@@ -23,16 +24,23 @@ func searchContext(lines []strata.TextLine) []SearchLine {
 	return result
 }
 
-// SearchMatch is one matching line with its context and origin.
+// SearchMatch is one matching line with its line number and context.
 type SearchMatch struct {
+	Line int64 `json:"line,omitzero"`
 	SearchLine
-	Before    []SearchLine    `json:"before,omitzero"`
-	After     []SearchLine    `json:"after,omitzero"`
-	Source    string          `json:"source"`
-	MachineID string          `json:"machine_id"`
-	File      string          `json:"file"`
-	Location  strata.Location `json:"location"`
-	ArchiveID int64           `json:"archive_id,omitzero"`
+	Before []SearchLine `json:"before,omitzero"`
+	After  []SearchLine `json:"after,omitzero"`
+}
+
+// SearchedFile groups matching lines under their source file.
+type SearchedFile struct {
+	Source      string          `json:"source"`
+	MachineID   string          `json:"machine_id"`
+	Name        string          `json:"name"`
+	Location    strata.Location `json:"location"`
+	ArchiveID   int64           `json:"archive_id,omitzero"`
+	MoreMatches bool            `json:"more_matches,omitzero"`
+	Matches     []SearchMatch   `json:"matches"`
 }
 
 // SearchIssue reports a gap in coverage: an unreachable node, an incomplete
@@ -54,11 +62,11 @@ type SearchWindow struct {
 
 // SearchContentResult is the search_content tool output.
 type SearchContentResult struct {
-	Window   SearchWindow  `json:"window"`
-	Matches  []SearchMatch `json:"matches"`
-	Cursor   *string       `json:"cursor"`
-	Coverage string        `json:"coverage"`
-	Issues   []SearchIssue `json:"issues"`
+	Window   SearchWindow   `json:"window"`
+	Files    []SearchedFile `json:"files"`
+	Cursor   *string        `json:"cursor"`
+	Coverage string         `json:"coverage"`
+	Issues   []SearchIssue  `json:"issues"`
 }
 
 // Coverage describes known gaps through the current page.
@@ -93,27 +101,38 @@ func searchWindow(r query.SearchWindow) SearchWindow {
 func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (SearchContentResult, error) {
 	full, refs := formatSearchPage(page, priorGap)
 	full.Window = searchWindow(page.Window)
+	full.Coverage = coverageOf(full.Issues)
+
 	build := func(count int) (SearchContentResult, error) {
 		result := full
-		result.Matches = full.Matches[:count]
-		next := page.NextCursor
-		if count < len(refs) {
-			if count == 0 {
-				return result, fmt.Errorf("search output budget cannot fit one complete result")
+		if count == len(refs) {
+			if page.NextCursor != "" {
+				cursor := toolCursor{Position: page.NextCursor, Partial: result.Coverage == coveragePartial}
+				result.Cursor = new(cursor.encode())
 			}
-			var err error
-			if next, err = query.ResumeAfter(refs[count-1].resume, refs[count-1].line); err != nil {
-				return result, err
-			}
+			return result, nil
 		}
-		result.Coverage = coverageOf(result.Issues)
-		result.Cursor = nil
-		if next != "" {
-			cursor := toolCursor{Position: next, Partial: result.Coverage == coveragePartial}
-			result.Cursor = new(cursor.encode())
+		if count == 0 {
+			return result, fmt.Errorf("search output budget cannot fit one complete result")
 		}
+		lastRef := refs[count-1]
+		files := make([]SearchedFile, lastRef.fileIdx+1)
+		copy(files, full.Files[:lastRef.fileIdx+1])
+		lastFile := &files[lastRef.fileIdx]
+		if lastRef.matchIdx+1 < len(lastFile.Matches) {
+			lastFile.Matches = lastFile.Matches[:lastRef.matchIdx+1]
+			lastFile.MoreMatches = true
+		}
+		result.Files = files
+		next, err := query.ResumeAfter(lastRef.resume, lastRef.line)
+		if err != nil {
+			return result, err
+		}
+		cursor := toolCursor{Position: next, Partial: result.Coverage == coveragePartial}
+		result.Cursor = new(cursor.encode())
 		return result, nil
 	}
+
 	result, err := build(len(refs))
 	if err != nil {
 		return result, err
@@ -123,69 +142,70 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 		return result, err
 	}
 
-	// Count the fixed fields and each match once. Candidate sizes then differ
-	// only by the included match bytes and the URL-safe cursor's length.
-	base := full
-	base.Matches = []SearchMatch{}
-	base.Coverage = coverageOf(base.Issues)
-	base.Cursor = new("")
-	encoded, err = json.Marshal(base)
-	if err != nil {
-		return SearchContentResult{}, err
-	}
-	budget := t.opts.MaxResultBytes - len(encoded)
-	prefix := make([]int, len(refs))
-	for i, match := range full.Matches[:max(len(refs)-1, 0)] {
-		item, err := json.Marshal(match)
+	low, high, best := 1, len(refs)-1, 0
+	for low <= high {
+		mid := low + (high-low)/2
+		candidate, err := build(mid)
 		if err != nil {
 			return SearchContentResult{}, err
 		}
-		prefix[i+1] = prefix[i] + len(item)
-		if i > 0 {
-			prefix[i+1]++
+		data, err := json.Marshal(candidate)
+		if err != nil {
+			return SearchContentResult{}, err
+		}
+		if len(data) <= t.opts.MaxResultBytes {
+			best = mid
+			low = mid + 1
+		} else {
+			high = mid - 1
 		}
 	}
-	// Search each run of matches from the same file independently. A cursor
-	// can shrink at a file boundary when the next file has a shorter key.
-	best := 0
-	for start := 0; start < len(refs)-1; {
-		end := start + 1
-		for end < len(refs)-1 && refs[end].resume == refs[start].resume {
-			end++
-		}
-		low, high := start+1, end
-		for low <= high {
-			count := low + (high-low)/2
-			candidate, err := build(count)
+	if best > 0 {
+		return build(best)
+	}
+
+	// Even the first match exceeded MaxResultBytes; drop its context and truncate
+	// its line text so the caller still receives a bounded match.
+	candidate, err := build(1)
+	if err != nil {
+		return SearchContentResult{}, err
+	}
+	if len(candidate.Files) == 1 && len(candidate.Files[0].Matches) == 1 {
+		m := &candidate.Files[0].Matches[0]
+		m.Before = nil
+		m.After = nil
+		m.Truncated = true
+		for len(m.Text) > 0 {
+			end := len(m.Text) / 2
+			for end > 0 && !utf8.RuneStart(m.Text[end]) {
+				end--
+			}
+			m.Text = m.Text[:end]
+			data, err := json.Marshal(candidate)
 			if err != nil {
 				return SearchContentResult{}, err
 			}
-			if prefix[count]+len(*candidate.Cursor) <= budget {
-				best = count
-				low = count + 1
-			} else {
-				high = count - 1
+			if len(data) <= t.opts.MaxResultBytes {
+				return candidate, nil
 			}
 		}
-		start = end
 	}
-	if best == 0 {
-		return SearchContentResult{}, fmt.Errorf("search output exceeds the result budget")
-	}
-	return build(best)
+	return SearchContentResult{}, fmt.Errorf("search output exceeds the result budget")
 }
 
 type matchRef struct {
-	resume string
-	line   int64
+	fileIdx  int
+	matchIdx int
+	resume   string
+	line     int64
 }
 
-// formatSearchPage flattens a router page; refs locate each match for resuming.
+// formatSearchPage groups matches by file; refs locate each match for resuming.
 func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResult, []matchRef) {
 	var refs []matchRef
 	result := SearchContentResult{
-		Matches: []SearchMatch{},
-		Issues:  []SearchIssue{},
+		Files:  []SearchedFile{},
+		Issues: []SearchIssue{},
 	}
 
 	result.Issues = append(result.Issues, fileListIssues(page.Warnings)...)
@@ -199,19 +219,29 @@ func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResu
 				Message:   file.Error,
 			})
 		}
-		for _, hit := range file.Matches {
-			refs = append(refs, matchRef{resume: file.Resume, line: hit.Line})
-			result.Matches = append(result.Matches, SearchMatch{
-				Text: hit.Text, Truncated: hit.Truncated,
-				Before:    searchContext(hit.Before),
-				After:     searchContext(hit.After),
-				Source:    file.Source,
-				MachineID: file.MachineID,
-				File:      file.Name,
-				Location:  file.Location,
-				ArchiveID: file.ID,
+		if len(file.Matches) == 0 {
+			continue
+		}
+		sf := SearchedFile{
+			Source:      file.Source,
+			MachineID:   file.MachineID,
+			Name:        file.Name,
+			Location:    file.Location,
+			ArchiveID:   file.ID,
+			MoreMatches: file.MoreMatches,
+			Matches:     make([]SearchMatch, 0, len(file.Matches)),
+		}
+		fileIdx := len(result.Files)
+		for matchIdx, hit := range file.Matches {
+			refs = append(refs, matchRef{fileIdx: fileIdx, matchIdx: matchIdx, resume: file.Resume, line: hit.Line})
+			sf.Matches = append(sf.Matches, SearchMatch{
+				Line:       hit.Line,
+				SearchLine: SearchLine{Text: hit.Text, Truncated: hit.Truncated},
+				Before:     searchContext(hit.Before),
+				After:      searchContext(hit.After),
 			})
 		}
+		result.Files = append(result.Files, sf)
 	}
 	if priorGap {
 		result.Issues = append(result.Issues, SearchIssue{

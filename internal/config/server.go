@@ -9,11 +9,6 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// AgentServer is the monitoring listener of an agent (/health, /ready, /metrics).
-type AgentServer struct {
-	HTTP HTTP `json:"http"`
-}
-
 // Server server configuration
 type Server struct {
 	HTTP    HTTP    `json:"http"`

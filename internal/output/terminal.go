@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"sync"
 
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/term"
@@ -30,12 +31,24 @@ func ColorEnabled(w io.Writer) bool {
 	return terminalProfile(w) >= colorprofile.ANSI
 }
 
+type profileCacheKey struct {
+	fd         uintptr
+	noColor    string
+	forceColor string
+	termEnv    string
+}
+
+var profileCache sync.Map
+
 func terminalProfile(w io.Writer) colorprofile.Profile {
-	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+	noColor := os.Getenv("NO_COLOR")
+	termEnv := os.Getenv("TERM")
+	if noColor != "" || termEnv == "dumb" {
 		return colorprofile.NoTTY
 	}
-	if forced := os.Getenv("FORCE_COLOR"); forced != "" {
-		switch forced {
+	forceColor := os.Getenv("FORCE_COLOR")
+	if forceColor != "" {
+		switch forceColor {
 		case "0":
 			return colorprofile.NoTTY
 		case "1":
@@ -48,12 +61,23 @@ func terminalProfile(w io.Writer) colorprofile.Profile {
 		return max(colorprofile.ANSI, colorprofile.Detect(w, os.Environ()))
 	}
 	file, ok := w.(interface{ Fd() uintptr })
-	if !ok || !term.IsTerminal(file.Fd()) {
+	if !ok {
 		return colorprofile.NoTTY
 	}
-	profile := colorprofile.Detect(w, os.Environ())
-	if profile < colorprofile.ANSI {
-		return colorprofile.NoTTY
+	fd := file.Fd()
+	key := profileCacheKey{fd: fd, noColor: noColor, forceColor: forceColor, termEnv: termEnv}
+	if cached, ok := profileCache.Load(key); ok {
+		return cached.(colorprofile.Profile)
 	}
+	var profile colorprofile.Profile
+	if !term.IsTerminal(fd) {
+		profile = colorprofile.NoTTY
+	} else {
+		profile = colorprofile.Detect(w, os.Environ())
+		if profile < colorprofile.ANSI {
+			profile = colorprofile.NoTTY
+		}
+	}
+	profileCache.Store(key, profile)
 	return profile
 }

@@ -3,99 +3,114 @@ package postgres
 import (
 	"context"
 	"encoding/json/v2"
-	"errors"
+	"fmt"
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-type jobRecord struct {
-	ID        string
-	MachineID string
-	Status    strata.JobStatus
-	UpdatedAt time.Time
-	Payload   string `gorm:"type:jsonb"`
-}
-
-func (jobRecord) TableName() string { return "archive_jobs" }
-
-const jobSnapshotUpdateCondition = `
-archive_jobs.machine_id = EXCLUDED.machine_id
-AND archive_jobs.updated_at < EXCLUDED.updated_at
-AND (
-    archive_jobs.status = ?
-    OR (archive_jobs.status = ? AND EXCLUDED.status <> ?)
-    OR archive_jobs.status = EXCLUDED.status
-)`
+const (
+	maxAuditListLimit = 1000
+	jobStaleAfterSQL  = "interval '2 minutes'"
+)
 
 func (r *Repository) SaveJob(ctx context.Context, job strata.JobRecord) error {
 	data, err := json.Marshal(job.Job)
 	if err != nil {
 		return err
 	}
-	row := jobRecord{
-		ID:        job.ID,
-		MachineID: job.MachineID,
-		Status:    job.Job.Status,
-		UpdatedAt: job.UpdatedAt,
-		Payload:   string(data),
-	}
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"status", "updated_at", "payload"}),
-		Where: clause.Where{Exprs: []clause.Expression{clause.Expr{
-			SQL:  jobSnapshotUpdateCondition,
-			Vars: []any{strata.JobPending, strata.JobRunning, strata.JobPending},
-		}}},
-	}).Create(&row).Error
+	_, err = r.pool.Exec(ctx, `
+INSERT INTO archive_jobs (id, machine_id, status, updated_at, payload)
+VALUES ($1, $2, $3, clock_timestamp(), $4::jsonb)
+ON CONFLICT (id) DO UPDATE SET
+	status = EXCLUDED.status,
+	updated_at = clock_timestamp(),
+	payload = EXCLUDED.payload
+WHERE archive_jobs.machine_id = EXCLUDED.machine_id
+  AND (
+      archive_jobs.status = $5
+      OR (archive_jobs.status = $6 AND EXCLUDED.status <> $5)
+      OR archive_jobs.status = EXCLUDED.status
+  )`,
+		job.ID, job.MachineID, string(job.Job.Status), string(data),
+		string(strata.JobPending), string(strata.JobRunning),
+	)
+	return queryError(ctx, err)
 }
 
 func (r *Repository) LoadJob(ctx context.Context, id string) (*strata.JobRecord, error) {
-	var row jobRecord
-	err := r.db.WithContext(ctx).Where("id = ?", id).Take(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, strata.ErrNotFound
-	}
+	var (
+		record  strata.JobRecord
+		status  string
+		payload []byte
+		stale   bool
+	)
+	err := r.pool.QueryRow(ctx, `
+SELECT id, machine_id, status, updated_at, payload,
+       (status IN ('pending', 'running') AND updated_at < clock_timestamp() - `+jobStaleAfterSQL+`) AS stale
+FROM archive_jobs
+WHERE id = $1`, id).Scan(&record.ID, &record.MachineID, &status, &record.UpdatedAt, &payload, &stale)
 	if err != nil {
+		return nil, queryError(ctx, err)
+	}
+	if err := json.Unmarshal(payload, &record.Job); err != nil {
 		return nil, err
 	}
-	result := &strata.JobRecord{ID: row.ID, MachineID: row.MachineID, UpdatedAt: row.UpdatedAt}
-	err = json.Unmarshal([]byte(row.Payload), &result.Job)
-	markJobFreshness(result)
-	return result, err
+	record.Job.Status = strata.JobStatus(status)
+	record.Job.LastUpdatedAt = record.UpdatedAt
+	record.Job.Stale = stale
+	return &record, nil
 }
 
 func (r *Repository) ListJobs(ctx context.Context, machine string, limit int) ([]strata.JobRecord, error) {
 	if limit < 1 || limit > maxAuditListLimit {
 		return nil, strata.ErrInvalidInput
 	}
-	q := r.db.WithContext(ctx)
+	var (
+		sql  string
+		args []any
+	)
+	const selectCols = `id, machine_id, status, updated_at, payload,
+       (status IN ('pending', 'running') AND updated_at < clock_timestamp() - ` + jobStaleAfterSQL + `) AS stale`
 	if machine != "" {
-		q = q.Where("machine_id = ?", machine)
+		sql = `SELECT ` + selectCols + ` FROM archive_jobs WHERE machine_id = $1 ORDER BY updated_at DESC, id LIMIT $2`
+		args = []any{machine, limit}
+	} else {
+		sql = `SELECT ` + selectCols + ` FROM archive_jobs ORDER BY updated_at DESC, id LIMIT $1`
+		args = []any{limit}
 	}
-	var rows []jobRecord
-	if err := q.Order("updated_at DESC").Order("id").Limit(limit).Find(&rows).Error; err != nil {
-		return nil, err
+	rows, err := r.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, queryError(ctx, err)
 	}
-	result := make([]strata.JobRecord, 0, len(rows))
-	for _, row := range rows {
-		job := strata.JobRecord{ID: row.ID, MachineID: row.MachineID, UpdatedAt: row.UpdatedAt}
-		if err := json.Unmarshal([]byte(row.Payload), &job.Job); err != nil {
+	defer rows.Close()
+
+	result := make([]strata.JobRecord, 0, min(limit, 64))
+	for rows.Next() {
+		var (
+			rec     strata.JobRecord
+			status  string
+			payload []byte
+			stale   bool
+		)
+		if err := rows.Scan(&rec.ID, &rec.MachineID, &status, &rec.UpdatedAt, &payload, &stale); err != nil {
+			return nil, queryError(ctx, err)
+		}
+		if err := json.Unmarshal(payload, &rec.Job); err != nil {
 			return nil, err
 		}
-		markJobFreshness(&job)
-		result = append(result, job)
+		rec.Job.Status = strata.JobStatus(status)
+		rec.Job.LastUpdatedAt = rec.UpdatedAt
+		rec.Job.Stale = stale
+		result = append(result, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, queryError(ctx, err)
 	}
 	return result, nil
 }
-
-const (
-	maxAuditListLimit = 1000
-	jobStaleAfter     = 2 * time.Minute
-)
 
 // Keep this SQL predicate literal so PostgreSQL can match the partial index.
 const retryableReclaimSQL = "phase = '" + strata.ReclaimPhaseArchived +
@@ -105,46 +120,89 @@ const retryableReclaimSQL = "phase = '" + strata.ReclaimPhaseArchived +
 const dueReclaimSQL = retryableReclaimSQL + " AND next_attempt_at <= clock_timestamp()" +
 	" AND (lease_until IS NULL OR lease_until <= clock_timestamp())"
 
-type reclaimRow strata.ReclaimRecord
+const reclaimColumns = `id, task_id, phase, machine_id, source_name, name, path, fingerprint, object_key,
+	outcome, reason, error, attempts, updated_at, next_attempt_at, lease_token, lease_until`
 
-func (reclaimRow) TableName() string { return "reclaim_records" }
+func scanReclaim(row pgx.Row) (strata.ReclaimRecord, error) {
+	var rec strata.ReclaimRecord
+	var outcome, reason string
+	var leaseUntil *time.Time
+	err := row.Scan(
+		&rec.ID, &rec.TaskID, &rec.Phase, &rec.MachineID, &rec.SourceName, &rec.Name, &rec.Path,
+		&rec.Fingerprint, &rec.ObjectKey, &outcome, &reason, &rec.Error, &rec.Attempts,
+		&rec.UpdatedAt, &rec.NextAttemptAt, &rec.LeaseToken, &leaseUntil,
+	)
+	if err != nil {
+		return strata.ReclaimRecord{}, err
+	}
+	rec.Outcome = strata.ReclaimOutcome(outcome)
+	rec.Reason = strata.ReclaimReason(reason)
+	if leaseUntil != nil {
+		rec.LeaseUntil = *leaseUntil
+	}
+	return rec, nil
+}
 
 func (r *Repository) CreateReclaim(ctx context.Context, record *strata.ReclaimRecord) error {
-	record.LeaseToken = uuid.NewV7().String()
-	if record.Phase == "" {
-		record.Phase = strata.ReclaimPhaseArchived
+	token := uuid.NewV7().String()
+	phase := record.Phase
+	if phase == "" {
+		phase = strata.ReclaimPhaseArchived
 	}
-	var row reclaimRow
-	result := r.db.WithContext(ctx).Raw(`INSERT INTO reclaim_records
-(id,task_id,machine_id,source_name,name,path,fingerprint,object_key,phase,lease_token,lease_until)
-VALUES (?,?,?,?,?,?,?,?,?,?,clock_timestamp()+interval '2 minutes') RETURNING *`,
+	row := r.pool.QueryRow(ctx, `INSERT INTO reclaim_records
+(id, task_id, machine_id, source_name, name, path, fingerprint, object_key, phase, lease_token, lease_until)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, clock_timestamp() + interval '2 minutes')
+RETURNING `+reclaimColumns,
 		record.ID, record.TaskID, record.MachineID, record.SourceName, record.Name,
-		record.Path, record.Fingerprint, record.ObjectKey, record.Phase, record.LeaseToken,
-	).Scan(&row)
-	if result.Error != nil {
-		return result.Error
+		record.Path, record.Fingerprint, record.ObjectKey, phase, token,
+	)
+	created, err := scanReclaim(row)
+	if err != nil {
+		return queryError(ctx, err)
 	}
-	*record = strata.ReclaimRecord(row)
+	*record = created
 	return nil
 }
 
 func (r *Repository) FinishReclaim(ctx context.Context, record *strata.ReclaimRecord) error {
 	delay := time.Minute * time.Duration(1<<min(max(record.Attempts-1, 0), 10))
-	record.NextAttemptAt = time.Now().Add(delay)
-	record.UpdatedAt = time.Now().UTC()
-	result := r.db.WithContext(ctx).Model(&reclaimRow{}).Where("id = ? AND lease_token = ?", record.ID, record.LeaseToken).Updates(map[string]any{
-		"outcome":         record.Outcome,
-		"reason":          record.Reason,
-		"error":           record.Error,
-		"updated_at":      gorm.Expr("clock_timestamp()"),
-		"next_attempt_at": gorm.Expr("clock_timestamp() + (? * interval '1 second')", int64(delay.Seconds())),
-		"lease_token":     "",
-		"lease_until":     nil,
-	})
-	if result.Error != nil {
-		return result.Error
+	var updatedAt, nextAttemptAt time.Time
+	err := r.pool.QueryRow(ctx, `
+UPDATE reclaim_records
+SET outcome = $1, reason = $2, error = $3,
+    updated_at = clock_timestamp(),
+    next_attempt_at = clock_timestamp() + ($4 * interval '1 second'),
+    lease_token = '',
+    lease_until = NULL
+WHERE id = $5 AND lease_token = $6
+RETURNING updated_at, next_attempt_at`,
+		string(record.Outcome), string(record.Reason), record.Error,
+		int64(delay.Seconds()), record.ID, record.LeaseToken,
+	).Scan(&updatedAt, &nextAttemptAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return strata.ErrArchiveBusy
+		}
+		return queryError(ctx, err)
 	}
-	if result.RowsAffected != 1 {
+	record.UpdatedAt = updatedAt
+	record.NextAttemptAt = nextAttemptAt
+	record.LeaseToken = ""
+	record.LeaseUntil = time.Time{}
+	return nil
+}
+
+func (r *Repository) RenewReclaim(ctx context.Context, id, token string) error {
+	tag, err := r.pool.Exec(ctx, `
+UPDATE reclaim_records
+SET lease_until = clock_timestamp() + interval '2 minutes'
+WHERE id = $1 AND lease_token = $2 AND lease_until > clock_timestamp()`,
+		id, token,
+	)
+	if err != nil {
+		return queryError(ctx, err)
+	}
+	if tag.RowsAffected() != 1 {
 		return strata.ErrArchiveBusy
 	}
 	return nil
@@ -159,37 +217,67 @@ func (r *Repository) ListReclaim(
 	if limit < 1 || limit > maxAuditListLimit {
 		return nil, strata.ErrInvalidInput
 	}
-	q := r.db.WithContext(ctx).Model(&reclaimRow{})
+	w := &whereBuilder{}
 	if machine != "" {
-		q = q.Where("machine_id = ?", machine)
+		w.add("machine_id = $1", machine)
 	}
 	if retryable {
-		q = q.Where(dueReclaimSQL)
+		w.add(dueReclaimSQL)
 	}
-	var rows []reclaimRow
-	if err := q.Order("next_attempt_at").Order("id").Limit(limit).Find(&rows).Error; err != nil {
-		return nil, err
+	whereSQL := ""
+	if len(w.clauses) > 0 {
+		whereSQL = "WHERE " + w.sql()
 	}
-	result := make([]strata.ReclaimRecord, 0, len(rows))
-	for _, row := range rows {
-		result = append(result, strata.ReclaimRecord(row))
+	limitArg := len(w.args) + 1
+	sql := fmt.Sprintf("SELECT %s FROM reclaim_records %s ORDER BY next_attempt_at, id LIMIT $%d",
+		reclaimColumns, whereSQL, limitArg)
+	args := append(w.args, limit)
+
+	rows, err := r.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, queryError(ctx, err)
+	}
+	defer rows.Close()
+
+	result := make([]strata.ReclaimRecord, 0, min(limit, 64))
+	for rows.Next() {
+		rec, err := scanReclaim(rows)
+		if err != nil {
+			return nil, queryError(ctx, err)
+		}
+		result = append(result, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, queryError(ctx, err)
 	}
 	return result, nil
 }
 
 func (r *Repository) ClaimReclaim(ctx context.Context, id, machine string) (*strata.ReclaimRecord, error) {
 	token := uuid.NewV7().String()
-	var row reclaimRow
-	result := r.db.WithContext(ctx).Raw(`UPDATE reclaim_records SET lease_token=?, lease_until=clock_timestamp()+interval '2 minutes', attempts=attempts+1
- WHERE id=? AND machine_id=? AND `+dueReclaimSQL+` RETURNING *`, token, id, machine).Scan(&row)
-	if result.Error != nil {
-		return nil, result.Error
+	row := r.pool.QueryRow(ctx, `UPDATE reclaim_records
+SET lease_token = $1, lease_until = clock_timestamp() + interval '2 minutes', attempts = attempts + 1
+WHERE id = $2 AND machine_id = $3 AND `+dueReclaimSQL+`
+RETURNING `+reclaimColumns,
+		token, id, machine,
+	)
+	rec, err := scanReclaim(row)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, strata.ErrArchiveBusy
+		}
+		return nil, queryError(ctx, err)
 	}
-	if result.RowsAffected != 1 {
-		return nil, strata.ErrArchiveBusy
+	return &rec, nil
+}
+
+func (r *Repository) LoadReclaim(ctx context.Context, id string) (*strata.ReclaimRecord, error) {
+	row := r.pool.QueryRow(ctx, `SELECT `+reclaimColumns+` FROM reclaim_records WHERE id = $1`, id)
+	rec, err := scanReclaim(row)
+	if err != nil {
+		return nil, queryError(ctx, err)
 	}
-	record := strata.ReclaimRecord(row)
-	return &record, nil
+	return &rec, nil
 }
 
 const auditPruneBatchSize = 500
@@ -198,9 +286,9 @@ const pruneJobsSQL = `
 WITH batch AS (
     SELECT id
     FROM archive_jobs
-    WHERE updated_at < ? AND status IN ?
+    WHERE updated_at < $1 AND status = ANY($2::text[])
     ORDER BY updated_at, id
-    LIMIT ?
+    LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
 DELETE FROM archive_jobs AS jobs
@@ -212,9 +300,9 @@ const pruneReclaimSQL = `
 WITH batch AS (
     SELECT id
     FROM reclaim_records
-    WHERE updated_at < ? AND (phase = '` + strata.ReclaimPhaseExcluded + `' OR outcome IN ?)
+    WHERE updated_at < $1 AND (phase = '` + strata.ReclaimPhaseExcluded + `' OR outcome = ANY($2::text[]))
     ORDER BY updated_at, id
-    LIMIT ?
+    LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
 DELETE FROM reclaim_records AS reclaim
@@ -222,47 +310,33 @@ USING batch
 WHERE reclaim.id = batch.id
 `
 
-// Each DELETE is its own bounded transaction. Concurrent pruners skip locked
-// rows; interrupted pruning keeps completed batches and can be rerun safely.
+// PruneAudit deletes terminal audit records older than `before` in bounded batches.
 func (r *Repository) PruneAudit(ctx context.Context, before time.Time) error {
-	terminalStatuses := []strata.JobStatus{strata.JobComplete, strata.JobFailed, strata.JobCanceled}
+	terminalStatuses := []string{string(strata.JobComplete), string(strata.JobFailed), string(strata.JobCanceled)}
 	if err := r.pruneAuditBatches(ctx, pruneJobsSQL, before, terminalStatuses); err != nil {
 		return err
 	}
-	reclaimOutcomes := []strata.ReclaimOutcome{strata.ReclaimDeleted, strata.ReclaimMissing, strata.ReclaimChanged, strata.ReclaimRetained}
+	reclaimOutcomes := []string{
+		string(strata.ReclaimDeleted), string(strata.ReclaimMissing),
+		string(strata.ReclaimChanged), string(strata.ReclaimRetained),
+	}
 	return r.pruneAuditBatches(ctx, pruneReclaimSQL, before, reclaimOutcomes)
 }
 
-func (r *Repository) pruneAuditBatches(ctx context.Context, query string, before time.Time, states any) error {
+func (r *Repository) pruneAuditBatches(ctx context.Context, query string, before time.Time, states []string) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		result := r.db.WithContext(ctx).Exec(query, before, states, auditPruneBatchSize)
-		if result.Error != nil {
-			return result.Error
+		tag, err := r.pool.Exec(ctx, query, before, states, auditPruneBatchSize)
+		if err != nil {
+			return queryError(ctx, err)
 		}
-		if result.RowsAffected == 0 {
+		if r.onPruneBatch != nil {
+			r.onPruneBatch(tag.RowsAffected())
+		}
+		if tag.RowsAffected() == 0 {
 			return nil
 		}
 	}
-}
-
-func markJobFreshness(record *strata.JobRecord) {
-	record.Job.LastUpdatedAt = record.UpdatedAt
-	active := record.Job.Status == strata.JobPending || record.Job.Status == strata.JobRunning
-	record.Job.Stale = active && time.Since(record.UpdatedAt) > jobStaleAfter
-}
-
-func (r *Repository) LoadReclaim(ctx context.Context, id string) (*strata.ReclaimRecord, error) {
-	var row reclaimRow
-	err := r.db.WithContext(ctx).Where("id=?", id).Take(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, strata.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	record := strata.ReclaimRecord(row)
-	return &record, nil
 }

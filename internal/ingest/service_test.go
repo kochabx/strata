@@ -8,7 +8,12 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-func newTestArchiveService(t *testing.T, cfg Config, repo ArchiveWriter, storage ObjectStore) (*Service, error) {
+type testObjectStore interface {
+	ObjectLookup
+	ObjectUploader
+}
+
+func newTestArchiveService(t *testing.T, cfg Config, repo ArchiveWriter, storage testObjectStore) (*Service, error) {
 	t.Helper()
 	locker := fs.NewFileLocker()
 	scannerCfg := fs.ScannerConfig{IgnoreExtensions: []string{".zst"}, ChannelBuffer: cfg.FileBuffer}
@@ -25,6 +30,6 @@ func newTestArchiveService(t *testing.T, cfg Config, repo ArchiveWriter, storage
 		cfg, repo, storage,
 		fs.NewScanner(scannerCfg, locker),
 		fs.NewProcessor(locker),
-		fs.NewPusher(storage, nil, nil),
+		NewPusher(storage, nil, nil),
 	)
 }

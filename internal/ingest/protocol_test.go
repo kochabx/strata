@@ -105,7 +105,7 @@ func protocolService(t *testing.T, repo *protocolRepository, store *protocolStor
 				Policy: strata.SourcePolicy{Compressed: compression, DeleteSource: true},
 			},
 		},
-	}, repo, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), fs.NewPusher(store, nil, nil))
+	}, repo, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), NewPusher(store, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}

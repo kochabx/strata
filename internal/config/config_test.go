@@ -94,7 +94,6 @@ func validConfig() *Config {
 			Password: "password",
 			SSLMode:  "disable",
 			TimeZone: "Asia/Shanghai",
-			LogLevel: "silent",
 		},
 		Storage: Storage{
 			S3: S3{
@@ -123,12 +122,20 @@ func validConfig() *Config {
 	}
 }
 
-func TestConfigValidationRejectsInvalidDatabaseLogLevel(t *testing.T) {
+func TestConfigValidationRejectsInvalidDatabasePoolSettings(t *testing.T) {
 	cfg := validConfig()
-	cfg.Database.LogLevel = "verbose"
+	cfg.Database.MaxConns = -1
 
 	if err := validateConfigTags(t, cfg); err == nil {
-		t.Fatal("Validate.Struct accepted invalid database log level")
+		t.Fatal("Validate.Struct accepted negative database maxConns")
+	}
+}
+
+func TestConfigValidationValidatesRestoreInRunScope(t *testing.T) {
+	cfg := validConfig()
+	cfg.Restore.Mode = "invalid"
+	if err := cfg.Validate(t.Context()); err == nil {
+		t.Fatal("Validate accepted invalid restore.mode in ScopeRun")
 	}
 }
 
@@ -304,7 +311,7 @@ func TestGroupedEnvironmentOverrides(t *testing.T) {
 	if err := os.WriteFile(path, []byte("database:\n  password: test-only\nsources:\n  - name: files\n    path: /tmp\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARCHIVE_TIMEOUT", "2m")
+	t.Setenv("STRATA_ARCHIVE_TIMEOUT", "2m")
 	cfg, err := Load(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -357,8 +364,8 @@ func TestStorageEnvironmentOnlyCredentials(t *testing.T) {
 	if err := os.WriteFile(path, []byte("storage:\n  s3:\n    bucket: archives\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("STORAGE_S3_ACCESSKEY", "test-access")
-	t.Setenv("STORAGE_S3_SECRETKEY", "test-secret")
+	t.Setenv("STRATA_STORAGE_S3_ACCESSKEY", "test-access")
+	t.Setenv("STRATA_STORAGE_S3_SECRETKEY", "test-secret")
 	cfg, err := LoadStorage(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -491,10 +498,10 @@ func TestScheduleEnvironmentOverridesFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARCHIVE_SCHEDULE_PUSH_ENABLED", "false")
-	t.Setenv("ARCHIVE_SCHEDULE_PUSH_INTERVAL", "@every 2h")
-	t.Setenv("ARCHIVE_SCHEDULE_DISK_ENABLED", "true")
-	t.Setenv("ARCHIVE_SCHEDULE_DISK_INTERVAL", "@every 3m")
+	t.Setenv("STRATA_ARCHIVE_SCHEDULE_PUSH_ENABLED", "false")
+	t.Setenv("STRATA_ARCHIVE_SCHEDULE_PUSH_INTERVAL", "@every 2h")
+	t.Setenv("STRATA_ARCHIVE_SCHEDULE_DISK_ENABLED", "true")
+	t.Setenv("STRATA_ARCHIVE_SCHEDULE_DISK_INTERVAL", "@every 3m")
 	cfg, err := Load(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
@@ -547,7 +554,7 @@ func validateConfigTags(t *testing.T, cfg any) error {
 		return err
 	}
 	if c, ok := cfg.(*Config); ok {
-		return validateRole(t.Context(), c.Mode, c.Database, c.Storage, c.Cluster, true, c.Archive)
+		return c.Validate(t.Context())
 	}
 	return nil
 }

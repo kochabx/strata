@@ -49,12 +49,8 @@ func (p *Processor) RemoveExpired(
 	if err != nil {
 		return reclaimError(strata.ReclaimVerifyFailed, err)
 	}
-	after, err := source.Stat()
-	if err != nil {
-		return reclaimError(strata.ReclaimVerifyFailed, err)
-	}
-	if !current.Mode().IsRegular() || !os.SameFile(before, opened) || !os.SameFile(opened, after) || !os.SameFile(after, current) ||
-		before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || after.ModTime().After(cutoff) {
+	if !current.Mode().IsRegular() || !os.SameFile(before, opened) || !os.SameFile(opened, current) ||
+		before.Size() != opened.Size() || !before.ModTime().Equal(opened.ModTime()) || opened.ModTime().After(cutoff) {
 		return strata.ReclaimResult{
 			Outcome: strata.ReclaimChanged,
 			Reason:  strata.ReclaimSourceChanged,

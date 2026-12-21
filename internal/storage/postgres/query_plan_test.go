@@ -9,32 +9,41 @@ import (
 
 func TestArchiveCursorPlan(t *testing.T) {
 	repo := testRepository(t)
-	db := repo.db
-	if err := db.Exec(`INSERT INTO archives
+	pool := repo.pool
+	if _, err := pool.Exec(t.Context(), `INSERT INTO archives
  (machine_id,source_name,name,fingerprint,meta_size,meta_birth_time,meta_modify_time,meta_change_time,meta_access_time,
  object_key,object_size,state,created_at,updated_at)
  SELECT 'agent','logs','app.log','fp-'||i,1024,i/10,i/10,0,0,'object-'||i,1024,'committed',0,0
- FROM generate_series(1,200000) AS i`).Error; err != nil {
+ FROM generate_series(1,200000) AS i`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec("ANALYZE archives").Error; err != nil {
+	if _, err := pool.Exec(t.Context(), "ANALYZE archives"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ name, predicate string }{
 		{"disjunction", "(meta_birth_time < 1000 OR (meta_birth_time = 1000 AND id < 10004))"},
 		{"row-comparison", archiveCursorSQL},
 	} {
-		var plan []string
 		var args []any
 		if tc.name == "row-comparison" {
 			args = []any{1000, 10004}
 		}
-		err := db.Raw("EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM archives WHERE "+committedArchiveSQL+
+		rows, err := pool.Query(t.Context(), "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM archives WHERE "+committedArchiveSQL+
 			" AND source_name = 'logs' AND meta_birth_time < 20001 AND "+tc.predicate+
-			" ORDER BY meta_birth_time DESC,id DESC LIMIT 101", args...).Scan(&plan).Error
+			" ORDER BY meta_birth_time DESC,id DESC LIMIT 101", args...)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var plan []string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, line)
+		}
+		rows.Close()
 		joined := strings.Join(plan, "\n")
 		t.Logf("%s\n%s", tc.name, joined)
 		if tc.name == "row-comparison" && (!strings.Contains(joined, "Index Cond:") || !strings.Contains(joined, "ROW(meta_birth_time, id)")) {

@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	gv "github.com/go-playground/validator/v10"
-	"github.com/go-viper/mapstructure/v2"
 	kitconfig "github.com/kochabx/kit/config"
 	"github.com/kochabx/kit/x/defaults"
 	"github.com/kochabx/kit/x/validate"
@@ -28,10 +27,11 @@ type configSnapshot struct {
 	path string
 	v    *viper.Viper
 	mu   sync.Mutex
+	base *Config
 }
 
-// WithSnapshot reads and checks the file once for all loaders in one command.
-// Typed defaults and validation remain scoped to each loader.
+// WithSnapshot reads and decodes the file once for all loaders in one command.
+// Validation remains scoped to each loader.
 func WithSnapshot(ctx context.Context, path string) (context.Context, error) {
 	v, err := readConfig(path)
 	if err != nil {
@@ -52,6 +52,7 @@ func readConfig(configPath string) (*viper.Viper, error) {
 		v.AddConfigPath(".")
 		v.AddConfigPath("/etc/strata")
 	}
+	v.SetEnvPrefix("STRATA")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 	if err := v.ReadInConfig(); err != nil {
@@ -60,56 +61,45 @@ func readConfig(configPath string) (*viper.Viper, error) {
 	return v, nil
 }
 
-func loadConfig[T any](ctx context.Context, configPath string) (*T, error) {
+func loadConfig(ctx context.Context, configPath string, scope Scope) (*Config, error) {
 	if snapshot, ok := ctx.Value(snapshotKey{}).(*configSnapshot); ok && snapshot.path == configPath {
-		return snapshot.load[T](ctx)
+		return snapshot.load(ctx, scope)
 	}
 	v, err := readConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
 	snapshot := &configSnapshot{path: configPath, v: v}
-	return snapshot.load[T](ctx)
+	return snapshot.load(ctx, scope)
 }
 
-func (s *configSnapshot) load[T any](ctx context.Context) (*T, error) {
+func (s *configSnapshot) load(ctx context.Context, scope Scope) (*Config, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	// Decode the already-read snapshot and apply command-specific validation.
-	candidate, err := defaults.New[T]()
-	if err != nil {
-		return nil, fmt.Errorf("%w: apply defaults: %w", kitconfig.ErrDecode, err)
-	}
-	if err := s.v.Unmarshal(&candidate, func(c *mapstructure.DecoderConfig) {
-		c.TagName = "json"
-		c.Squash = true
-		// Byte sizes such as "256MiB" from files and environment variables.
-		c.DecodeHook = mapstructure.ComposeDecodeHookFunc(c.DecodeHook, mapstructure.TextUnmarshallerHookFunc(), compressionLevelHook)
-	}); err != nil {
-		return nil, fmt.Errorf("%w: unmarshal: %w", kitconfig.ErrDecode, err)
-	}
-	sources, validateSourceTags := sourcesForDefaults(&candidate)
-	for i := range sources {
-		if err := defaults.Apply(&sources[i]); err != nil {
-			return nil, fmt.Errorf("%w: apply source defaults: %w", kitconfig.ErrDecode, err)
+	base := s.base
+	if base == nil {
+		candidate, err := defaults.New[Config]()
+		if err != nil {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("%w: apply defaults: %w", kitconfig.ErrDecode, err)
 		}
-	}
-	validator, err := configValidator()
-	if err != nil {
-		return nil, err
-	}
-	if err := validator.Struct(ctx, &candidate); err != nil {
-		return nil, fmt.Errorf("%w: tags: %w", kitconfig.ErrValidation, err)
-	}
-	if validateSourceTags {
-		if err := validator.Var(ctx, sources, "dive"); err != nil {
-			return nil, fmt.Errorf("%w: sources: %w", kitconfig.ErrValidation, err)
+		if err := s.v.Unmarshal(&candidate, configureMapstructure); err != nil {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("%w: unmarshal: %w", kitconfig.ErrDecode, err)
 		}
-	}
-	if custom, ok := any(&candidate).(kitconfig.Validatable); ok {
-		if err := custom.Validate(ctx); err != nil {
-			return nil, fmt.Errorf("%w: custom: %w", kitconfig.ErrValidation, err)
+		for i := range candidate.Sources {
+			if err := defaults.Apply(&candidate.Sources[i]); err != nil {
+				s.mu.Unlock()
+				return nil, fmt.Errorf("%w: apply source defaults: %w", kitconfig.ErrDecode, err)
+			}
 		}
+		base = &candidate
+		s.base = base
 	}
-	return &candidate, nil
+	s.mu.Unlock()
+
+	cfg := base.cloneForValidation()
+	if err := cfg.ValidateFor(ctx, scope); err != nil {
+		return nil, fmt.Errorf("%w: %w", kitconfig.ErrValidation, err)
+	}
+	return cfg, nil
 }

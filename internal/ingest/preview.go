@@ -16,7 +16,7 @@ func Preview(
 	scanner FileScanner,
 	processor FileProcessor,
 	req *Command,
-	emit func(PreviewEntry) error,
+	emit func(strata.PreviewEntry) error,
 ) error {
 	if req == nil || req.Mode != strata.ArchiveModeOnDemand || scanner == nil || processor == nil || emit == nil {
 		return fmt.Errorf("%w: invalid preview request", strata.ErrInvalidInput)
@@ -41,7 +41,7 @@ func Preview(
 			return err
 		}
 		retention := plan.ExcludedRetention
-		entry := PreviewEntry{
+		entry := strata.PreviewEntry{
 			Source:       file.SourceName,
 			Path:         file.Name,
 			DisplayGroup: file.DisplayGroup,

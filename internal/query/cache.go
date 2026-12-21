@@ -117,17 +117,22 @@ func (c *FrameCache) ReaderAt(object string, ra io.ReaderAt, size int64) io.Read
 	return c.ReaderAtContext(context.Background(), object, ra, size)
 }
 
+var errCachePanic = errors.New("frame cache read panic")
+
+func (c *FrameCache) shardFor(key blockKey) *frameCacheShard {
+	h := xxhash.Sum64String(key.object) ^ uint64(key.index)*0x9e3779b97f4a7c15
+	return &c.shards[h%uint64(len(c.shards))]
+}
+
 func (c *FrameCache) ReaderAtContext(ctx context.Context, object string, ra io.ReaderAt, size int64) io.ReaderAt {
 	if c == nil {
 		return ra
 	}
-	shard := &c.shards[xxhash.Sum64String(object)%uint64(len(c.shards))]
-	return &cachedReaderAt{cache: c, shard: shard, ctx: ctx, object: object, ra: ra, size: size}
+	return &cachedReaderAt{cache: c, ctx: ctx, object: object, ra: ra, size: size}
 }
 
 type cachedReaderAt struct {
 	ctx    context.Context
-	shard  *frameCacheShard
 	cache  *FrameCache
 	object string
 	ra     io.ReaderAt
@@ -162,7 +167,8 @@ func (r *cachedReaderAt) block(index int64) ([]byte, error) {
 		if err := r.ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, call, leader := r.shard.load(key, r.cache.now())
+		shard := r.cache.shardFor(key)
+		data, call, leader := shard.load(key, r.cache.now())
 		if call == nil {
 			return data, nil
 		}
@@ -177,6 +183,12 @@ func (r *cachedReaderAt) block(index int64) ([]byte, error) {
 				return call.data, call.err
 			}
 		}
+		finished := false
+		defer func() {
+			if !finished {
+				shard.finish(key, call, nil, errCachePanic, r.cache.now().Add(r.cache.ttl))
+			}
+		}()
 		data = make([]byte, min(cacheBlockBytes, r.size-start))
 		n, err := r.ra.ReadAt(data, start)
 		if n < len(data) {
@@ -187,7 +199,8 @@ func (r *cachedReaderAt) block(index int64) ([]byte, error) {
 		} else {
 			err = nil
 		}
-		r.shard.finish(key, call, data, err, r.cache.now().Add(r.cache.ttl))
+		finished = true
+		shard.finish(key, call, data, err, r.cache.now().Add(r.cache.ttl))
 		return data, err
 	}
 }

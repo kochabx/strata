@@ -16,11 +16,11 @@ type periodicArchiveFake struct {
 	err     error
 }
 
-func (f *periodicArchiveFake) Run(ctx context.Context, command *ingest.Command) (*ingest.Summary, error) {
+func (f *periodicArchiveFake) Run(ctx context.Context, command *ingest.Command) (*strata.Summary, error) {
 	f.started <- command.Mode
 	select {
 	case <-f.release:
-		return &ingest.Summary{}, f.err
+		return &strata.Summary{}, f.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

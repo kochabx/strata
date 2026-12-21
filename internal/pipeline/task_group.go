@@ -12,7 +12,6 @@ type TaskGroup struct {
 	mu      sync.Mutex
 	stopped bool
 	done    chan struct{}
-	wait    sync.Once
 }
 
 func NewTaskGroup() *TaskGroup {
@@ -42,28 +41,32 @@ func (g *TaskGroup) Context(parent context.Context) (context.Context, context.Ca
 
 func (g *TaskGroup) Shutdown() {
 	g.cancel()
-	g.stop()
-}
-
-func (g *TaskGroup) Drain() {
-	g.stop()
-	g.Wait()
-}
-
-func (g *TaskGroup) stop() {
-	g.mu.Lock()
-	if g.stopped {
-		g.mu.Unlock()
-		return
-	}
-	g.stopped = true
-	g.mu.Unlock()
-	g.wait.Do(func() {
+	if g.markStopped() {
 		go func() {
 			g.wg.Wait()
 			close(g.done)
 		}()
-	})
+	}
+}
+
+func (g *TaskGroup) Drain() {
+	if g.markStopped() {
+		g.wg.Wait()
+		close(g.done)
+	} else {
+		<-g.done
+	}
+	g.cancel()
+}
+
+func (g *TaskGroup) markStopped() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return false
+	}
+	g.stopped = true
+	return true
 }
 
 func (g *TaskGroup) Wait() {

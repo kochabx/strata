@@ -33,7 +33,7 @@ func (o *Observations) auditFailure() {
 	o.auditFailures++
 }
 
-func (o *Observations) record(source string, stats Stats, duration time.Duration, err error) {
+func (o *Observations) record(source string, stats strata.Stats, duration time.Duration, err error) {
 	if o == nil {
 		return
 	}

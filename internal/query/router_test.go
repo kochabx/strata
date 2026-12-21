@@ -743,7 +743,7 @@ func TestRestrictedArchiveReadChecksSourceBeforeOpeningObject(t *testing.T) {
 	})
 	ctx := strata.WithPrincipal(t.Context(), &strata.Principal{AllowedSources: []string{"allowed"}})
 	_, err := router.Read(ctx, ReadRequest{ArchiveID: 1})
-	if !errors.Is(err, strata.ErrForbidden) || objects.reads.Load() != 0 {
+	if !errors.Is(err, strata.ErrNotFound) || objects.reads.Load() != 0 {
 		t.Fatalf("read returned %v with %d object reads", err, objects.reads.Load())
 	}
 }
@@ -793,5 +793,56 @@ func TestArchiveOutsideWindowDoesNotHideLiveFile(t *testing.T) {
 	}})
 	if err != nil || !slices.Contains(names(result.Files), "local:same.log") {
 		t.Fatalf("live file hidden by archive outside query: %+v, %v", result, err)
+	}
+}
+
+type panicReaderAt struct{ shouldPanic bool }
+
+func (p panicReaderAt) ReadAt(dst []byte, off int64) (int, error) {
+	if p.shouldPanic {
+		panic("boom")
+	}
+	clear(dst)
+	return len(dst), nil
+}
+
+func TestFrameCacheShardsByBlockAndPanicSafe(t *testing.T) {
+	cache := NewFrameCache(16*cacheBlockBytes, time.Minute)
+	if len(cache.shards) < 2 {
+		t.Fatalf("expected multiple shards, got %d", len(cache.shards))
+	}
+	// Verify blocks of a single object span multiple shards.
+	shardSeen := make(map[*frameCacheShard]bool)
+	for i := range int64(16) {
+		shardSeen[cache.shardFor(blockKey{object: "hot.log.zst", index: i})] = true
+	}
+	if len(shardSeen) < 2 {
+		t.Fatalf("single object blocks mapped to only %d shard(s)", len(shardSeen))
+	}
+	// Verify panic during ReadAt cleans up inflight entry.
+	ra := cache.ReaderAtContext(t.Context(), "hot.log.zst", panicReaderAt{shouldPanic: true}, cacheBlockBytes)
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = ra.ReadAt(make([]byte, 8), 0)
+	}()
+	raOK := cache.ReaderAtContext(t.Context(), "hot.log.zst", panicReaderAt{shouldPanic: false}, cacheBlockBytes)
+	if _, err := raOK.ReadAt(make([]byte, 8), 0); err != nil {
+		t.Fatalf("expected subsequent read after panic to succeed, got %v", err)
+	}
+}
+
+func TestRestrictedCheckStatusHidesArchiveAndForbidsJobs(t *testing.T) {
+	router := NewRouter(Config{Mode: strata.ModeArchive}, Deps{
+		Archives: &memArchives{files: []*strata.File{{
+			ID: 1, SourceName: "secret", Name: "secret.log",
+			Object: strata.ArchivedObject{Key: "secret.log", Size: 7},
+		}}},
+	})
+	ctx := strata.WithPrincipal(t.Context(), &strata.Principal{AllowedSources: []string{"allowed"}})
+	if _, err := router.CheckStatus(ctx, StatusRequest{ArchiveID: 1}); !errors.Is(err, strata.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unauthorized archive_id, got %v", err)
+	}
+	if _, err := router.CheckStatus(ctx, StatusRequest{JobID: "job-1"}); !errors.Is(err, strata.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for restricted job_id, got %v", err)
 	}
 }

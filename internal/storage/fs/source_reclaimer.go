@@ -22,10 +22,7 @@ func (c SourceReclaimer) RemoveSource(ctx context.Context, file *strata.Prepared
 	if err := ctx.Err(); err != nil {
 		return reclaimError(strata.ReclaimContextCanceled, context.Cause(ctx))
 	}
-	if _, err := os.Lstat(file.OriginalFile.SourcePath); err != nil {
-		return reclaimError(strata.ReclaimVerifyFailed, err)
-	}
-	source, err := preparedSource(file)
+	source, err := PreparedSource(file)
 	if err != nil {
 		return reclaimError(strata.ReclaimOpenFailed, err)
 	}

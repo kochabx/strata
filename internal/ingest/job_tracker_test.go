@@ -7,18 +7,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kochabx/strata/internal/strata"
 )
 
-type testProgress struct {
-	Completed int
-	Total     int
-}
-
 func TestTrackerDoesNotCompleteCanceledTask(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
 
-	task, err := tracker.Create(jobKindArchive, testProgress{})
+	task, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,43 +35,43 @@ func TestTrackerDoesNotCompleteCanceledTask(t *testing.T) {
 }
 
 func TestTrackerDoesNotUpdateAfterTerminalState(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
 
-	task, err := tracker.Create(jobKindArchive, testProgress{})
+	task, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.Update(task.ID(), func(progress *testProgress) { progress.Total++ }); err != nil {
+	if err := tracker.Update(task.ID(), func(progress *archiveProgress) { progress.Total++ }); err != nil {
 		t.Fatal(err)
 	}
 	if err := tracker.Fail(task.ID(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.Update(task.ID(), func(progress *testProgress) { progress.Completed++ }); !errors.Is(err, errJobTransition) {
+	if err := tracker.Update(task.ID(), func(progress *archiveProgress) { progress.Completed++ }); !errors.Is(err, errJobTransition) {
 		t.Fatalf("Update() error = %v, want %v", err, errJobNotFound)
 	}
 }
 
 func TestTrackerSnapshotContainsLifecycleAndProgress(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
 
-	task, err := tracker.Create(jobKindArchive, testProgress{Total: 2})
+	task, err := tracker.Create(archiveProgress{Total: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := tracker.Start(task.ID()); err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.Update(task.ID(), func(progress *testProgress) { progress.Completed++ }); err != nil {
+	if err := tracker.Update(task.ID(), func(progress *archiveProgress) { progress.Completed++ }); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := tracker.Snapshot(task.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.jobKind != jobKindArchive || snapshot.Status != JobRunning {
+	if snapshot.Status != strata.JobRunning {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
 	if snapshot.Progress.Total != 2 || snapshot.Progress.Completed != 1 {
@@ -92,7 +89,7 @@ func TestTrackerSnapshotContainsLifecycleAndProgress(t *testing.T) {
 }
 
 func TestTrackerReturnsNotFound(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
 
 	if err := tracker.Start("missing"); !errors.Is(err, errJobNotFound) {
@@ -104,20 +101,20 @@ func TestTrackerReturnsNotFound(t *testing.T) {
 }
 
 func TestTrackerRejectsCreateAfterClose(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	tracker.Close()
 
-	if _, err := tracker.Create(jobKindArchive, testProgress{}); !errors.Is(err, errJobTrackerClosed) {
+	if _, err := tracker.Create(archiveProgress{}); !errors.Is(err, errJobTrackerClosed) {
 		t.Fatalf("Create() error = %v, want %v", err, errJobTrackerClosed)
 	}
 }
 
 func TestTrackerUsesInjectedClock(t *testing.T) {
 	now := time.Date(2026, time.August, 14, 12, 0, 0, 0, time.UTC)
-	tracker := newJobTracker[testProgress](withJobClock(func() time.Time { return now }))
+	tracker := newJobTracker(withJobClock(func() time.Time { return now }))
 	defer tracker.Close()
 
-	task, err := tracker.Create(jobKindArchive, testProgress{})
+	task, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,10 +134,10 @@ func TestTrackerUsesInjectedClock(t *testing.T) {
 }
 
 func TestTrackerRetainsTerminalTask(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
 
-	task, err := tracker.Create(jobKindArchive, testProgress{})
+	task, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,9 +154,9 @@ func TestTrackerRetainsTerminalTask(t *testing.T) {
 
 func TestTrackerExpiresHistoryAndBoundsCapacity(t *testing.T) {
 	now := time.Date(2026, 10, 21, 0, 0, 0, 0, time.UTC)
-	tracker := newJobTracker[testProgress](withJobClock(func() time.Time { return now }), withJobRetention(time.Hour, 1))
+	tracker := newJobTracker(withJobClock(func() time.Time { return now }), withJobRetention(time.Hour, 1))
 	defer tracker.Close()
-	first, err := tracker.Create(jobKindArchive, testProgress{})
+	first, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +164,7 @@ func TestTrackerExpiresHistoryAndBoundsCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Minute)
-	second, err := tracker.Create(jobKindArchive, testProgress{})
+	second, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,11 +191,11 @@ func TestTrackerExpiresHistoryAndBoundsCapacity(t *testing.T) {
 func BenchmarkTrackerUpdate(b *testing.B) {
 	for _, count := range []int{1, 64} {
 		b.Run(fmt.Sprintf("tasks=%d", count), func(b *testing.B) {
-			tracker := newJobTracker[testProgress]()
+			tracker := newJobTracker()
 			defer tracker.Close()
 			ids := make([]string, count)
 			for i := range ids {
-				task, err := tracker.Create(jobKindArchive, testProgress{})
+				task, err := tracker.Create(archiveProgress{})
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -209,7 +206,7 @@ func BenchmarkTrackerUpdate(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				id := ids[int(worker.Add(1)-1)%len(ids)]
 				for pb.Next() {
-					if err := tracker.Update(id, func(p *testProgress) { p.Completed++ }); err != nil {
+					if err := tracker.Update(id, func(p *archiveProgress) { p.Completed++ }); err != nil {
 						b.Error(err)
 						return
 					}
@@ -220,13 +217,13 @@ func BenchmarkTrackerUpdate(b *testing.B) {
 }
 
 func TestTrackerUpdatesIndependentTasksConcurrently(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
-	first, err := tracker.Create(jobKindArchive, testProgress{})
+	first, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := tracker.Create(jobKindArchive, testProgress{})
+	second, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +232,7 @@ func TestTrackerUpdatesIndependentTasksConcurrently(t *testing.T) {
 	defer unblock.Do(func() { close(release) })
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- tracker.Update(first.ID(), func(p *testProgress) {
+		firstDone <- tracker.Update(first.ID(), func(p *archiveProgress) {
 			close(started)
 			<-release
 			p.Completed++
@@ -243,7 +240,7 @@ func TestTrackerUpdatesIndependentTasksConcurrently(t *testing.T) {
 	}()
 	<-started
 	secondDone := make(chan error, 1)
-	go func() { secondDone <- tracker.Update(second.ID(), func(p *testProgress) { p.Completed++ }) }()
+	go func() { secondDone <- tracker.Update(second.ID(), func(p *archiveProgress) { p.Completed++ }) }()
 	select {
 	case err := <-secondDone:
 		if err != nil {
@@ -259,13 +256,13 @@ func TestTrackerUpdatesIndependentTasksConcurrently(t *testing.T) {
 }
 
 func TestTrackerConcurrentUpdatesPreserveCounts(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
 	const tasks, workers, updates = 4, 8, 1000
 	ids := make([]string, tasks)
 	var wg sync.WaitGroup
 	for i := range ids {
-		task, err := tracker.Create(jobKindArchive, testProgress{})
+		task, err := tracker.Create(archiveProgress{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +270,7 @@ func TestTrackerConcurrentUpdatesPreserveCounts(t *testing.T) {
 		for range workers {
 			wg.Go(func() {
 				for range updates {
-					if err := tracker.Update(task.ID(), func(p *testProgress) { p.Completed++ }); err != nil {
+					if err := tracker.Update(task.ID(), func(p *archiveProgress) { p.Completed++ }); err != nil {
 						t.Error(err)
 						return
 					}
@@ -294,8 +291,8 @@ func TestTrackerConcurrentUpdatesPreserveCounts(t *testing.T) {
 }
 
 func TestTrackerCloseWaitsForActiveUpdate(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
-	task, err := tracker.Create(jobKindArchive, testProgress{})
+	tracker := newJobTracker()
+	task, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +301,7 @@ func TestTrackerCloseWaitsForActiveUpdate(t *testing.T) {
 	defer unblock.Do(func() { close(release) })
 	updated := make(chan error, 1)
 	go func() {
-		updated <- tracker.Update(task.ID(), func(p *testProgress) {
+		updated <- tracker.Update(task.ID(), func(p *archiveProgress) {
 			close(started)
 			<-release
 			p.Completed++
@@ -331,15 +328,15 @@ func TestTrackerCloseWaitsForActiveUpdate(t *testing.T) {
 		t.Fatal("tracker did not close after update finished")
 	}
 	called := false
-	if err := tracker.Update(task.ID(), func(*testProgress) { called = true }); !errors.Is(err, errJobTrackerClosed) || called {
+	if err := tracker.Update(task.ID(), func(*archiveProgress) { called = true }); !errors.Is(err, errJobTrackerClosed) || called {
 		t.Fatalf("closed update=%v called=%v", err, called)
 	}
 }
 
 func TestSnapshotCaptureTimesMatchDatabasePrecisionAndNeverRegress(t *testing.T) {
-	tracker := newJobTracker[testProgress]()
+	tracker := newJobTracker()
 	defer tracker.Close()
-	job, err := tracker.Create(jobKindArchive, testProgress{})
+	job, err := tracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}

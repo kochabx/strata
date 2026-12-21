@@ -1,4 +1,4 @@
-package restore
+package storage
 
 import (
 	"context"
@@ -20,7 +20,7 @@ func TestInventoryBudgetIncludesMergeInputsAndOutputs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if b.used != 12 {
+	if b.used != 14 {
 		t.Fatalf("used=%d", b.used)
 	}
 	if _, err := s.finish(context.Background()); err == nil {
@@ -42,7 +42,7 @@ func TestInventoryBudgetReleasesMergedInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer keys.file.Close()
-	if s.budget.used != 12 || s.budget.peak != 24 {
+	if s.budget.used != 14 || s.budget.peak != 28 {
 		t.Fatalf("budget=%+v", s.budget)
 	}
 }
@@ -53,7 +53,7 @@ func TestInventoryWriterPreservesFreeSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	w := inventoryWriter{f, &inventoryBudget{options: ReconcileOptions{DiskSpace: func(*os.File) (uint64, error) { return 0, nil }, MinFreeBytes: 1 << 62}}}
+	w := &inventoryWriter{file: f, budget: &inventoryBudget{options: ReconcileOptions{DiskSpace: func(*os.File) (uint64, error) { return 0, nil }, MinFreeBytes: 1 << 62}}}
 	if _, err := w.Write([]byte("data")); err == nil {
 		t.Fatal("expected reserve error")
 	}

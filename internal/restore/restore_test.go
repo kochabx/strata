@@ -340,7 +340,7 @@ func newTestRestoreService(
 	outputDir string,
 	decompress bool,
 	files []*strata.File,
-	storage ObjectStore,
+	storage ObjectReader,
 ) *Service {
 	t.Helper()
 	mode := ModeMerge

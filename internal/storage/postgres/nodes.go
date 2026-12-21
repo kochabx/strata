@@ -8,18 +8,6 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-type nodeRecord struct {
-	MachineID    string `gorm:"primaryKey"`
-	InstanceID   string
-	AdvertiseURL string `gorm:"column:advertise_url"`
-	Sources      string `gorm:"type:jsonb"`
-	Version      string
-	LeaseUntil   time.Time
-	UpdatedAt    time.Time
-}
-
-func (nodeRecord) TableName() string { return "agent_nodes" }
-
 // RenewNode registers or refreshes an agent lease. A restarted agent with a new
 // instance ID replaces the old row in place.
 func (r *Repository) RenewNode(ctx context.Context, node strata.NodeLease, ttl time.Duration) error {
@@ -27,9 +15,9 @@ func (r *Repository) RenewNode(ctx context.Context, node strata.NodeLease, ttl t
 	if err != nil {
 		return err
 	}
-	return r.db.WithContext(ctx).Exec(`
+	_, err = r.pool.Exec(ctx, `
 INSERT INTO agent_nodes (machine_id, instance_id, advertise_url, sources, version, lease_until, updated_at)
-VALUES (?, ?, ?, ?::jsonb, ?, clock_timestamp() + (? * interval '1 millisecond'), clock_timestamp())
+VALUES ($1, $2, $3, $4::jsonb, $5, clock_timestamp() + ($6 * interval '1 millisecond'), clock_timestamp())
 ON CONFLICT (machine_id) DO UPDATE SET
     instance_id = EXCLUDED.instance_id,
     advertise_url = EXCLUDED.advertise_url,
@@ -37,40 +25,62 @@ ON CONFLICT (machine_id) DO UPDATE SET
     version = EXCLUDED.version,
     lease_until = EXCLUDED.lease_until,
     updated_at = EXCLUDED.updated_at`,
-		node.MachineID, node.InstanceID, node.AdvertiseURL, string(sources), node.Version, ttl.Milliseconds()).Error
+		node.MachineID, node.InstanceID, node.AdvertiseURL, string(sources), node.Version, ttl.Milliseconds(),
+	)
+	return queryError(ctx, err)
 }
 
 // ReleaseNode deletes the lease only if it still belongs to this instance, so a
 // late shutdown of an old process never removes its restarted successor.
 func (r *Repository) ReleaseNode(ctx context.Context, machineID, instanceID string) error {
-	return r.db.WithContext(ctx).Exec(
-		"DELETE FROM agent_nodes WHERE machine_id = ? AND instance_id = ?", machineID, instanceID).Error
+	_, err := r.pool.Exec(ctx,
+		"DELETE FROM agent_nodes WHERE machine_id = $1 AND instance_id = $2",
+		machineID, instanceID,
+	)
+	return queryError(ctx, err)
 }
 
 // ListActiveNodes returns agents whose lease has not expired.
 func (r *Repository) ListActiveNodes(ctx context.Context) ([]strata.NodeLease, error) {
-	var rows []nodeRecord
-	if err := r.db.WithContext(ctx).Where("lease_until > clock_timestamp()").
-		Order("machine_id").Find(&rows).Error; err != nil {
+	rows, err := r.pool.Query(ctx, `
+SELECT machine_id, instance_id, advertise_url, sources, version, lease_until, updated_at
+FROM agent_nodes
+WHERE lease_until > clock_timestamp()
+ORDER BY machine_id`)
+	if err != nil {
 		return nil, queryError(ctx, err)
 	}
-	nodes := make([]strata.NodeLease, 0, len(rows))
-	for _, row := range rows {
-		node := strata.NodeLease{
-			MachineID: row.MachineID, InstanceID: row.InstanceID, AdvertiseURL: row.AdvertiseURL,
-			Version: row.Version, LeaseUntil: row.LeaseUntil, UpdatedAt: row.UpdatedAt, Sources: []string{},
+	defer rows.Close()
+
+	var nodes []strata.NodeLease
+	for rows.Next() {
+		var (
+			node    strata.NodeLease
+			sources []byte
+		)
+		if err := rows.Scan(&node.MachineID, &node.InstanceID, &node.AdvertiseURL, &sources, &node.Version, &node.LeaseUntil, &node.UpdatedAt); err != nil {
+			return nil, queryError(ctx, err)
 		}
-		if err := json.Unmarshal([]byte(row.Sources), &node.Sources); err != nil {
+		node.Sources = []string{}
+		if err := json.Unmarshal(sources, &node.Sources); err != nil {
 			return nil, err
 		}
 		nodes = append(nodes, node)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, queryError(ctx, err)
 	}
 	return nodes, nil
 }
 
 // PruneExpiredNodes removes agents whose lease expired more than `after` ago.
 func (r *Repository) PruneExpiredNodes(ctx context.Context, after time.Duration) (int64, error) {
-	result := r.db.WithContext(ctx).Exec(
-		"DELETE FROM agent_nodes WHERE lease_until < clock_timestamp() - (? * interval '1 millisecond')", after.Milliseconds())
-	return result.RowsAffected, result.Error
+	tag, err := r.pool.Exec(ctx,
+		"DELETE FROM agent_nodes WHERE lease_until < clock_timestamp() - ($1 * interval '1 millisecond')",
+		after.Milliseconds(),
+	)
+	if err != nil {
+		return 0, queryError(ctx, err)
+	}
+	return tag.RowsAffected(), nil
 }

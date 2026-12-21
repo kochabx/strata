@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -14,7 +15,25 @@ func (r *Router) ListNodes(ctx context.Context) ([]strata.NodeLease, error) {
 		return []strata.NodeLease{}, nil
 	}
 	nodes, err := r.deps.Nodes.Nodes(ctx)
-	return nodes, err
+	if err != nil {
+		return nil, err
+	}
+	principal := strata.PrincipalFrom(ctx)
+	if principal == nil || len(principal.AllowedSources) == 0 {
+		return nodes, nil
+	}
+	filtered := make([]strata.NodeLease, 0, len(nodes))
+	for _, node := range nodes {
+		allowed := slices.DeleteFunc(slices.Clone(node.Sources), func(src string) bool {
+			return principal.CheckSource(src) != nil
+		})
+		if len(allowed) == 0 {
+			continue
+		}
+		node.Sources = allowed
+		filtered = append(filtered, node)
+	}
+	return filtered, nil
 }
 
 // StatusRequest asks for a job's status, an archive's storage state, or both.
@@ -45,8 +64,12 @@ func (r *Router) CheckStatus(ctx context.Context, req StatusRequest) (StatusResu
 	if req.JobID == "" && req.ArchiveID <= 0 {
 		return StatusResult{}, fmt.Errorf("%w: supply a job ID or an archive ID", strata.ErrInvalidInput)
 	}
+	principal := strata.PrincipalFrom(ctx)
 	var result StatusResult
 	if req.JobID != "" {
+		if principal != nil && len(principal.AllowedSources) > 0 {
+			return result, strata.ErrForbidden
+		}
 		if r.deps.Jobs == nil {
 			return result, fmt.Errorf("%w: job status is not available in this mode", strata.ErrInvalidInput)
 		}
@@ -61,8 +84,8 @@ func (r *Router) CheckStatus(ctx context.Context, req StatusRequest) (StatusResu
 		if err != nil {
 			return result, err
 		}
-		if err := strata.PrincipalFrom(ctx).CheckSource(f.SourceName); err != nil {
-			return result, err
+		if principal.CheckSource(f.SourceName) != nil {
+			return result, fmt.Errorf("%w: archive %d", strata.ErrNotFound, req.ArchiveID)
 		}
 		status := &ArchiveStatus{File: FileInfoOf(f), Availability: f.Object.Availability, CheckedAt: f.Object.CheckedAt}
 		if r.deps.Thaw != nil {

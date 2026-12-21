@@ -50,15 +50,19 @@ func TestPageRequestRejectsInvalidLimitsAndCursors(t *testing.T) {
 	}
 }
 
-func TestPageRequestAcceptsLargeLimits(t *testing.T) {
+func TestPageRequestRejectsExcessiveLimits(t *testing.T) {
 	for _, limit := range []int{2000, 1000000} {
 		page := PageRequest{Limit: limit}
-		if err := page.Validate(); err != nil {
-			t.Fatalf("Validate() rejected limit %d: %v", limit, err)
+		if err := page.Validate(); err == nil {
+			t.Fatalf("Validate() accepted excessive limit %d", limit)
 		}
-		if got := page.EffectiveLimit(); got != limit {
-			t.Fatalf("EffectiveLimit() = %d, want %d", got, limit)
-		}
+	}
+	page := PageRequest{Limit: MaxPageLimit}
+	if err := page.Validate(); err != nil {
+		t.Fatalf("Validate() rejected MaxPageLimit %d: %v", MaxPageLimit, err)
+	}
+	if got := page.EffectiveLimit(); got != MaxPageLimit {
+		t.Fatalf("EffectiveLimit() = %d, want %d", got, MaxPageLimit)
 	}
 }
 

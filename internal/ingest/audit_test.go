@@ -12,17 +12,17 @@ import (
 
 type memoryAudit struct {
 	AuditStore
-	jobs      map[string]JobRecord
-	reclaim   map[string]ReclaimRecord
+	jobs      map[string]strata.JobRecord
+	reclaim   map[string]strata.ReclaimRecord
 	createErr error
 }
 
-func (a *memoryAudit) SaveJob(_ context.Context, r JobRecord) error {
+func (a *memoryAudit) SaveJob(_ context.Context, r strata.JobRecord) error {
 	a.jobs[r.ID] = r
 	return nil
 }
 
-func (a *memoryAudit) LoadJob(_ context.Context, id string) (*JobRecord, error) {
+func (a *memoryAudit) LoadJob(_ context.Context, id string) (*strata.JobRecord, error) {
 	r, ok := a.jobs[id]
 	if !ok {
 		return nil, strata.ErrNotFound
@@ -30,7 +30,7 @@ func (a *memoryAudit) LoadJob(_ context.Context, id string) (*JobRecord, error) 
 	return &r, nil
 }
 
-func (a *memoryAudit) CreateReclaim(_ context.Context, r *ReclaimRecord) error {
+func (a *memoryAudit) CreateReclaim(_ context.Context, r *strata.ReclaimRecord) error {
 	if a.createErr != nil {
 		return a.createErr
 	}
@@ -40,12 +40,12 @@ func (a *memoryAudit) CreateReclaim(_ context.Context, r *ReclaimRecord) error {
 	return nil
 }
 
-func (a *memoryAudit) FinishReclaim(_ context.Context, r *ReclaimRecord) error {
+func (a *memoryAudit) FinishReclaim(_ context.Context, r *strata.ReclaimRecord) error {
 	a.reclaim[r.ID] = *r
 	return nil
 }
 
-func (a *memoryAudit) ClaimReclaim(_ context.Context, id, machine string) (*ReclaimRecord, error) {
+func (a *memoryAudit) ClaimReclaim(_ context.Context, id, machine string) (*strata.ReclaimRecord, error) {
 	r, ok := a.reclaim[id]
 	if !ok || r.MachineID != machine {
 		return nil, strata.ErrArchiveBusy
@@ -59,8 +59,8 @@ func TestReclaimAuditFailurePreventsDeletion(t *testing.T) {
 	store := &protocolStore{objects: map[string][]byte{}}
 	service, path := protocolService(t, repo, store, false)
 	service.audit = &memoryAudit{
-		jobs:      map[string]JobRecord{},
-		reclaim:   map[string]ReclaimRecord{},
+		jobs:      map[string]strata.JobRecord{},
+		reclaim:   map[string]strata.ReclaimRecord{},
 		createErr: errors.New("database unavailable"),
 	}
 	if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}); err != nil {
@@ -78,7 +78,7 @@ func TestReclaimRetryUsesCommittedSnapshot(t *testing.T) {
 			store := &protocolStore{objects: map[string][]byte{}}
 			service, path := protocolService(t, repo, store, false)
 			service.planner.sources["default"].StoreGroup = "mapped/app.log"
-			audit := &memoryAudit{jobs: map[string]JobRecord{}, reclaim: map[string]ReclaimRecord{}}
+			audit := &memoryAudit{jobs: map[string]strata.JobRecord{}, reclaim: map[string]strata.ReclaimRecord{}}
 			service.audit = audit
 			original := service.processor
 			service.processor = failingCleaner{original}
@@ -89,7 +89,7 @@ func TestReclaimRetryUsesCommittedSnapshot(t *testing.T) {
 			if len(audit.reclaim) != 1 {
 				t.Fatalf("records=%v", audit.reclaim)
 			}
-			var record ReclaimRecord
+			var record strata.ReclaimRecord
 			for _, r := range audit.reclaim {
 				record = r
 			}
@@ -116,9 +116,9 @@ func TestReclaimRetryUsesCommittedSnapshot(t *testing.T) {
 					t.Fatal("source retained")
 				}
 			}
-			service.taskTracker = newJobTracker[archiveProgress](withJobRetention(time.Nanosecond, 1))
+			service.taskTracker = newJobTracker(withJobRetention(time.Nanosecond, 1))
 			status, err := service.Status(context.Background(), summary.ID)
-			if err != nil || status.Status != JobComplete {
+			if err != nil || status.Status != strata.JobComplete {
 				t.Fatalf("durable task status=%+v err=%v", status, err)
 			}
 		})
@@ -127,7 +127,7 @@ func TestReclaimRetryUsesCommittedSnapshot(t *testing.T) {
 
 type unavailableJobAudit struct{ AuditStore }
 
-func (unavailableJobAudit) SaveJob(context.Context, JobRecord) error {
+func (unavailableJobAudit) SaveJob(context.Context, strata.JobRecord) error {
 	return errors.New("audit unavailable")
 }
 
@@ -138,7 +138,7 @@ func TestAuditFailureCancelsDiscoveryBeforeDraining(t *testing.T) {
 	}
 	defer service.Close()
 	service.audit = unavailableJobAudit{}
-	job, err := service.taskTracker.Create(jobKindArchive, archiveProgress{})
+	job, err := service.taskTracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}

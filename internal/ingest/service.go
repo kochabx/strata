@@ -25,11 +25,14 @@ type Service struct {
 	pusher    FilePusher
 	diskUsage strata.DiskUsageReader
 
-	taskTracker *jobTracker[archiveProgress]
+	taskTracker *jobTracker
 	persisted   sync.Map // job IDs already written to the audit store
 	tasks       *pipeline.TaskGroup
 
 	serial       chan struct{}
+	activeMu     sync.Mutex
+	activeMode   strata.ArchiveMode
+	activeCancel context.CancelFunc
 	finalCtx     context.Context
 	stopFinal    context.CancelFunc
 	shutdownOnce sync.Once
@@ -74,7 +77,7 @@ func NewService(
 		planner:     planner,
 		processor:   processor,
 		pusher:      pusher,
-		taskTracker: newJobTracker[archiveProgress](),
+		taskTracker: newJobTracker(),
 		tasks:       pipeline.NewTaskGroup(),
 
 		serial: make(chan struct{}, 1),
@@ -88,8 +91,9 @@ func NewService(
 }
 
 // Run waits for the instance's execution slot and performs the archive in
-// the caller's context. A canceled waiter never creates a job.
-func (s *Service) Run(ctx context.Context, req *Command) (*Summary, error) {
+// the caller's context. A canceled waiter never creates a job. Disk-pressure
+// runs preempt any active scheduled push so emergency reclaim does not wait.
+func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error) {
 	if err := validateArchiveRequest(req); err != nil {
 		return nil, err
 	}
@@ -100,6 +104,13 @@ func (s *Service) Run(ctx context.Context, req *Command) (*Summary, error) {
 	defer finish()
 	ctx, cancel := s.tasks.Context(ctx)
 	defer cancel()
+	if req.Mode == strata.ArchiveModeDiskPressure {
+		s.activeMu.Lock()
+		if s.activeCancel != nil && s.activeMode == strata.ArchiveModeScheduled {
+			s.activeCancel()
+		}
+		s.activeMu.Unlock()
+	}
 	select {
 	case s.serial <- struct{}{}:
 		defer func() { <-s.serial }()
@@ -112,24 +123,36 @@ func (s *Service) Run(ctx context.Context, req *Command) (*Summary, error) {
 	if err := s.tasks.Err(); err != nil {
 		return nil, err
 	}
-	job, err := s.taskTracker.Create(jobKindArchive, archiveProgress{Mode: req.Mode})
+	runCtx, cancelRun := context.WithCancel(ctx)
+	s.activeMu.Lock()
+	s.activeMode = req.Mode
+	s.activeCancel = cancelRun
+	s.activeMu.Unlock()
+	defer func() {
+		s.activeMu.Lock()
+		s.activeMode = ""
+		s.activeCancel = nil
+		s.activeMu.Unlock()
+		cancelRun()
+	}()
+	job, err := s.taskTracker.Create(archiveProgress{Mode: req.Mode})
 	if err != nil {
 		return nil, err
 	}
 	id := job.ID()
-	defer s.persistFinalJob(ctx, id)
-	if err := s.persistJob(ctx, id); err != nil {
+	defer s.persistFinalJob(runCtx, id)
+	if err := s.persistJob(runCtx, id); err != nil {
 		s.observations.auditFailure()
 		s.markCanceled(id, err)
 		return nil, fmt.Errorf("admit archive job: %w", err)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := runCtx.Err(); err != nil {
 		s.markCanceled(id, err)
 		return nil, fmt.Errorf("admit archive job: %w", err)
 	}
-	stopHeartbeat := s.heartbeat(ctx, id)
+	stopHeartbeat := s.heartbeat(runCtx, id)
 	defer stopHeartbeat()
-	result, err := s.runArchive(ctx, id, req)
+	result, err := s.runArchive(runCtx, id, req)
 	return &result, err
 }
 
@@ -157,7 +180,7 @@ func validateArchiveRequest(req *Command) error {
 }
 
 // Status returns the archive job status
-func (s *Service) Status(ctx context.Context, taskID string) (*Job, error) {
+func (s *Service) Status(ctx context.Context, taskID string) (*strata.Job, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -207,6 +230,14 @@ func (s *Service) Stop(ctx context.Context) error {
 	}
 	s.release()
 	return nil
+}
+
+func (s *Service) cleanupContext(ctx context.Context) (context.Context, func()) {
+	base := context.WithoutCancel(ctx)
+	if s.finalCtx == nil {
+		return base, func() {}
+	}
+	return pipeline.JoinContexts(base, s.finalCtx)
 }
 
 func (s *Service) release() {

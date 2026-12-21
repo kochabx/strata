@@ -3,38 +3,36 @@ package app
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kochabx/strata/internal/config"
-	"gorm.io/gorm"
 )
 
-func initializeCheckDatabase(ctx context.Context, configPath string) (*gorm.DB, func(), error) {
+func initializeCheckDatabase(ctx context.Context, configPath string) (*pgxpool.Pool, func(), error) {
 	databaseSettings, err := config.LoadDatabase(ctx, configPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	database := databaseSettings.Database
-	client, cleanup, err := provideDatabase(database)
+	client, cleanup, err := provideDatabase(databaseSettings.Database)
 	if err != nil {
 		return nil, nil, err
 	}
-	db := provideGormDB(client)
-	return db, cleanup, nil
+	return client.Pool(), cleanup, nil
 }
 
 func initializeMigrateRuntime(ctx context.Context, configPath string) (*MigrateRuntime, func(), error) {
-	db, cleanup, err := initializeCheckDatabase(ctx, configPath)
+	pool, cleanup, err := initializeCheckDatabase(ctx, configPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	return newMigrateRuntime(provideMigrator(db)), cleanup, nil
+	return newMigrateRuntime(provideMigrator(pool)), cleanup, nil
 }
 
 func initializeAuditRuntime(ctx context.Context, configPath string) (*auditRuntime, func(), error) {
-	db, cleanup, err := initializeCheckDatabase(ctx, configPath)
+	pool, cleanup, err := initializeCheckDatabase(ctx, configPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	return newAuditRuntime(provideArchiveRepository(db)), cleanup, nil
+	return newAuditRuntime(provideArchiveRepository(pool)), cleanup, nil
 }
 
 func initializeStorageAdmin(ctx context.Context, configPath string) (StorageAdmin, error) {
@@ -46,26 +44,21 @@ func initializeStorageAdmin(ctx context.Context, configPath string) (StorageAdmi
 }
 
 func initializeReconcileRuntime(ctx context.Context, configPath string) (*reconcileRuntime, func(), error) {
-	databaseStorageSettings, err := config.LoadDatabaseStorage(ctx, configPath)
+	settings, err := config.LoadDatabaseStorage(ctx, configPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	database := databaseStorageSettings.Database
-	client, cleanup, err := provideDatabase(database)
+	client, cleanup, err := provideDatabase(settings.Database)
 	if err != nil {
 		return nil, nil, err
 	}
-	db := provideGormDB(client)
-	repository := provideArchiveRepository(db)
-	storage := databaseStorageSettings.Storage
-	s3 := storage.S3
-	admin, err := provideS3Admin(ctx, s3)
+	repository := provideArchiveRepository(client.Pool())
+	admin, err := provideS3Admin(ctx, settings.Storage.S3)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	appReconcileRuntime := newReconcileRuntime(repository, admin)
-	return appReconcileRuntime, cleanup, nil
+	return newReconcileRuntime(repository, admin), cleanup, nil
 }
 
 func initializeThawRuntime(ctx context.Context, configPath string) (*thawRuntime, func(), error) {

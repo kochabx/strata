@@ -36,9 +36,14 @@ func NewRemote(server, token string) (*Remote, error) {
 }
 
 type envelope[T any] struct {
-	Code int    `json:"code"`
-	Msg  string `json:"msg"`
+	Code string `json:"code"`
 	Data T      `json:"data"`
+}
+
+type problemResponse struct {
+	Status int    `json:"status"`
+	Title  string `json:"title"`
+	Detail string `json:"detail"`
 }
 
 func (r *Remote) do(ctx context.Context, method, path string, params url.Values, body, out any) error {
@@ -68,14 +73,18 @@ func (r *Remote) do(ctx context.Context, method, path string, params url.Values,
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return err
-	}
+	limited := io.LimitReader(resp.Body, 64<<20)
 	if resp.StatusCode != http.StatusOK {
-		var e envelope[jsontext.Value]
-		_ = json.Unmarshal(data, &e)
-		msg := e.Msg
+		data, err := io.ReadAll(limited)
+		if err != nil {
+			return err
+		}
+		var problem problemResponse
+		_ = json.Unmarshal(data, &problem)
+		msg := problem.Detail
+		if msg == "" {
+			msg = problem.Title
+		}
 		if msg == "" {
 			msg = resp.Status
 		}
@@ -90,7 +99,7 @@ func (r *Remote) do(ctx context.Context, method, path string, params url.Values,
 		return errors.New("server: " + msg)
 	}
 	result := envelope[jsontext.Value]{}
-	if err := json.Unmarshal(data, &result); err != nil {
+	if err := json.UnmarshalRead(limited, &result); err != nil {
 		return fmt.Errorf("server returned an invalid response: %w", err)
 	}
 	if len(result.Data) == 0 {

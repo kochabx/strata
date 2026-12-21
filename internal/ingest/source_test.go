@@ -48,8 +48,8 @@ func TestSourcePreviewPreservesFullPathAndNeverDeletes(t *testing.T) {
 	}
 	cfg := Config{Sources: []strata.SourceConfig{source}}
 	locker := fs.NewFileLocker()
-	var plans []PreviewEntry
-	emit := func(plan PreviewEntry) error {
+	var plans []strata.PreviewEntry
+	emit := func(plan strata.PreviewEntry) error {
 		plans = append(plans, plan)
 		return nil
 	}
@@ -114,7 +114,7 @@ func TestSourcePreviewCancelOnOutputError(t *testing.T) {
 	defer cancel()
 	err := Preview(ctx, Config{
 		Sources: []strata.SourceConfig{{Name: "files", Path: root, Policy: strata.SourcePolicy{Compressed: false}}},
-	}, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Mode: strata.ArchiveModeOnDemand, SourceName: "files"}, func(PreviewEntry) error { return cause })
+	}, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Mode: strata.ArchiveModeOnDemand, SourceName: "files"}, func(strata.PreviewEntry) error { return cause })
 	if !errors.Is(err, cause) {
 		t.Fatalf("error=%v", err)
 	}
@@ -196,7 +196,7 @@ func TestSourcePolicyControlsActualArchive(t *testing.T) {
 				store,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
-				fs.NewPusher(store, nil, nil),
+				NewPusher(store, nil, nil),
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -234,8 +234,8 @@ func TestMultipleSourcesKeepIndependentNamespacesAndDefaults(t *testing.T) {
 			{Name: "two", Path: roots[1], Policy: strata.SourcePolicy{Compressed: false}},
 		},
 	}
-	var entries []PreviewEntry
-	err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Mode: strata.ArchiveModeOnDemand}, func(p PreviewEntry) error {
+	var entries []strata.PreviewEntry
+	err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Mode: strata.ArchiveModeOnDemand}, func(p strata.PreviewEntry) error {
 		entries = append(entries, p)
 		return nil
 	})
@@ -266,7 +266,7 @@ func TestSourceRejectsUnknownAndEscapingPaths(t *testing.T) {
 		{Mode: strata.ArchiveModeOnDemand, Paths: []string{p}},
 		{Mode: strata.ArchiveModeOnDemand, Paths: []string{filepath.Join(root, "escape", "outside.log")}},
 	} {
-		if err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), req, func(PreviewEntry) error {
+		if err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), req, func(strata.PreviewEntry) error {
 			t.Fatal("unexpected plan")
 			return nil
 		}); !errors.Is(err, strata.ErrInvalidInput) {
@@ -321,7 +321,7 @@ func TestArchiveRequiresConfiguredSources(t *testing.T) {
 		noopObjectStore{},
 		fs.NewScanner(fs.ScannerConfig{}, locker),
 		fs.NewProcessor(locker),
-		fs.NewPusher(noopObjectStore{}, nil, nil),
+		NewPusher(noopObjectStore{}, nil, nil),
 	)
 	if !errors.Is(err, strata.ErrInvalidInput) {
 		t.Fatalf("missing source accepted: %v", err)
@@ -335,13 +335,13 @@ func TestDiscoveryCoalescesInternalDirectoryAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	locker := fs.NewFileLocker()
-	var plans []PreviewEntry
+	var plans []strata.PreviewEntry
 	err := Preview(context.Background(), Config{
 		Sources: []strata.SourceConfig{{Name: "global", Path: root, Policy: strata.SourcePolicy{Compressed: false}}},
 	}, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{
 		Mode:  strata.ArchiveModeOnDemand,
 		Paths: []string{filepath.Join(root, "alias/sub/file"), filepath.Join(root, "actual")},
-	}, func(p PreviewEntry) error {
+	}, func(p strata.PreviewEntry) error {
 		plans = append(plans, p)
 		return nil
 	})

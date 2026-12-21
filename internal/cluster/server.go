@@ -69,6 +69,7 @@ func NewServer(cfg ServerConfig, local Local) (*Server, error) {
 		kitgrpc.WithStreamInterceptor(streamAuth(cfg.Token)),
 		kitgrpc.WithServerOptions(
 			grpc.MaxSendMsgSize(maxMessageBytes),
+			grpc.MaxConcurrentStreams(64),
 			// Servers keep connections alive with pings; allow them.
 			grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 				MinTime:             10 * time.Second,
@@ -83,6 +84,7 @@ func NewServer(cfg ServerConfig, local Local) (*Server, error) {
 	pb.RegisterAgentServiceServer(server.GRPCServer(), agentService{
 		local: local,
 		info:  &pb.InfoResponse{MachineId: cfg.MachineID, InstanceId: cfg.InstanceID, Sources: slices.Clone(cfg.Sources), Version: cfg.Version},
+		sem:   make(chan struct{}, 32),
 	})
 	return &Server{grpc: server}, nil
 }
@@ -99,6 +101,8 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Addr() string { return s.grpc.Addr() }
 
 func (s *Server) Stop(ctx context.Context) error { return s.grpc.Stop(ctx) }
+func (s *Server) Done() <-chan struct{}          { return s.grpc.Done() }
+func (s *Server) Err() error                     { return s.grpc.Err() }
 
 // authorized compares the bearer token in constant time.
 func authorized(ctx context.Context, expected []byte) error {
@@ -113,7 +117,10 @@ func authorized(ctx context.Context, expected []byte) error {
 
 func unaryAuth(token string) grpc.UnaryServerInterceptor {
 	expected := []byte("Bearer " + token)
-	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(ctx, req)
+		}
 		if err := authorized(ctx, expected); err != nil {
 			return nil, err
 		}
@@ -123,7 +130,10 @@ func unaryAuth(token string) grpc.UnaryServerInterceptor {
 
 func streamAuth(token string) grpc.StreamServerInterceptor {
 	expected := []byte("Bearer " + token)
-	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
+			return handler(srv, ss)
+		}
 		if err := authorized(ss.Context(), expected); err != nil {
 			return err
 		}
@@ -137,6 +147,25 @@ type agentService struct {
 	pb.UnimplementedAgentServiceServer
 	local Local
 	info  *pb.InfoResponse
+	sem   chan struct{}
+}
+
+func (s agentService) acquire(ctx context.Context) error {
+	if s.sem == nil {
+		return nil
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return toFault(ctx.Err())
+	}
+}
+
+func (s agentService) release() {
+	if s.sem != nil {
+		<-s.sem
+	}
 }
 
 func (s agentService) Info(context.Context, *pb.InfoRequest) (*pb.InfoResponse, error) {
@@ -149,6 +178,10 @@ const (
 )
 
 func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (*pb.ListFilesResponse, error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer s.release()
 	request := strata.LocalFilesRequest{
 		Source:    req.GetSource(),
 		Name:      req.GetName(),
@@ -190,6 +223,10 @@ func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (
 }
 
 func (s agentService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanResponse, error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer s.release()
 	result, err := s.local.Scan(ctx, scanRequestFromPB(req))
 	if err != nil {
 		return nil, toFault(err)

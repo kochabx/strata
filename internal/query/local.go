@@ -137,6 +137,22 @@ func (l *Local) matcher(m content.Matcher) (*content.Query, error) {
 		return m.Compile()
 	}
 	l.mu.Lock()
+	for i, cached := range l.regex {
+		if cached.regex == m.Regex {
+			copy(l.regex[1:i+1], l.regex[:i])
+			l.regex[0] = cached
+			l.mu.Unlock()
+			return cached.query, nil
+		}
+	}
+	l.mu.Unlock()
+
+	query, err := m.Compile()
+	if err != nil {
+		return nil, err
+	}
+
+	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, cached := range l.regex {
 		if cached.regex == m.Regex {
@@ -144,10 +160,6 @@ func (l *Local) matcher(m content.Matcher) (*content.Query, error) {
 			l.regex[0] = cached
 			return cached.query, nil
 		}
-	}
-	query, err := m.Compile()
-	if err != nil {
-		return nil, err
 	}
 	const limit = 32
 	if len(l.regex) < limit {
@@ -208,9 +220,7 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata
 		slices.SortFunc(files, compareLocalFiles)
 	}
 	if req.IncludeFingerprint {
-		if store, ok := l.store.(interface {
-			SnapshotFingerprint(context.Context, strata.FileInfo) string
-		}); ok {
+		if store, ok := l.store.(FingerprintProvider); ok {
 			for i := range files {
 				files[i].Fingerprint = store.SnapshotFingerprint(ctx, files[i])
 			}

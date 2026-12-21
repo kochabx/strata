@@ -3,6 +3,7 @@ package restore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -59,35 +60,42 @@ func (o *restoreOutput) copy(ctx context.Context, work *os.Root, job *restoreDow
 	}
 	defer file.Close()
 	var reader io.Reader = file
-	if decompress {
-		if job.entry.Object.Compressed {
-			decoder, err := content.NewDecoder(strata.ContextReader(ctx, file))
-			if err != nil {
-				return err
-			}
-			defer decoder.Close()
-			reader = decoder
+	if decompress && job.entry.Object.Compressed && !job.decompressed {
+		decoder, err := content.NewDecoder(strata.ContextReader(ctx, file))
+		if err != nil {
+			return err
 		}
-		if join && o.hasData && o.last != '\n' {
-			if _, err := o.Write([]byte{'\n'}); err != nil {
-				return err
-			}
+		defer decoder.Close()
+		reader = decoder
+	}
+	if decompress && join && o.hasData && o.last != '\n' {
+		if _, err := o.Write([]byte{'\n'}); err != nil {
+			return err
 		}
 	}
 	_, err = io.Copy(o, strata.ContextReader(ctx, reader))
 	return err
 }
 
-func (o *restoreOutput) commit(ctx context.Context, root *os.Root, workName, policy string, durable bool) error {
-	if o.file != nil {
-		err := o.file.Close()
-		o.file = nil
-		if err != nil {
+func (o *restoreOutput) commit(ctx context.Context, root *os.Root, workName, policy string, durable bool, syncedDirs map[string]struct{}) error {
+	if o.failed {
+		if o.file != nil {
+			err := o.file.Close()
+			o.file = nil
 			return err
 		}
-	}
-	if o.failed {
 		return nil
+	}
+	if o.file != nil {
+		var syncErr error
+		if durable {
+			syncErr = o.file.Sync()
+		}
+		closeErr := o.file.Close()
+		o.file = nil
+		if err := errors.Join(syncErr, closeErr); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -96,22 +104,12 @@ func (o *restoreOutput) commit(ctx context.Context, root *os.Root, workName, pol
 		return err
 	}
 	source := filepath.Join(workName, o.name)
-	syncCommit := durable
-	if syncCommit {
-		file, err := root.OpenFile(source, os.O_RDWR, 0)
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(file.Sync(), file.Close()); err != nil {
-			return err
-		}
-	}
 	if policy == existingOverwrite {
 		if err := root.Rename(source, o.target); err != nil {
 			return err
 		}
-		if syncCommit {
-			return syncRestoreDirectories(root, o.target, workName)
+		if durable {
+			return syncRestoreDirectories(root, o.target, workName, syncedDirs)
 		}
 		return nil
 	}
@@ -126,8 +124,8 @@ func (o *restoreOutput) commit(ctx context.Context, root *os.Root, workName, pol
 	if err := root.Remove(source); err != nil {
 		return err
 	}
-	if syncCommit {
-		return syncRestoreDirectories(root, o.target, workName)
+	if durable {
+		return syncRestoreDirectories(root, o.target, workName, syncedDirs)
 	}
 	return nil
 }
@@ -147,10 +145,18 @@ func (o *restoreOutput) discard(work *os.Root) error {
 }
 
 // Sync descendants before ancestors so new directory entries are durable too.
-func syncRestoreDirectories(root *os.Root, target, workName string) error {
+func syncRestoreDirectories(root *os.Root, target, workName string, synced map[string]struct{}) error {
 	for dir := filepath.Dir(target); ; dir = filepath.Dir(dir) {
+		if synced != nil {
+			if _, ok := synced[dir]; ok {
+				break
+			}
+		}
 		if err := syncRootDirectory(root, dir); err != nil {
 			return err
+		}
+		if synced != nil {
+			synced[dir] = struct{}{}
 		}
 		if dir == "." {
 			break
@@ -186,4 +192,56 @@ func syncOutputParents(output string) error {
 		}
 		path = parent
 	}
+}
+
+// spaceWriter checks the actual output filesystem, covering downloads and the
+// growing merged output. Checks are amortized over 1 MiB, with a reserve margin.
+type spaceWriter struct {
+	diskSpace DiskSpace
+	ctx       context.Context
+	file      *os.File
+	minFree   int64
+	remaining int
+	budget    *tempBudget
+	name      string
+}
+
+func (w *spaceWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		if err := w.ctx.Err(); err != nil {
+			return written, context.Cause(w.ctx)
+		}
+		if w.minFree > 0 && w.remaining <= 0 {
+			available, err := w.diskSpace(w.file)
+			if err != nil {
+				return written, fmt.Errorf("inspect restore disk space: %w", err)
+			}
+			const margin = 1 << 20
+			if available < uint64(w.minFree)+margin {
+				return written, fmt.Errorf("restore disk space below reserve: available=%d reserve=%d", available, w.minFree)
+			}
+			w.remaining = margin
+		}
+		size := len(p)
+		if w.minFree > 0 {
+			size = min(size, w.remaining)
+		}
+		if w.budget != nil {
+			if err := w.budget.reserve(w.name, int64(size)); err != nil {
+				return written, err
+			}
+		}
+		n, err := w.file.Write(p[:size])
+		if w.budget != nil {
+			w.budget.refund(w.name, int64(size-n))
+		}
+		written += n
+		p = p[n:]
+		w.remaining -= n
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
 }

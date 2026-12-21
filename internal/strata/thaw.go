@@ -33,3 +33,17 @@ func (o ThawOptions) Validate() error {
 		return fmt.Errorf("%w: thaw tier must be Standard, Bulk or Expedited", ErrInvalidInput)
 	}
 }
+
+type RestoreMode string
+
+const (
+	RestoreModeLatest RestoreMode = "latest"
+	RestoreModeMerge  RestoreMode = "merge"
+)
+
+// ObjectObservationUpdate pairs an archive target with its observed storage state.
+type ObjectObservationUpdate struct {
+	ID          int64
+	Key         string
+	Observation ObjectObservation
+}

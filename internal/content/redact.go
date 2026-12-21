@@ -9,14 +9,6 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// Rules are unsearchable by default: they mask before any matching, so a
-// secret's value can never be found. A literal (text) search must match the
-// raw line and the line masked by unsearchable rules, so searchable rules let
-// it find the complete original value, while text that exists only after
-// masking (such as "[REDACTED]") is never found. Regex searches see the fully
-// masked text, so a pattern cannot enumerate the hidden part. Returned lines
-// are always fully masked.
-
 // maskFill replaces the hidden middle of a partially kept value. Its length is
 // fixed so the mask does not reveal how long the value is.
 const maskFill = "****"
@@ -46,7 +38,8 @@ func (r compiledRule) keeps() bool { return r.KeepPrefix > 0 || r.KeepSuffix > 0
 
 // Redactor applies RE2 rules (linear time, no ReDoS). A nil Redactor is a no-op.
 type Redactor struct {
-	rules []compiledRule
+	rules       []compiledRule
+	sourceBound bool
 }
 
 // NewRedactor compiles builtins by name and custom rules.
@@ -87,6 +80,23 @@ func NewRedactor(builtins []string, rules []RedactRule) (*Redactor, error) {
 	return r, nil
 }
 
+// ForSource returns a Redactor pre-bound to rules applying to source (or nil if none).
+func (r *Redactor) ForSource(source string) *Redactor {
+	if r == nil {
+		return nil
+	}
+	var bound []compiledRule
+	for _, rule := range r.rules {
+		if rule.applies(source) {
+			bound = append(bound, rule)
+		}
+	}
+	if len(bound) == 0 {
+		return nil
+	}
+	return &Redactor{rules: bound, sourceBound: true}
+}
+
 // Rules returns the effective rules for shipping to agents.
 func (r *Redactor) Rules() []RedactRule {
 	if r == nil {
@@ -105,38 +115,37 @@ func (r compiledRule) applies(source string) bool {
 
 // Output masks text with all rules, so a returned line is always fully redacted.
 func (r *Redactor) Output(source, text string) string {
-	return r.apply(source, r.apply(source, text, false), true)
+	if r == nil {
+		return text
+	}
+	var view foldView
+	return r.apply(source, r.apply(source, text, false, &view), true, &view)
 }
 
 // views returns the text a search matches and the fully masked line shown
-// for it. A literal search matches the line masked by unsearchable rules
-// only, so a searchable value (a phone number) is found by its original
-// value; a regex matches the fully masked line, so a pattern cannot probe
-// the hidden part.
-func (r *Redactor) views(source, text string, literal bool) (match, out string) {
-	match = r.apply(source, text, false)
-	out = r.apply(source, match, true)
+// for it.
+func (r *Redactor) views(source, text string, literal bool, view *foldView) (match, out string) {
+	if r == nil {
+		return text, text
+	}
+	match = r.apply(source, text, false, view)
+	out = r.apply(source, match, true, view)
 	if literal {
 		return match, out
 	}
 	return out, out
 }
 
-// maskChars are the characters masking adds that a raw line may lack: the
-// keep fill "*" and the "?" that replaces invalid UTF-8 before masking. Every
-// substring of a masked line without them is a substring of the raw line,
-// unless a replacement rule fired.
 const maskChars = "*?"
 
 // mayRewrite reports whether masking raw could create text the raw line does
-// not contain: whether any replacement rule might fire. Keep rules only cut
-// a value and insert "****", so they never create text without "*".
+// not contain: whether any replacement rule might fire.
 func (r *Redactor) mayRewrite(source string, raw []byte, view *foldView) bool {
 	if r == nil {
 		return false
 	}
 	for _, rule := range r.rules {
-		if !rule.applies(source) || rule.keeps() {
+		if (!r.sourceBound && !rule.applies(source)) || rule.keeps() {
 			continue
 		}
 		if !rule.screens || rule.hint.may(raw, view) {
@@ -146,24 +155,28 @@ func (r *Redactor) mayRewrite(source string, raw []byte, view *foldView) bool {
 	return false
 }
 
-func (r *Redactor) apply(source, text string, searchable bool) string {
+func (r *Redactor) apply(source, text string, searchable bool, view *foldView) string {
 	if r == nil {
 		return text
 	}
-	var view foldView
+	view.reset()
 	for _, rule := range r.rules {
-		if rule.Searchable != searchable || !rule.applies(source) {
+		if rule.Searchable != searchable || (!r.sourceBound && !rule.applies(source)) {
 			continue
 		}
-		if !rule.hint.may(bytesOf(text), &view) || !rule.re.MatchString(text) {
+		if !rule.hint.may(bytesOf(text), view) {
 			continue
 		}
+		var updated string
 		if rule.keeps() {
-			text = rule.mask(text)
+			updated = rule.mask(text)
 		} else {
-			text = rule.re.ReplaceAllString(text, rule.Replacement)
+			updated = rule.re.ReplaceAllString(text, rule.Replacement)
 		}
-		view.reset()
+		if updated != text {
+			text = updated
+			view.reset()
+		}
 	}
 	return text
 }

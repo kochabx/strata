@@ -15,7 +15,7 @@ func (m *Admin) WalkObjects(ctx context.Context, prefix string, visit func(strin
 		Bucket: aws.String(m.config.Bucket),
 		Prefix: aws.String(prefix),
 	}
-	seen := make(map[string]bool)
+	prevToken := ""
 	for {
 		page, err := m.client.ListObjectsV2(ctx, input)
 		if err != nil {
@@ -34,10 +34,10 @@ func (m *Admin) WalkObjects(ctx context.Context, prefix string, visit func(strin
 			return nil
 		}
 		token := aws.ToString(page.NextContinuationToken)
-		if token == "" || seen[token] {
+		if token == "" || token == prevToken {
 			return fmt.Errorf("object pagination did not advance")
 		}
-		seen[token] = true
+		prevToken = token
 		input.ContinuationToken = page.NextContinuationToken
 	}
 }
@@ -51,7 +51,7 @@ func (m *Admin) IsManaged(ctx context.Context, key string) (bool, error) {
 		return false, fmt.Errorf("get tags %q: %w", key, err)
 	}
 	for _, tag := range tags.TagSet {
-		if aws.ToString(tag.Key) == "strata-owner" && aws.ToString(tag.Value) == "strata" {
+		if aws.ToString(tag.Key) == managedTagKey && aws.ToString(tag.Value) == managedTagValue {
 			return true, nil
 		}
 	}

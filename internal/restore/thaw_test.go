@@ -36,7 +36,7 @@ func TestThawSelectionAndPartialFailures(t *testing.T) {
 	}
 	cmd := ThawCommand{
 		Criteria: strata.Filter{SourceName: "global"},
-		Mode:     ModeLatest,
+		Mode:     strata.RestoreModeLatest,
 		Workers:  1,
 		Options:  strata.ThawOptions{Days: 3, Tier: "Standard"},
 	}
@@ -51,7 +51,7 @@ func TestThawSelectionAndPartialFailures(t *testing.T) {
 		t.Fatalf("results=%+v requests=%v err=%v", results, store.requested, err)
 	}
 	cmd.StatusOnly = true
-	cmd.Mode = ModeMerge
+	cmd.Mode = strata.RestoreModeMerge
 	results = nil
 	if err := Thaw(context.Background(), repo, store, cmd, emit); err != nil || len(results) != 3 || len(store.inspected) != 3 || len(store.requested) != 2 {
 		t.Fatalf("status requests=%v err=%v", store.inspected, err)
@@ -63,7 +63,7 @@ func TestThawStopsOnOutputError(t *testing.T) {
 	cause := errors.New("broken pipe")
 	cmd := ThawCommand{
 		Criteria:   strata.Filter{Name: "a"},
-		Mode:       ModeLatest,
+		Mode:       strata.RestoreModeLatest,
 		Workers:    1,
 		StatusOnly: true,
 	}
@@ -114,7 +114,7 @@ func TestThawBoundsConcurrencyAndStopsAfterOutputFailure(t *testing.T) {
 	cause := errors.New("output closed")
 	command := ThawCommand{
 		Criteria:   strata.Filter{SourceName: "files"},
-		Mode:       ModeMerge,
+		Mode:       strata.RestoreModeMerge,
 		Workers:    3,
 		StatusOnly: true,
 	}

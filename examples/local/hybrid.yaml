@@ -19,7 +19,6 @@ database:
   name: strata_test
   sslMode: disable
   timezone: Asia/Shanghai
-  logLevel: silent # SQL 日志：silent / error / warn / info
 
 storage:
   s3:

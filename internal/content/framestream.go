@@ -1,6 +1,7 @@
 package content
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -53,7 +54,9 @@ type frameResult struct {
 // frameStream reads consecutive seekable frames in order while fetching and
 // decoding the next ones concurrently.
 type frameStream struct {
-	order chan chan frameResult
+	ctx    context.Context
+	cancel context.CancelFunc
+	order  chan chan frameResult
 
 	mu        sync.Mutex
 	wake      *sync.Cond
@@ -69,7 +72,13 @@ type frameStream struct {
 }
 
 func newFrameStream(ra io.ReaderAt, frames []Frame, skip int64) *frameStream {
-	s := &frameStream{order: make(chan chan frameResult, prefetchFrames+1), skip: skip}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &frameStream{
+		ctx:    ctx,
+		cancel: cancel,
+		order:  make(chan chan frameResult, prefetchFrames+1),
+		skip:   skip,
+	}
 	s.wake = sync.NewCond(&s.mu)
 	go s.produce(ra, frames)
 	return s
@@ -99,7 +108,7 @@ func (s *frameStream) produce(ra io.ReaderAt, frames []Frame) {
 		}
 		result := make(chan frameResult, 1)
 		go func() {
-			data, buffer, err := decodeFrame(ra, frame)
+			data, buffer, err := decodeFrame(s.ctx, ra, frame)
 			result <- frameResult{frame: frame, data: data, buffer: buffer, err: err}
 		}()
 		s.order <- result // never blocks: at most prefetchFrames are ahead
@@ -153,6 +162,7 @@ func (s *frameStream) releaseCurrent() {
 
 func (s *frameStream) Close() error {
 	s.closeOnce.Do(func() {
+		s.cancel()
 		s.releaseCurrent()
 		s.cur = nil
 		s.mu.Lock()
@@ -171,7 +181,10 @@ func (s *frameStream) Close() error {
 	return nil
 }
 
-func decodeFrame(ra io.ReaderAt, frame Frame) ([]byte, *[]byte, error) {
+func decodeFrame(ctx context.Context, ra io.ReaderAt, frame Frame) ([]byte, *[]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var compressed []byte
 	if frame.CompressedSize <= pooledFrameBytes {
 		buffer := compressedFrames.Get().(*[]byte)
@@ -187,6 +200,9 @@ func decodeFrame(ra io.ReaderAt, frame Frame) ([]byte, *[]byte, error) {
 		err = io.ErrUnexpectedEOF
 	}
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	decoder, err := frameDecoder()

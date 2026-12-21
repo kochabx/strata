@@ -6,7 +6,7 @@ import (
 )
 
 var (
-	ErrObjectArchived      = errors.New("object requires thaw; run strata storage thaw with the same filters and mode, then retry pull when ready")
+	ErrObjectArchived      = errors.New("object is archived in cold storage and requires thaw")
 	ErrNotFound            = errors.New("resource not found")
 	ErrAlreadyExists       = errors.New("resource already exists")
 	ErrFileLocked          = errors.New("file is locked")

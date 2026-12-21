@@ -31,6 +31,15 @@ func (r metricRepository) MarkUploaded(context.Context, *strata.ArchiveReservati
 	return r.createErr
 }
 
+func (r metricRepository) Reserve(ctx context.Context, e *strata.File, expectedKey string) (*strata.ArchiveReservation, error) {
+	if expectedKey == "" {
+		if res, err := r.FindByIdentity(ctx, e.Identity()); err == nil || !errors.Is(err, strata.ErrNotFound) {
+			return res, err
+		}
+	}
+	return r.noopFileRepository.Reserve(ctx, e, expectedKey)
+}
+
 type metricObjectStore struct{ noopObjectStore }
 
 func (metricObjectStore) Exists(context.Context, string) (bool, error) { return true, nil }
@@ -107,9 +116,9 @@ func TestUploadStatisticsCoverStagesAndOutcomes(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			tracker := newJobTracker[archiveProgress]()
+			tracker := newJobTracker()
 			t.Cleanup(tracker.Close)
-			current, err := tracker.Create(jobKindArchive, archiveProgress{})
+			current, err := tracker.Create(archiveProgress{})
 			if err != nil {
 				t.Fatal(err)
 			}

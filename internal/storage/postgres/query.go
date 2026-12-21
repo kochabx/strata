@@ -2,100 +2,153 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
 )
 
+// Keep the state literal so PostgreSQL can use the committed-only partial indexes.
+const committedArchiveSQL = "state = '" + string(strata.ArchiveCommitted) + "'"
+
 // A row comparison lets PostgreSQL seek on both columns of the ordered index.
-const archiveCursorSQL = "(meta_birth_time, id) < (?, ?)"
+const archiveCursorSQL = "(meta_birth_time, id) < ($1, $2)"
+
+type whereBuilder struct {
+	clauses []string
+	args    []any
+}
+
+func (w *whereBuilder) add(clause string, args ...any) {
+	if len(args) == 0 {
+		w.clauses = append(w.clauses, clause)
+		return
+	}
+	// Replace $1, $2... placeholders with sequential positional args.
+	var out strings.Builder
+	out.Grow(len(clause) + 8)
+	base := len(w.args)
+	for i := 0; i < len(clause); i++ {
+		if clause[i] == '$' && i+1 < len(clause) && clause[i+1] >= '1' && clause[i+1] <= '9' {
+			j := i + 1
+			n := 0
+			for j < len(clause) && clause[j] >= '0' && clause[j] <= '9' {
+				n = n*10 + int(clause[j]-'0')
+				j++
+			}
+			fmt.Fprintf(&out, "$%d", base+n)
+			i = j - 1
+			continue
+		}
+		out.WriteByte(clause[i])
+	}
+	w.clauses = append(w.clauses, out.String())
+	w.args = append(w.args, args...)
+}
+
+func (w *whereBuilder) sql() string {
+	return strings.Join(w.clauses, " AND ")
+}
+
+func buildFilterWhere(c strata.Filter) (*whereBuilder, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	w := &whereBuilder{}
+	w.add(committedArchiveSQL)
+	if c.MachineID != "" {
+		w.add("machine_id = $1", c.MachineID)
+	}
+	if c.SourceName != "" {
+		w.add("source_name = $1", c.SourceName)
+	}
+	if c.DisplayGroup != "" {
+		w.add("display_group = $1", c.DisplayGroup)
+	}
+	if c.Name != "" {
+		w.add("name = $1", c.Name)
+	}
+	if c.Fingerprint != "" {
+		w.add("fingerprint = $1", c.Fingerprint)
+	}
+	if c.Contains != "" {
+		w.add(`name ILIKE $1 ESCAPE '\'`, "%"+escapeLikePattern(c.Contains)+"%")
+	}
+	if c.Pattern != "" {
+		w.add("name ~ $1", c.Pattern)
+	}
+	if c.TimeRange.Start != 0 {
+		w.add("GREATEST(meta_modify_time, meta_birth_time) >= $1", c.TimeRange.Start)
+	}
+	if c.TimeRange.End != 0 {
+		w.add("meta_birth_time < $1", c.TimeRange.End)
+	}
+	return w, nil
+}
 
 func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page strata.PageRequest) (strata.Page, error) {
 	if err := page.Validate(); err != nil {
 		return strata.Page{}, err
 	}
-	q, err := d.filtered(ctx, criteria)
+	w, err := buildFilterWhere(criteria)
 	if err != nil {
 		return strata.Page{}, err
 	}
-	cursor, _ := strata.DecodeCursor(page.Cursor)
-	if cursor != nil {
-		q = q.Where(archiveCursorSQL, cursor.BirthTime, cursor.ID)
+	if page.Cursor != "" {
+		cursor, err := strata.DecodeCursor(page.Cursor)
+		if err != nil {
+			return strata.Page{}, err
+		}
+		if cursor != nil {
+			w.add(archiveCursorSQL, cursor.BirthTime, cursor.ID)
+		}
 	}
-	var records []fileRecord
 	limit := page.EffectiveLimit()
-	if err := q.Order("meta_birth_time DESC").Order("id DESC").Limit(limit + 1).Find(&records).Error; err != nil {
+	w.add("TRUE") // placeholder-free anchor? No, pass limit as next arg directly:
+	w.clauses = w.clauses[:len(w.clauses)-1]
+	limitArg := len(w.args) + 1
+	sql := fmt.Sprintf("SELECT %s FROM archives WHERE %s ORDER BY meta_birth_time DESC, id DESC LIMIT $%d",
+		archiveColumns, w.sql(), limitArg)
+	args := append(w.args, limit+1)
+
+	rows, err := d.pool.Query(ctx, sql, args...)
+	if err != nil {
 		return strata.Page{}, queryError(ctx, err)
 	}
-	result := strata.Page{Files: make([]*strata.File, 0, min(len(records), limit))}
-	more := len(records) > limit
-	if more {
-		records = records[:limit]
-	}
-	for _, r := range records {
-		result.Files = append(result.Files, r.domain())
-	}
-	if more {
-		result.NextCursor = strata.EncodeCursor(result.Files[len(result.Files)-1])
-	}
-	return result, nil
-}
+	defer rows.Close()
 
-// Keep the state literal so PostgreSQL can use the committed-only indexes.
-const committedArchiveSQL = "state = '" + string(strata.ArchiveCommitted) + "' AND deleted_at = 0"
+	files := make([]*strata.File, 0, min(limit, 64))
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return strata.Page{}, queryError(ctx, err)
+		}
+		files = append(files, f)
+	}
+	if err := rows.Err(); err != nil {
+		return strata.Page{}, queryError(ctx, err)
+	}
+
+	var nextCursor string
+	if len(files) > limit {
+		files = files[:limit]
+		nextCursor = strata.EncodeCursor(files[len(files)-1])
+	}
+	return strata.Page{Files: files, NextCursor: nextCursor}, nil
+}
 
 // FindByID returns one committed archive.
 func (d *Repository) FindByID(ctx context.Context, id int64) (*strata.File, error) {
-	var record fileRecord
-	err := d.db.WithContext(ctx).Where("id = ? AND "+committedArchiveSQL, id).Take(&record).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, strata.ErrNotFound
-	}
+	row := d.pool.QueryRow(ctx,
+		`SELECT `+archiveColumns+` FROM archives WHERE id = $1 AND `+committedArchiveSQL,
+		id,
+	)
+	f, err := scanFile(row)
 	if err != nil {
 		return nil, queryError(ctx, err)
 	}
-	return record.domain(), nil
-}
-
-func (d *Repository) filtered(ctx context.Context, c strata.Filter) (*gorm.DB, error) {
-	if err := c.Validate(); err != nil {
-		return nil, err
-	}
-	q := d.db.WithContext(ctx).Model(&fileRecord{}).Where(committedArchiveSQL)
-	if c.MachineID != "" {
-		q = q.Where("machine_id = ?", c.MachineID)
-	}
-	if c.SourceName != "" {
-		q = q.Where("source_name = ?", c.SourceName)
-	}
-	if c.DisplayGroup != "" {
-		q = q.Where("display_group = ?", c.DisplayGroup)
-	}
-	if c.Name != "" {
-		q = q.Where("name = ?", c.Name)
-	}
-	if c.Fingerprint != "" {
-		q = q.Where("fingerprint = ?", c.Fingerprint)
-	}
-	if c.Contains != "" {
-		q = q.Where(`name ILIKE ? ESCAPE '\'`, "%"+escapeLikePattern(c.Contains)+"%")
-	}
-	if c.Pattern != "" {
-		q = q.Where("name ~ ?", c.Pattern)
-	}
-	// A file matches when its creation-to-last-write span overlaps the range.
-	if c.TimeRange.Start != 0 {
-		q = q.Where("GREATEST(meta_modify_time, meta_birth_time) >= ?", c.TimeRange.Start)
-	}
-	if c.TimeRange.End != 0 {
-		q = q.Where("meta_birth_time < ?", c.TimeRange.End)
-	}
-	return q, nil
+	return f, nil
 }
 
 func escapeLikePattern(pattern string) string {
@@ -111,37 +164,54 @@ func escapeLikePattern(pattern string) string {
 	return builder.String()
 }
 
-func queryError(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "2201B" {
-		return fmt.Errorf("%w: invalid regular expression", strata.ErrInvalidInput)
-	}
-	return err
-}
-
 // MatchingCopies finds committed copies that are also visible in the current query.
 func (d *Repository) MatchingCopies(ctx context.Context, filter strata.Filter, keys []strata.ArchiveIdentity) (map[strata.ArchiveIdentity]bool, error) {
 	found := make(map[strata.ArchiveIdentity]bool)
+	if len(keys) == 0 {
+		return found, nil
+	}
+	base, err := buildFilterWhere(filter)
+	if err != nil {
+		return nil, err
+	}
+	baseSQL := base.sql()
 	for batch := range slices.Chunk(keys, 500) {
-		tuples := make([][]any, 0, len(batch))
-		for _, key := range batch {
-			tuples = append(tuples, []any{key.MachineID, key.SourceName, key.Name, key.Fingerprint})
+		machines := make([]string, len(batch))
+		sources := make([]string, len(batch))
+		names := make([]string, len(batch))
+		fps := make([]string, len(batch))
+		for i, key := range batch {
+			machines[i] = key.MachineID
+			sources[i] = key.SourceName
+			names[i] = key.Name
+			fps[i] = key.Fingerprint
 		}
-		q, err := d.filtered(ctx, filter)
-		if err != nil {
-			return nil, err
-		}
-		var rows []strata.ArchiveIdentity
-		err = q.Distinct("machine_id", "source_name", "name", "fingerprint").
-			Where("(machine_id, source_name, name, fingerprint) IN ?", tuples).Find(&rows).Error
+		argIdx := len(base.args)
+		sql := fmt.Sprintf(
+			`SELECT machine_id, source_name, name, fingerprint FROM archives
+			 WHERE %s AND (machine_id, source_name, name, fingerprint) IN (
+			     SELECT * FROM unnest($%d::text[], $%d::text[], $%d::text[], $%d::text[])
+			 )`,
+			baseSQL, argIdx+1, argIdx+2, argIdx+3, argIdx+4,
+		)
+		args := append(slices.Clone(base.args), machines, sources, names, fps)
+		rows, err := d.pool.Query(ctx, sql, args...)
 		if err != nil {
 			return nil, queryError(ctx, err)
 		}
-		for _, row := range rows {
-			found[row] = true
+		for rows.Next() {
+			var id strata.ArchiveIdentity
+			if err := rows.Scan(&id.MachineID, &id.SourceName, &id.Name, &id.Fingerprint); err != nil {
+				rows.Close()
+				return nil, queryError(ctx, err)
+			}
+			found[id] = true
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, queryError(ctx, err)
+		}
+		rows.Close()
 	}
 	return found, nil
 }

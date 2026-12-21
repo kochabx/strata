@@ -8,12 +8,7 @@ import (
 	"uuid"
 
 	"github.com/kochabx/kit/log"
-)
-
-type jobKind string
-
-const (
-	jobKindArchive jobKind = "archive"
+	"github.com/kochabx/strata/internal/strata"
 )
 
 var (
@@ -22,37 +17,35 @@ var (
 	errJobTrackerClosed = errors.New("task tracker is closed")
 )
 
-type jobSnapshot[P any] struct {
+type jobSnapshot struct {
 	ID         string
 	CapturedAt time.Time
-	jobKind    jobKind
-	Status     JobStatus
+	Status     strata.JobStatus
 	CreatedAt  time.Time
 	StartedAt  *time.Time
 	FinishedAt *time.Time
-	Progress   P
+	Progress   archiveProgress
 	Error      string
 }
 
-type trackedJob[P any] struct {
+type trackedJob struct {
 	mu sync.Mutex
 
 	id         string
 	snapshotAt time.Time
-	kind       jobKind
-	status     JobStatus
+	status     strata.JobStatus
 	createdAt  time.Time
 	startedAt  *time.Time
 	finishedAt *time.Time
-	progress   P
+	progress   archiveProgress
 	err        string
 }
 
-func (t *trackedJob[P]) ID() string {
+func (t *trackedJob) ID() string {
 	return t.id
 }
 
-func (t *trackedJob[P]) snapshot() jobSnapshot[P] {
+func (t *trackedJob) snapshot() jobSnapshot {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	// PostgreSQL stores timestamps at microsecond precision. Assign each snapshot
@@ -63,10 +56,9 @@ func (t *trackedJob[P]) snapshot() jobSnapshot[P] {
 		captured = t.snapshotAt.Add(time.Microsecond)
 	}
 	t.snapshotAt = captured
-	return jobSnapshot[P]{
+	return jobSnapshot{
 		ID:         t.id,
 		CapturedAt: captured,
-		jobKind:    t.kind,
 		Status:     t.status,
 		CreatedAt:  t.createdAt,
 		StartedAt:  cloneTime(t.startedAt),
@@ -76,7 +68,7 @@ func (t *trackedJob[P]) snapshot() jobSnapshot[P] {
 	}
 }
 
-func (t *trackedJob[P]) transition(next JobStatus, taskError string, now time.Time) error {
+func (t *trackedJob) transition(next strata.JobStatus, taskError string, now time.Time) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -85,7 +77,7 @@ func (t *trackedJob[P]) transition(next JobStatus, taskError string, now time.Ti
 	}
 
 	t.status = next
-	if next == JobRunning {
+	if next == strata.JobRunning {
 		startedAt := now
 		t.startedAt = &startedAt
 	}
@@ -98,20 +90,20 @@ func (t *trackedJob[P]) transition(next JobStatus, taskError string, now time.Ti
 	return nil
 }
 
-func validTransition(current, next JobStatus) bool {
+func validTransition(current, next strata.JobStatus) bool {
 	switch next {
-	case JobRunning:
-		return current == JobPending
-	case JobComplete:
-		return current == JobRunning
-	case JobFailed, JobCanceled:
-		return current == JobPending || current == JobRunning
+	case strata.JobRunning:
+		return current == strata.JobPending
+	case strata.JobComplete:
+		return current == strata.JobRunning
+	case strata.JobFailed, strata.JobCanceled:
+		return current == strata.JobPending || current == strata.JobRunning
 	default:
 		return false
 	}
 }
 
-func (t *trackedJob[P]) update(update func(*P)) error {
+func (t *trackedJob) update(update func(*archiveProgress)) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if isTerminal(t.status) {
@@ -121,8 +113,8 @@ func (t *trackedJob[P]) update(update func(*P)) error {
 	return nil
 }
 
-func isTerminal(status JobStatus) bool {
-	return status == JobComplete || status == JobFailed || status == JobCanceled
+func isTerminal(status strata.JobStatus) bool {
+	return status == strata.JobComplete || status == strata.JobFailed || status == strata.JobCanceled
 }
 
 type jobTrackerOption func(*trackerConfig)
@@ -160,9 +152,9 @@ func cloneTime(value *time.Time) *time.Time {
 	return &copy
 }
 
-type jobTracker[P any] struct {
+type jobTracker struct {
 	terminal  []string
-	tasks     map[string]*trackedJob[P]
+	tasks     map[string]*trackedJob
 	retention time.Duration
 	capacity  int
 	now       func() time.Time
@@ -172,79 +164,78 @@ type jobTracker[P any] struct {
 	once   sync.Once
 }
 
-func newJobTracker[P any](options ...jobTrackerOption) *jobTracker[P] {
+func newJobTracker(options ...jobTrackerOption) *jobTracker {
 	config := trackerConfig{now: time.Now, retention: 24 * time.Hour, capacity: 1000}
 	for _, option := range options {
 		option(&config)
 	}
-	tracker := &jobTracker[P]{
+	tracker := &jobTracker{
 		now:       config.now,
-		tasks:     make(map[string]*trackedJob[P]),
+		tasks:     make(map[string]*trackedJob),
 		retention: config.retention,
 		capacity:  config.capacity,
 	}
 	return tracker
 }
 
-func (tracker *jobTracker[P]) Create(kind jobKind, progress P) (*trackedJob[P], error) {
+func (tracker *jobTracker) Create(progress archiveProgress) (*trackedJob, error) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	if tracker.closed {
 		return nil, errJobTrackerClosed
 	}
-	task := &trackedJob[P]{
+	task := &trackedJob{
 		id:        uuid.NewV7().String(),
-		kind:      kind,
-		status:    JobPending,
+		status:    strata.JobPending,
 		createdAt: tracker.now(),
 		progress:  progress,
 	}
 	tracker.prune()
 	tracker.tasks[task.id] = task
-	log.Debug("Archive job created", "task_id", task.id, "task_kind", string(kind))
+	log.Debug("Archive job created", "task_id", task.id)
 	return task, nil
 }
 
-func (tracker *jobTracker[P]) get(taskID string) (*trackedJob[P], bool) {
+func (tracker *jobTracker) get(taskID string) (*trackedJob, bool) {
 	value, exists := tracker.tasks[taskID]
 	return value, exists
 }
 
-func (tracker *jobTracker[P]) Snapshot(taskID string) (jobSnapshot[P], error) {
+func (tracker *jobTracker) Snapshot(taskID string) (jobSnapshot, error) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	if tracker.closed {
-		return jobSnapshot[P]{}, errJobTrackerClosed
+		return jobSnapshot{}, errJobTrackerClosed
 	}
 	tracker.prune()
 	task, exists := tracker.get(taskID)
 	if !exists {
-		return jobSnapshot[P]{}, fmt.Errorf("%w: %s", errJobNotFound, taskID)
+		return jobSnapshot{}, fmt.Errorf("%w: %s", errJobNotFound, taskID)
 	}
 	return task.snapshot(), nil
 }
 
-func (tracker *jobTracker[P]) Start(taskID string) error {
-	return tracker.transition(taskID, JobRunning, "")
+func (tracker *jobTracker) Start(taskID string) error {
+	return tracker.transition(taskID, strata.JobRunning, "")
 }
 
-func (tracker *jobTracker[P]) Complete(taskID string) error {
-	return tracker.transition(taskID, JobComplete, "")
+func (tracker *jobTracker) Complete(taskID string) error {
+	return tracker.transition(taskID, strata.JobComplete, "")
 }
 
-func (tracker *jobTracker[P]) Fail(taskID string, taskError error) error {
+func (tracker *jobTracker) Fail(taskID string, taskError error) error {
 	message := ""
 	if taskError != nil {
 		message = taskError.Error()
 	}
-	return tracker.transition(taskID, JobFailed, message)
+	return tracker.transition(taskID, strata.JobFailed, message)
 }
 
-func (tracker *jobTracker[P]) Cancel(taskID string) error {
-	return tracker.transition(taskID, JobCanceled, "")
+func (tracker *jobTracker) Cancel(taskID string) error {
+	return tracker.transition(taskID, strata.JobCanceled, "")
 }
 
-func (tracker *jobTracker[P]) Update(taskID string, update func(*P)) error {
+func (tracker *jobTracker) Update(taskID string, update func(*archiveProgress)) error {
 	if update == nil {
 		return errors.New("task update is nil")
 	}
@@ -262,7 +253,7 @@ func (tracker *jobTracker[P]) Update(taskID string, update func(*P)) error {
 	return task.update(update)
 }
 
-func (tracker *jobTracker[P]) transition(taskID string, status JobStatus, taskError string) error {
+func (tracker *jobTracker) transition(taskID string, status strata.JobStatus, taskError string) error {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	if tracker.closed {
@@ -283,7 +274,7 @@ func (tracker *jobTracker[P]) transition(taskID string, status JobStatus, taskEr
 	return nil
 }
 
-func (tracker *jobTracker[P]) Close() {
+func (tracker *jobTracker) Close() {
 	tracker.once.Do(func() {
 		tracker.mu.Lock()
 		tracker.closed = true
@@ -295,7 +286,7 @@ func (tracker *jobTracker[P]) Close() {
 }
 
 // prune is called with tracker.mu held; only terminal history is evicted.
-func (tracker *jobTracker[P]) prune() {
+func (tracker *jobTracker) prune() {
 	now := tracker.now()
 	for len(tracker.terminal) > 0 {
 		id := tracker.terminal[0]

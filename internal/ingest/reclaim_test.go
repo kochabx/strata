@@ -72,7 +72,7 @@ func TestReclaimIssueLimit(t *testing.T) {
 	repo := &protocolRepository{}
 	store := &protocolStore{objects: map[string][]byte{}}
 	service, path := protocolService(t, repo, store, false)
-	jobRef, err := service.taskTracker.Create(jobKindArchive, archiveProgress{})
+	jobRef, err := service.taskTracker.Create(archiveProgress{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -44,7 +44,7 @@ func BenchmarkArchivePipeline(b *testing.B) {
 				}
 				locker := fs.NewFileLocker()
 				store := benchmarkObjectStore{}
-				service, err := NewService(Config{Sources: []strata.SourceConfig{{Name: "logs", Path: dir, Policy: strata.SourcePolicy{Compressed: compressed}}}}, noopFileRepository{}, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), fs.NewPusher(store, nil, nil))
+				service, err := NewService(Config{Sources: []strata.SourceConfig{{Name: "logs", Path: dir, Policy: strata.SourcePolicy{Compressed: compressed}}}}, noopFileRepository{}, store, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), NewPusher(store, nil, nil))
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -15,13 +17,15 @@ import (
 	transfertypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	awss3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/strata"
 )
 
 const (
-	WaitObjectTimeout = 60 * time.Second // S3对象一致性等待超时
+	WaitObjectTimeout = 60 * time.Second
+	abortTimeout      = 5 * time.Second
 )
 
 type Store struct {
@@ -51,11 +55,21 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.ExpirationDays < 0 {
 		return nil, fmt.Errorf("S3 lifecycle expirationDays must be non-negative")
 	}
-	client, err := newClient(ctx, cfg)
+	client, err := NewClient(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
+	return NewFromClient(client, cfg)
+}
 
+// NewFromClient constructs a Store reusing an existing S3 client.
+func NewFromClient(client *awss3.Client, cfg Config) (*Store, error) {
+	if cfg.ExpirationDays < 0 {
+		return nil, fmt.Errorf("S3 lifecycle expirationDays must be non-negative")
+	}
+	if client == nil {
+		return nil, fmt.Errorf("S3 client is nil")
+	}
 	return &Store{
 		client:          client,
 		transfer:        transfermanager.New(client),
@@ -67,9 +81,23 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 	}, nil
 }
 
-func newClient(ctx context.Context, cfg Config) (*awss3.Client, error) {
+// NewClient creates a shared AWS S3 client with tuned HTTP connection pooling and timeouts.
+func NewClient(ctx context.Context, cfg Config) (*awss3.Client, error) {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       128,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	httpClient := &http.Client{Transport: transport}
+
 	loadOptions := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(cfg.Region),
+		awsconfig.WithHTTPClient(httpClient),
 	}
 	if cfg.AccessKey != "" || cfg.SecretKey != "" {
 		loadOptions = append(loadOptions, awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
@@ -110,6 +138,9 @@ func (s *Store) Put(ctx context.Context, key string, reader io.Reader, metadata 
 		"wait", s.waitAfterUpload,
 	)
 	if _, err := s.transfer.UploadObject(ctx, input); err != nil {
+		if ctx.Err() != nil && (metadata.Size < 0 || metadata.Size > 8<<20) {
+			s.abortKeyUploads(ctx, key)
+		}
 		return fmt.Errorf("upload object %q: %w", key, err)
 	}
 
@@ -122,6 +153,28 @@ func (s *Store) Put(ctx context.Context, key string, reader io.Reader, metadata 
 	return nil
 }
 
+// abortKeyUploads performs a best-effort multipart abort when an upload context is canceled.
+func (s *Store) abortKeyUploads(ctx context.Context, key string) {
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	listed, err := s.client.ListMultipartUploads(abortCtx, &awss3.ListMultipartUploadsInput{
+		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(key),
+	})
+	if err != nil {
+		return
+	}
+	for _, u := range listed.Uploads {
+		if aws.ToString(u.Key) == key && u.UploadId != nil {
+			_, _ = s.client.AbortMultipartUpload(abortCtx, &awss3.AbortMultipartUploadInput{
+				Bucket:   aws.String(s.bucket),
+				Key:      u.Key,
+				UploadId: u.UploadId,
+			})
+		}
+	}
+}
+
 func (s *Store) buildPutObjectInput(
 	key string,
 	reader io.Reader,
@@ -132,10 +185,10 @@ func (s *Store) buildPutObjectInput(
 		Key:    aws.String(key),
 		Body:   reader,
 		Metadata: map[string]string{
-			"source":      metadata.SourceName,
-			"name":        metadata.Name,
+			"source":      encodeMetadataValue(metadata.SourceName),
+			"name":        encodeMetadataValue(metadata.Name),
 			"compressed":  strconv.FormatBool(metadata.Compressed),
-			"upload-time": time.Now().Format(time.DateTime),
+			"upload-time": time.Now().UTC().Format(time.RFC3339),
 		},
 	}
 	if metadata.Size >= 0 {
@@ -149,6 +202,15 @@ func (s *Store) buildPutObjectInput(
 		input.StorageClass = s.storageClass
 	}
 	return input
+}
+
+func encodeMetadataValue(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return url.PathEscape(s)
+		}
+	}
+	return s
 }
 
 func (s *Store) applyServerSideEncryption(input *transfermanager.UploadObjectInput) {
@@ -167,7 +229,7 @@ func (s *Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return nil, mapGetError(key, err)
+		return nil, mapObjectError(key, err)
 	}
 	return output.Body, nil
 }
@@ -206,10 +268,7 @@ func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	if _, ok := errors.AsType[*awss3types.NotFound](err); ok {
-		return false, nil
-	}
-	if response, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && response.HTTPStatusCode() == 404 {
+	if isNotFoundError(err) {
 		return false, nil
 	}
 	return false, fmt.Errorf("head object %q: %w", key, err)
@@ -225,4 +284,23 @@ func (s *Store) waitForObject(ctx context.Context, key string) error {
 	}
 	log.Debug("S3 object is visible", "bucket", s.bucket, "key", key)
 	return nil
+}
+
+func isNotFoundError(err error) bool {
+	if _, ok := errors.AsType[*awss3types.NotFound](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*awss3types.NoSuchKey](err); ok {
+		return true
+	}
+	if api, ok := errors.AsType[smithy.APIError](err); ok {
+		switch api.ErrorCode() {
+		case "NotFound", "NoSuchKey":
+			return true
+		}
+	}
+	if response, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && response.HTTPStatusCode() == http.StatusNotFound {
+		return true
+	}
+	return false
 }

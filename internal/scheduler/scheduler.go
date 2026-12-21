@@ -36,14 +36,17 @@ type Scheduler struct {
 	stopped context.Context
 }
 
+func newCron(logger cronLogger) *cron.Cron {
+	return cron.New(cron.WithLogger(logger), cron.WithChain(
+		cron.SkipIfStillRunning(logger),
+		cron.Recover(logger),
+	))
+}
+
 func New(config Config) *Scheduler {
-	logger := cronLogger{}
 	return &Scheduler{
 		config: config,
-		cron: cron.New(cron.WithLogger(logger), cron.WithChain(
-			cron.Recover(logger),
-			cron.SkipIfStillRunning(logger),
-		)),
+		cron:   newCron(cronLogger{}),
 	}
 }
 
@@ -90,6 +93,9 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		})
 	}
 
+	if s.cron == nil {
+		s.cron = newCron(cronLogger{})
+	}
 	// Running tasks outlive the startup context; only Stop cancels them.
 	ctx, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	for _, entry := range registrations {
@@ -127,6 +133,13 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	s.mu.Lock()
+	if s.stopped == stopCtx {
+		s.cancel = nil
+		s.stopped = nil
+		s.cron = newCron(cronLogger{})
+	}
+	s.mu.Unlock()
 	log.Debug("Cron job stopped")
 	return nil
 }

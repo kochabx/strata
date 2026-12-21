@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"sync"
+	"syscall"
 
 	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/ingest"
@@ -22,7 +24,7 @@ type DiskConfig struct {
 }
 
 type archiveRunner interface {
-	Run(context.Context, *ingest.Command) (*ingest.Summary, error)
+	Run(context.Context, *ingest.Command) (*strata.Summary, error)
 }
 
 type diskPressureState struct {
@@ -62,18 +64,58 @@ func (*DiskTask) Name() string             { return "disk" }
 func (t *DiskTask) Schedule() TaskSchedule { return t.schedule }
 
 func (t *DiskTask) Run(ctx context.Context) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	var errs []error
-	for _, source := range t.sources {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(append(errs, err)...)
+	groups := make(map[uint64][]strata.SourceConfig)
+	var order []uint64
+	for i, source := range t.sources {
+		dev := deviceID(source.Path, uint64(i))
+		if _, exists := groups[dev]; !exists {
+			order = append(order, dev)
 		}
-		if err := t.detectSourceDiskUsage(ctx, source); err != nil {
-			errs = append(errs, err)
-		}
+		groups[dev] = append(groups[dev], source)
 	}
+	if len(order) <= 1 {
+		var errs []error
+		for _, source := range t.sources {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+			if err := t.detectSourceDiskUsage(ctx, source); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+	errs := make([]error, len(order))
+	var wg sync.WaitGroup
+	for idx, dev := range order {
+		sources := groups[dev]
+		wg.Go(func() {
+			var groupErrs []error
+			for _, source := range sources {
+				if err := ctx.Err(); err != nil {
+					groupErrs = append(groupErrs, err)
+					break
+				}
+				if err := t.detectSourceDiskUsage(ctx, source); err != nil {
+					groupErrs = append(groupErrs, err)
+				}
+			}
+			errs[idx] = errors.Join(groupErrs...)
+		})
+	}
+	wg.Wait()
 	return errors.Join(errs...)
+}
+
+func deviceID(path string, fallback uint64) uint64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fallback + 1<<63
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Dev)
+	}
+	return fallback + 1<<63
 }
 
 func (t *DiskTask) detectSourceDiskUsage(ctx context.Context, source strata.SourceConfig) error {
@@ -84,7 +126,9 @@ func (t *DiskTask) detectSourceDiskUsage(ctx context.Context, source strata.Sour
 	if err != nil {
 		return fmt.Errorf("get disk usage for %q: %w", source.Path, err)
 	}
+	t.mu.Lock()
 	state := t.states[source.Name]
+	t.mu.Unlock()
 	if usage.UsedPercent > t.threshold {
 		state.pressured = true
 	}
@@ -99,7 +143,9 @@ func (t *DiskTask) detectSourceDiskUsage(ctx context.Context, source strata.Sour
 		"lowThreshold", t.lowThreshold,
 	)
 	defer func() {
+		t.mu.Lock()
 		t.states[source.Name] = state
+		t.mu.Unlock()
 	}()
 	if !state.pressured {
 		return nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/kochabx/strata/internal/strata"
@@ -18,6 +19,30 @@ const (
 	decoderMaxMemory = 64 << 20
 	decoderMaxWindow = 8 << 20
 )
+
+var streamDecoders sync.Pool
+
+// BorrowDecoder returns a pooled zstd.Decoder configured for r.
+// Callers must return it via ReturnDecoder when done.
+func BorrowDecoder(r io.Reader) (*zstd.Decoder, error) {
+	if dec, ok := streamDecoders.Get().(*zstd.Decoder); ok {
+		if err := dec.Reset(r); err != nil {
+			dec.Close()
+			return nil, err
+		}
+		return dec, nil
+	}
+	return NewDecoder(r)
+}
+
+// ReturnDecoder resets dec and returns it to the pool.
+func ReturnDecoder(dec *zstd.Decoder) {
+	if dec == nil {
+		return
+	}
+	_ = dec.Reset(nil)
+	streamDecoders.Put(dec)
+}
 
 // NewDecoder opens a zstd stream with bounded memory.
 func NewDecoder(r io.Reader) (*zstd.Decoder, error) {
@@ -135,10 +160,13 @@ type decodeCloser struct {
 	src io.Closer
 }
 
-func (d decodeCloser) Close() error { d.Decoder.Close(); return d.src.Close() }
+func (d decodeCloser) Close() error {
+	ReturnDecoder(d.Decoder)
+	return d.src.Close()
+}
 
 func newDecodeCloser(src io.ReadCloser) (io.ReadCloser, error) {
-	decoder, err := NewDecoder(src)
+	decoder, err := BorrowDecoder(src)
 	if err != nil {
 		_ = src.Close()
 		return nil, fmt.Errorf("open zstd stream: %w", err)
@@ -173,20 +201,14 @@ func (r *Reader) ReadLines(ctx context.Context, from int64, count int) ([]Line, 
 		return nil, err
 	}
 	defer rc.Close()
-	// Skip whole lines that precede `from` within the first frame.
-	for ; line < from; line++ {
-		if _, _, err := readLine(br); err != nil {
-			if errors.Is(err, io.EOF) {
-				return []Line{}, nil
-			}
-			return nil, err
-		}
+	if line < from {
+		return []Line{}, nil
 	}
 	lines := make([]Line, 0, count)
 	for len(lines) < count {
 		text, truncated, err := readLine(br)
 		if errors.Is(err, io.EOF) {
-			if text != "" {
+			if text != "" || truncated {
 				lines = append(lines, Line{Number: line, Text: text, Truncated: truncated})
 			}
 			break
@@ -200,7 +222,7 @@ func (r *Reader) ReadLines(ctx context.Context, from int64, count int) ([]Line, 
 	return lines, nil
 }
 
-// lineStart positions a buffered stream at the nearest indexed line.
+// lineStart positions a buffered stream at line `from` using zero-alloc skipping.
 func (r *Reader) lineStart(ctx context.Context, from int64) (*bufio.Reader, io.ReadCloser, int64, error) {
 	offset, line, target := int64(0), int64(1), from-1
 	if target > 0 && r.kind == KindSeekable && r.frames[0].Lines >= 0 {
@@ -213,8 +235,6 @@ func (r *Reader) lineStart(ctx context.Context, from int64) (*bufio.Reader, io.R
 		} else {
 			offset, line = r.frames[i].Start, r.frames[i].LinesBefore+1
 		}
-	} else {
-		target = 0
 	}
 	rc, err := r.OpenAt(offset)
 	if err != nil {
@@ -222,8 +242,7 @@ func (r *Reader) lineStart(ctx context.Context, from int64) (*bufio.Reader, io.R
 	}
 	br := bufio.NewReaderSize(strata.ContextReader(ctx, rc), 64<<10)
 	for line <= target {
-		chunk, err := br.ReadSlice('\n')
-		offset += int64(len(chunk))
+		_, err := br.ReadSlice('\n')
 		switch {
 		case err == nil:
 			line++
@@ -250,8 +269,8 @@ func (r *Reader) TotalLines(ctx context.Context) (int64, error) {
 				return 0, err
 			}
 			defer rc.Close()
-			b := make([]byte, 1)
-			if n, _ := io.ReadFull(rc, b); n == 1 && b[0] != '\n' {
+			var b [1]byte
+			if n, _ := io.ReadFull(rc, b[:]); n == 1 && b[0] != '\n' {
 				total++
 			}
 		}

@@ -18,10 +18,10 @@ func (s *Service) markCanceled(id string, err error) {
 	}
 }
 
-func (s *Service) runArchive(ctx context.Context, id string, command *Command) (result Summary, resultErr error) {
+func (s *Service) runArchive(ctx context.Context, id string, command *Command) (result strata.Summary, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		s.markCanceled(id, err)
-		return Summary{ID: id}, err
+		return strata.Summary{ID: id}, err
 	}
 	result.ID = id
 	started := time.Now()
@@ -63,11 +63,11 @@ func (s *Service) runArchive(ctx context.Context, id string, command *Command) (
 		resultErr = err
 		return result, resultErr
 	}
-	result.Stats, resultErr = s.startArchiveTask(streamCtx, id, stream, command, stopStream)
+	result.Stats, resultErr = s.startArchiveTask(ctx, id, stream, command, stopStream)
 	return result, resultErr
 }
 
-func (s *Service) recheckDiskPressure(command *Command) (*DiskReclaimResult, error) {
+func (s *Service) recheckDiskPressure(command *Command) (*strata.DiskReclaimResult, error) {
 	source := s.planner.sourceByName(command.SourceName)
 	if source == nil {
 		return nil, fmt.Errorf("%w: unknown source %q", strata.ErrInvalidInput, command.SourceName)
@@ -79,7 +79,7 @@ func (s *Service) recheckDiskPressure(command *Command) (*DiskReclaimResult, err
 	if err != nil {
 		return nil, fmt.Errorf("recheck disk pressure for %q: %w", command.SourceName, err)
 	}
-	return &DiskReclaimResult{
+	return &strata.DiskReclaimResult{
 		AvailableBefore:   usage.Available,
 		UsedPercentBefore: usage.UsedPercent,
 		Skipped:           usage.UsedPercent <= command.DiskLowWatermark,

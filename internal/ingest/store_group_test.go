@@ -71,14 +71,14 @@ func TestStoreGroupDefinesArchiveNameAndKeepsFingerprint(t *testing.T) {
 				expectedDisplay = "crm"
 			}
 			locker := fs.NewFileLocker()
-			var preview PreviewEntry
+			var preview strata.PreviewEntry
 			err = Preview(
 				context.Background(),
 				cfg,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
 				&Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"},
-				func(entry PreviewEntry) error {
+				func(entry strata.PreviewEntry) error {
 					preview = entry
 					return nil
 				},
@@ -188,14 +188,14 @@ func TestDefaultStoreStripsSourcePathWhileCustomRuleControlsFullPath(t *testing.
 				},
 			}
 			locker := fs.NewFileLocker()
-			var entries []PreviewEntry
+			var entries []strata.PreviewEntry
 			err := Preview(
 				context.Background(),
 				cfg,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
 				&Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"},
-				func(entry PreviewEntry) error {
+				func(entry strata.PreviewEntry) error {
 					entries = append(entries, entry)
 					return nil
 				},

@@ -28,8 +28,9 @@ var exactNumbers = json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, value 
 })
 
 const (
-	FormatText = "text"
-	FormatJSON = "json"
+	FormatText   = "text"
+	FormatJSON   = "json"
+	FormatNDJSON = "ndjson"
 )
 
 // ResultEncoder preserves JSON for pipes and renders readable records on terminals.

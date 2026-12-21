@@ -10,7 +10,9 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// Tail returns the last n lines.
+// Tail returns the last n lines. Seekable archives with a line index return
+// exact 1-based line numbers; plain-text files return line number 0 so tailing
+// large files stays O(tail) without scanning from byte 0.
 func (r *Reader) Tail(ctx context.Context, n int) ([]Line, error) {
 	if n <= 0 {
 		return []Line{}, nil
@@ -59,7 +61,7 @@ func countPlainLines(ctx context.Context, ra io.ReaderAt, size int64) (int64, er
 	return countLines(strata.ContextReader(ctx, io.NewSectionReader(ra, 0, size)))
 }
 
-// tailPlain reads backwards in blocks so a tail of a huge file stays cheap.
+// tailPlain reads backwards in blocks so tailing a huge file stays O(tail).
 func tailPlain(ctx context.Context, ra io.ReaderAt, size int64, n int) ([]Line, error) {
 	return tailPlainFrom(ctx, ra, size, n, 0)
 }
@@ -71,8 +73,8 @@ func tailPlainFrom(ctx context.Context, ra io.ReaderAt, size int64, n int, nextL
 	buf := make([]byte, block)
 	// Ignore a trailing newline: it terminates the last line.
 	if size > 0 {
-		b := make([]byte, 1)
-		if _, err := ra.ReadAt(b, size-1); err == nil && b[0] == '\n' {
+		var b [1]byte
+		if _, err := ra.ReadAt(b[:], size-1); err == nil && b[0] == '\n' {
 			pos = size - 1
 		}
 	}
@@ -97,21 +99,20 @@ search:
 			}
 		}
 	}
-	firstLine := int64(1)
-	if start > 0 && nextLine > 0 {
-		firstLine = nextLine - int64(newlines)
-	} else if start > 0 {
-		count, err := countLines(strata.ContextReader(ctx, io.NewSectionReader(ra, 0, start)))
-		if err != nil {
-			return nil, err
+	firstLine := int64(0)
+	step := int64(0)
+	if nextLine > 0 {
+		firstLine = max(nextLine-int64(newlines), 1)
+		if start == 0 {
+			firstLine = 1
 		}
-		firstLine = count + 1
+		step = 1
 	}
-	br := bufio.NewReaderSize(io.NewSectionReader(ra, start, size-start), block)
+	br := bufio.NewReaderSize(strata.ContextReader(ctx, io.NewSectionReader(ra, start, size-start)), block)
 	lines := make([]Line, 0, n)
-	for number := firstLine; ; number++ {
+	for number := firstLine; ; number += step {
 		text, truncated, err := readLine(br)
-		if text != "" || err == nil {
+		if err == nil || text != "" || truncated {
 			lines = append(lines, Line{Number: number, Text: text, Truncated: truncated})
 		}
 		if err != nil {

@@ -134,7 +134,7 @@ func TestToolSetIsReadOnlyByDefault(t *testing.T) {
 		}
 	}
 	// Status and thaw are CLI operations, never agent tools.
-	if got := strings.Join(names, ","); got != "list_files,read_file,search_content" {
+	if got := strings.Join(names, ","); got != "list_files,list_sources,read_file,search_content" {
 		t.Fatalf("tools=%s", got)
 	}
 }
@@ -155,7 +155,7 @@ func TestSearchContentSupersedesSearchArchived(t *testing.T) {
 	if result.Window.Since != "2026-12-03T12:00:00Z" || result.Window.Until != "" {
 		t.Fatalf("window=%+v", result.Window)
 	}
-	if result.Cursor == nil || result.Coverage != "partial" || len(result.Issues) != 1 || result.Matches[0].ArchiveID != 7 || len(result.Matches[0].Before) != 1 {
+	if result.Cursor == nil || result.Coverage != "partial" || len(result.Issues) != 1 || result.Files[0].ArchiveID != 7 || len(result.Files[0].Matches[0].Before) != 1 {
 		t.Fatalf("result=%+v", result)
 	}
 	if text := errorText(call(t, session, "search_content", map[string]any{"source": "api", "scope": "nowhere", "text": "x", "since": "1h"}, nil)); !strings.Contains(text, "scope") {
@@ -241,7 +241,7 @@ func TestOutputBudgetResumesAfterLastReturnedMatch(t *testing.T) {
 	if result := call(t, session, "search_content", map[string]any{"text": "x", "source": "api", "since": "1h"}, &page); result.IsError {
 		t.Fatal(errorText(result))
 	}
-	if len(page.Matches) != 1 || len(page.Matches[0].Before) != 1 || page.Cursor == nil || page.Coverage != "partial" {
+	if len(page.Files) != 1 || len(page.Files[0].Matches) != 1 || len(page.Files[0].Matches[0].Before) != 1 || page.Cursor == nil || page.Coverage != "partial" {
 		t.Fatalf("page: %+v", page)
 	}
 	want, err := query.ResumeAfter(fileResume, 3)
@@ -259,7 +259,7 @@ func TestOutputBudgetResumesAfterLastReturnedMatch(t *testing.T) {
 
 func TestAllowedSourcesApplyToSearch(t *testing.T) {
 	session := connect(t, New(&fakeReader{}, Options{Principal: &strata.Principal{AllowedSources: []string{"api"}}}))
-	if text := errorText(call(t, session, "search_content", map[string]any{"source": "secret", "text": "x", "since": "1h"}, nil)); !strings.Contains(text, "allowed sources: api") {
+	if text := errorText(call(t, session, "search_content", map[string]any{"source": "secret", "text": "x", "since": "1h"}, nil)); !strings.Contains(text, "not allowed") {
 		t.Fatalf("search_content: %q", text)
 	}
 	resource, err := session.ReadResource(t.Context(), &mcpsdk.ReadResourceParams{URI: "strata://sources"})
@@ -314,22 +314,19 @@ func TestHTTPHandlerUsesCallerPrincipal(t *testing.T) {
 	}
 }
 
-func TestHTTPRejectsLegacyMCP(t *testing.T) {
+func TestHTTPNegotiatesMCPVersions(t *testing.T) {
 	handler := HTTPHandler(New(&fakeReader{}, Options{}))
 	ctx := strata.WithPrincipal(t.Context(), &strata.Principal{Name: "test"})
-	for _, body := range []string{
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
-	} {
-		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set("Authorization", "Bearer checked-upstream")
-		resp := httptest.NewRecorder()
-		handler.ServeHTTP(resp, req)
-		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "legacy protocol version requests are not supported") {
-			t.Fatalf("status=%d body=%s", resp.Code, resp.Body)
-		}
+	))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer checked-upstream")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"protocolVersion":"2025-11-25"`) {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body)
 	}
 }
 
@@ -357,7 +354,7 @@ func TestSearchCoverageAfterEarlierGap(t *testing.T) {
 	}
 	priorGap := first.Coverage == "partial"
 	last, err := tool.renderSearchPage(query.SearchResult{}, priorGap)
-	if err != nil || last.Cursor != nil || last.Coverage != "partial" || len(last.Matches) != 0 {
+	if err != nil || last.Cursor != nil || last.Coverage != "partial" || len(last.Files) != 0 {
 		t.Fatalf("last page: %+v", last)
 	}
 }
@@ -407,7 +404,7 @@ func TestStatelessMCP20260728(t *testing.T) {
 	for _, tc := range []struct {
 		method, name, params, want string
 	}{
-		{"server/discover", "", `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}}}`, `"supportedVersions":["2026-07-28"]`},
+		{"server/discover", "", `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}}}`, `"supportedVersions":["2026-07-28"`},
 		{"tools/list", "", `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}}}`, `"search_content"`},
 		{"tools/call", "search_content", `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}},"name":"search_content","arguments":{"text":"x","since":"1h"}}`, `"structuredContent"`},
 	} {
@@ -451,7 +448,7 @@ func TestFileTools(t *testing.T) {
 	if read.File.Name != "empty.log" || len(read.Lines) != 0 {
 		t.Fatalf("read = %+v", read)
 	}
-	if text := errorText(call(t, session, "read_file", map[string]any{"archive_id": 7, "source": "secret"}, nil)); !strings.Contains(text, "allowed sources: api") {
+	if text := errorText(call(t, session, "read_file", map[string]any{"archive_id": 7, "source": "secret"}, nil)); !strings.Contains(text, "not allowed") {
 		t.Fatalf("read_file: %s", text)
 	}
 }

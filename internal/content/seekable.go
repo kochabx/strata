@@ -43,6 +43,7 @@ type SeekableWriter struct {
 	encoderPool *sync.Pool
 	frameSize   int
 	buf         []byte
+	compBuf     []byte
 	frames      []Frame
 	written     int64
 	closed      bool
@@ -103,13 +104,13 @@ func (s *SeekableWriter) flushFrame() error {
 	if len(s.buf) == 0 {
 		return nil
 	}
-	compressed := s.encoder.EncodeAll(s.buf, nil)
-	if _, err := s.w.Write(compressed); err != nil {
+	s.compBuf = s.encoder.EncodeAll(s.buf, s.compBuf[:0])
+	if _, err := s.w.Write(s.compBuf); err != nil {
 		return err
 	}
 	frame := Frame{
 		Offset:           s.written,
-		CompressedSize:   int64(len(compressed)),
+		CompressedSize:   int64(len(s.compBuf)),
 		DecompressedSize: int64(len(s.buf)),
 		Lines:            int64(bytes.Count(s.buf, []byte{'\n'})),
 	}
@@ -124,6 +125,20 @@ func (s *SeekableWriter) flushFrame() error {
 	return nil
 }
 
+// Abort releases the pooled encoder without compressing partial data or writing trailers.
+func (s *SeekableWriter) Abort() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.encoder != nil {
+		s.encoderPool.Put(s.encoder)
+		s.encoder = nil
+	}
+	s.buf = nil
+	s.compBuf = nil
+}
+
 // Close flushes the last frame and writes the line index and seek table.
 // It does not close the underlying writer.
 func (s *SeekableWriter) Close() error {
@@ -132,44 +147,59 @@ func (s *SeekableWriter) Close() error {
 	}
 	s.closed = true
 	defer func() {
-		s.encoderPool.Put(s.encoder)
-		s.encoder = nil
+		if s.encoder != nil {
+			s.encoderPool.Put(s.encoder)
+			s.encoder = nil
+		}
+		s.buf = nil
+		s.compBuf = nil
 	}()
 	if err := s.flushFrame(); err != nil {
 		return err
 	}
 	if len(s.frames) == 0 {
 		// An empty input still yields a valid (empty) zstd frame.
-		compressed := s.encoder.EncodeAll(nil, nil)
-		if _, err := s.w.Write(compressed); err != nil {
+		s.compBuf = s.encoder.EncodeAll(nil, s.compBuf[:0])
+		if _, err := s.w.Write(s.compBuf); err != nil {
 			return err
 		}
-		s.frames = append(s.frames, Frame{CompressedSize: int64(len(compressed))})
-		s.written += int64(len(compressed))
+		s.frames = append(s.frames, Frame{CompressedSize: int64(len(s.compBuf))})
+		s.written += int64(len(s.compBuf))
 	}
+	var scratch [4]byte
 	var index bytes.Buffer
+	index.Grow((len(s.frames) + 1) * 4)
 	for _, frame := range s.frames {
-		index.Write(binary.LittleEndian.AppendUint32(nil, uint32(frame.Lines)))
+		binary.LittleEndian.PutUint32(scratch[:], uint32(frame.Lines))
+		index.Write(scratch[:])
 	}
-	index.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(s.frames))))
+	binary.LittleEndian.PutUint32(scratch[:], uint32(len(s.frames)))
+	index.Write(scratch[:])
 	if err := s.writeSkippable(lineIndexMagic, index.Bytes()); err != nil {
 		return err
 	}
+
 	var table bytes.Buffer
+	table.Grow(len(s.frames)*8 + footerSize)
 	for _, frame := range s.frames {
-		table.Write(binary.LittleEndian.AppendUint32(nil, uint32(frame.CompressedSize)))
-		table.Write(binary.LittleEndian.AppendUint32(nil, uint32(frame.DecompressedSize)))
+		binary.LittleEndian.PutUint32(scratch[:], uint32(frame.CompressedSize))
+		table.Write(scratch[:])
+		binary.LittleEndian.PutUint32(scratch[:], uint32(frame.DecompressedSize))
+		table.Write(scratch[:])
 	}
-	table.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(s.frames))))
+	binary.LittleEndian.PutUint32(scratch[:], uint32(len(s.frames)))
+	table.Write(scratch[:])
 	table.WriteByte(0) // descriptor: no checksums
-	table.Write(binary.LittleEndian.AppendUint32(nil, seekableFooter))
+	binary.LittleEndian.PutUint32(scratch[:], seekableFooter)
+	table.Write(scratch[:])
 	return s.writeSkippable(seekTableMagic, table.Bytes())
 }
 
 func (s *SeekableWriter) writeSkippable(magic uint32, payload []byte) error {
-	header := binary.LittleEndian.AppendUint32(nil, magic)
-	header = binary.LittleEndian.AppendUint32(header, uint32(len(payload)))
-	if _, err := s.w.Write(header); err != nil {
+	var header [skippableHeader]byte
+	binary.LittleEndian.PutUint32(header[0:4], magic)
+	binary.LittleEndian.PutUint32(header[4:8], uint32(len(payload)))
+	if _, err := s.w.Write(header[:]); err != nil {
 		return err
 	}
 	if _, err := s.w.Write(payload); err != nil {
@@ -191,14 +221,14 @@ func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, error) {
 	if size < footerSize+skippableHeader {
 		return nil, nil
 	}
-	footer := make([]byte, footerSize)
-	if _, err := ra.ReadAt(footer, size-footerSize); err != nil {
+	var footer [footerSize]byte
+	if _, err := ra.ReadAt(footer[:], size-footerSize); err != nil {
 		return nil, fmt.Errorf("read seek table footer: %w", err)
 	}
 	if binary.LittleEndian.Uint32(footer[5:]) != seekableFooter {
 		return nil, nil
 	}
-	count := int64(binary.LittleEndian.Uint32(footer))
+	count := int64(binary.LittleEndian.Uint32(footer[:]))
 	checksums := footer[4]&0x80 != 0
 	entry := int64(8)
 	if checksums {

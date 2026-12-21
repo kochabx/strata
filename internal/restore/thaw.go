@@ -16,7 +16,7 @@ type ObjectThawer interface {
 
 type ThawCommand struct {
 	Criteria   strata.Filter
-	Mode       Mode
+	Mode       strata.RestoreMode
 	Workers    int
 	StatusOnly bool
 	Options    strata.ThawOptions
@@ -32,7 +32,7 @@ func (c ThawCommand) Validate() error {
 	if c.Workers < 0 || c.Workers > 64 {
 		return fmt.Errorf("%w: thaw workers must be between 1 and 64", strata.ErrInvalidInput)
 	}
-	if c.Mode != "" && c.Mode != ModeLatest && c.Mode != ModeMerge {
+	if c.Mode != "" && c.Mode != strata.RestoreModeLatest && c.Mode != strata.RestoreModeMerge {
 		return fmt.Errorf("%w: mode must be latest or merge", strata.ErrInvalidInput)
 	}
 	if !c.StatusOnly {
@@ -61,9 +61,8 @@ func Thaw(
 	if err := command.Validate(); err != nil {
 		return err
 	}
-
 	if command.Mode == "" {
-		command.Mode = ModeLatest
+		command.Mode = strata.RestoreModeLatest
 	}
 	workers := command.Workers
 	if workers == 0 {
@@ -76,7 +75,11 @@ func Thaw(
 	scanDone := make(chan error, 1)
 	go func() {
 		defer close(entries)
-		scanDone <- walkRestoreEntries(workCtx, repo, command.Criteria, command.Mode, func(entry *strata.File) error {
+		walk := repo.Walk
+		if command.Mode == strata.RestoreModeLatest {
+			walk = repo.WalkLatest
+		}
+		scanDone <- walk(workCtx, command.Criteria, func(entry *strata.File) error {
 			copy := *entry
 			select {
 			case entries <- &copy:
@@ -128,7 +131,11 @@ func Thaw(
 			}
 		}
 	}
-	err := errors.Join(<-scanDone, outputErr, ctx.Err())
+	scanErr := <-scanDone
+	if outputErr != nil && errors.Is(scanErr, context.Canceled) {
+		scanErr = nil
+	}
+	err := errors.Join(scanErr, outputErr, ctx.Err())
 	if failures > 0 {
 		err = errors.Join(err, fmt.Errorf("thaw failed for %d object(s); see result errors", failures))
 	}

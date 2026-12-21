@@ -304,7 +304,7 @@ func TestRunPipelineScanErrorDoesNotCancelPushContext(t *testing.T) {
 	close(fileCh)
 	scanErr := errors.New("scan /data/log: failed to get file stats for /data/log/missing.log: no such file or directory")
 
-	trackedTask, err := push.taskTracker.Create(jobKindArchive, archiveProgress{Mode: strata.ArchiveModeScheduled})
+	trackedTask, err := push.taskTracker.Create(archiveProgress{Mode: strata.ArchiveModeScheduled})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestRunPipelineScanErrorDoesNotCancelPushContext(t *testing.T) {
 	go func() {
 		push.runPipeline(context.Background(), trackedTask.ID(), strata.NewFileStream(fileCh, func() error {
 			return scanErr
-		}), nil)
+		}), nil, func() {})
 		close(done)
 	}()
 
@@ -342,7 +342,7 @@ func TestRunPipelineScanErrorDoesNotCancelPushContext(t *testing.T) {
 	if got := repo.created.Load(); got != 1 {
 		t.Fatalf("created files = %d, want 1", got)
 	}
-	if snapshot, err := push.taskTracker.Snapshot(trackedTask.ID()); err != nil || snapshot.Status != JobFailed {
+	if snapshot, err := push.taskTracker.Snapshot(trackedTask.ID()); err != nil || snapshot.Status != strata.JobFailed {
 		t.Fatalf("Snapshot() error = %v, want %v", err, errJobNotFound)
 	}
 }

@@ -54,6 +54,15 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	if req.From < 0 || req.Count < 0 || req.Tail < 0 {
 		return strata.ReadResult{}, fmt.Errorf("%w: from, count and tail must not be negative", strata.ErrInvalidInput)
 	}
+	if req.Tail > 0 && (req.From != 0 || req.Count != 0) {
+		return strata.ReadResult{}, fmt.Errorf("%w: tail cannot be combined with from or count", strata.ErrInvalidInput)
+	}
+	if req.Count > MaxReadLines || req.Tail > MaxReadLines {
+		return strata.ReadResult{}, fmt.Errorf("%w: count and tail must not exceed %d", strata.ErrInvalidInput, MaxReadLines)
+	}
+	if req.ArchiveID > 0 && req.Location == strata.LocationLocal {
+		return strata.ReadResult{}, fmt.Errorf("%w: archive_id cannot be combined with location=local", strata.ErrInvalidInput)
+	}
 	principal := strata.PrincipalFrom(ctx)
 	if req.ArchiveID > 0 {
 		f, err := r.archives().FindByID(ctx, req.ArchiveID)
@@ -61,8 +70,8 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 			return strata.ReadResult{}, err
 		}
 		file := FileInfoOf(f)
-		if err := principal.CheckSource(file.Source); err != nil {
-			return strata.ReadResult{}, err
+		if principal.CheckSource(file.Source) != nil {
+			return strata.ReadResult{}, fmt.Errorf("%w: archive %d", strata.ErrNotFound, req.ArchiveID)
 		}
 		if req.Source != "" && req.Source != file.Source {
 			return strata.ReadResult{}, fmt.Errorf("%w: archive ID %d in source %q", strata.ErrNotFound, req.ArchiveID, req.Source)
@@ -95,6 +104,9 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 }
 
 func (r *Router) readLocal(ctx context.Context, req ReadRequest) (strata.ReadResult, error) {
+	if nodes, ok := r.deps.Nodes.(SnapshotContext); ok {
+		ctx = nodes.WithNodeSnapshot(ctx)
+	}
 	machine := req.MachineID
 	if machine == "" {
 		nodes, err := r.deps.Nodes.Nodes(ctx)

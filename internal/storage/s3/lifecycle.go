@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -12,9 +11,13 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-const lifecycleRuleID = "strata-expiration"
-const managedTag = "strata-owner=strata"
-const lifecycleTag = "strata-expire=true"
+const (
+	lifecycleRuleID = "strata-expiration"
+	managedTagKey   = "strata-owner"
+	managedTagValue = "strata"
+	managedTag      = managedTagKey + "=" + managedTagValue
+	lifecycleTag    = "strata-expire=true"
+)
 
 type lifecycleClient interface {
 	GetBucketLifecycleConfiguration(context.Context, *awss3.GetBucketLifecycleConfigurationInput, ...func(*awss3.Options)) (*awss3.GetBucketLifecycleConfigurationOutput, error)
@@ -71,7 +74,7 @@ func planLifecycle(bucket string, days int32, existing *awss3.GetBucketLifecycle
 	rules := make([]types.LifecycleRule, 0, len(existing.Rules)+1)
 	for _, current := range existing.Rules {
 		if aws.ToString(current.ID) == lifecycleRuleID {
-			if reflect.DeepEqual(current, rule) {
+			if lifecycleRuleMatches(current, rule) {
 				plan.Action = "unchanged"
 				plan.After = existing.Rules
 				return plan
@@ -83,6 +86,30 @@ func planLifecycle(bucket string, days int32, existing *awss3.GetBucketLifecycle
 	}
 	plan.After = append(rules, rule)
 	return plan
+}
+
+func lifecycleRuleMatches(a, b types.LifecycleRule) bool {
+	if aws.ToString(a.ID) != aws.ToString(b.ID) || a.Status != b.Status {
+		return false
+	}
+	if len(a.Transitions) > 0 || len(a.NoncurrentVersionTransitions) > 0 ||
+		a.AbortIncompleteMultipartUpload != nil || a.NoncurrentVersionExpiration != nil {
+		return false
+	}
+	if a.Expiration == nil || b.Expiration == nil ||
+		aws.ToInt32(a.Expiration.Days) != aws.ToInt32(b.Expiration.Days) ||
+		a.Expiration.Date != nil || aws.ToBool(a.Expiration.ExpiredObjectDeleteMarker) {
+		return false
+	}
+	if a.Filter == nil || b.Filter == nil || a.Filter.Tag == nil || b.Filter.Tag == nil {
+		return false
+	}
+	if aws.ToString(a.Filter.Prefix) != "" || a.Filter.And != nil ||
+		a.Filter.ObjectSizeGreaterThan != nil || a.Filter.ObjectSizeLessThan != nil {
+		return false
+	}
+	return aws.ToString(a.Filter.Tag.Key) == aws.ToString(b.Filter.Tag.Key) &&
+		aws.ToString(a.Filter.Tag.Value) == aws.ToString(b.Filter.Tag.Value)
 }
 
 func writeLifecycle(ctx context.Context, client lifecycleClient, plan *LifecyclePlan) error {

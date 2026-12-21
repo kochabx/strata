@@ -55,7 +55,7 @@ func TestGlobalSourceRestoresFromMultipleMachines(t *testing.T) {
 		t.Fatal("producer snapshots collapsed")
 	}
 	// Simulate producer clock skew in persisted metadata.
-	if err := repo.db.Model(&fileRecord{}).Where("id = ?", ids[0]).UpdateColumn("created_at", int64(1<<50)).Error; err != nil {
+	if _, err := repo.pool.Exec(ctx, "UPDATE archives SET created_at = $1 WHERE id = $2", int64(1<<50), ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []restore.Mode{restore.ModeLatest, restore.ModeMerge} {

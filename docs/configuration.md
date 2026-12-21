@@ -42,7 +42,7 @@ export ARCHIVE_TIMEOUT=2h
 | `cluster.token` | 启用集群时，客户端和 Agent 共用至少 32 字符的令牌。内部 gRPC 在受信网络内运行，传输加密由 Service Mesh 或 WireGuard 提供 |
 | `query.readBytesPerSecond` | 本地在线热读限速，适用于 Agent 和直接读取本地文件的命令，0 表示不限速 |
 | `storage.s3.bucket` | 归档模式和混合模式必填，在线模式跳过校验 |
-| `database` | PostgreSQL 连接；密码必填；`logLevel` 为 SQL 日志级别（`silent` 默认 / `error` / `warn` / `info`）；连接池直接使用 kit 默认值，无自定义配置项 |
+| `database` | PostgreSQL 连接（`pgxpool`）；密码必填；支持 `maxConns`、`minConns`、`slowQueryThreshold` 连接池与慢查询阈值配置 |
 | `storage.s3` | 桶、区域、兼容服务地址、凭证、加密和存储类别 |
 | `sources[]` | 来源标识、文件或目录路径、展示分组、归档名称映射、正则筛选、年龄条件、压缩与清理；默认不压缩、不删除源文件 |
 | `archive.schedule.push` | 定时归档，默认关闭；启用时显式配置 `enabled: true` 和 `interval` |

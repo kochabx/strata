@@ -47,18 +47,21 @@ func (s *Service) storeFile(
 		if committed {
 			return
 		}
-		releaseCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), strata.ArchiveLeaseReleaseTimeout)
+		cleanupCtx, stop := s.cleanupContext(ctx)
 		defer stop()
+		releaseCtx, cancelRelease := context.WithTimeout(cleanupCtx, strata.ArchiveLeaseReleaseTimeout)
+		defer cancelRelease()
 		if err := s.repo.Release(releaseCtx, reservation.ID, reservation.LeaseToken); err != nil {
 			log.Warn("Failed to release archive lease", "error", err)
 		}
 	}()
-	if err := s.uploadReservedFile(workCtx, file, reservation, metrics); err != nil {
+	alreadyUploaded, err := s.uploadReservedFile(workCtx, file, reservation, metrics)
+	if err != nil {
 		return err
 	}
 	metrics.metadataAttempted = true
 	start = time.Now()
-	err = s.commitFile(workCtx, reservation)
+	err = s.commitFile(workCtx, reservation, !alreadyUploaded)
 	metrics.metadata = time.Since(start)
 	if err != nil {
 		return err
@@ -68,26 +71,12 @@ func (s *Service) storeFile(
 	return nil
 }
 
-// reserveFile returns committed entries only after checking the persisted object key.
-// Repairs use a compare-and-swap key so they cannot replace a concurrent repair.
+// reserveFile attempts reservation directly and only repairs when a committed
+// entry's backing object is missing in storage.
 func (s *Service) reserveFile(ctx context.Context, file *strata.PreparedArchive) (*strata.ArchiveReservation, error) {
-	existing, err := s.repo.FindByIdentity(ctx, file.Entry.Identity())
-	expectedKey := ""
-	if err == nil && existing.State == strata.ArchiveCommitted {
-		exists, err := s.storage.Exists(ctx, existing.Object.Key)
-		if err != nil {
-			return nil, err
-		}
-		if exists {
-			return existing, nil
-		}
-		expectedKey = existing.Object.Key
-	} else if err != nil && !errors.Is(err, strata.ErrNotFound) {
-		return nil, err
-	}
 	candidate := file.Entry
 	candidate.Object = strata.ArchivedObject{Key: file.ObjectKey, Compressed: file.Compressed}
-	reservation, err := s.repo.Reserve(ctx, &candidate, expectedKey)
+	reservation, err := s.repo.Reserve(ctx, &candidate, "")
 	if err != nil {
 		return nil, err
 	}
@@ -96,8 +85,21 @@ func (s *Service) reserveFile(ctx context.Context, file *strata.PreparedArchive)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
-			return nil, fmt.Errorf("committed archive object missing: %s", reservation.Object.Key)
+		if exists {
+			return reservation, nil
+		}
+		reservation, err = s.repo.Reserve(ctx, &candidate, reservation.Object.Key)
+		if err != nil {
+			return nil, err
+		}
+		if reservation.State == strata.ArchiveCommitted {
+			exists, err := s.storage.Exists(ctx, reservation.Object.Key)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				return nil, fmt.Errorf("committed archive object missing: %s", reservation.Object.Key)
+			}
 		}
 	}
 	return reservation, nil
@@ -108,14 +110,14 @@ func (s *Service) uploadReservedFile(
 	file *strata.PreparedArchive,
 	reservation *strata.ArchiveReservation,
 	metrics *fileUploadMetrics,
-) error {
+) (alreadyUploaded bool, err error) {
 	if reservation.State == strata.ArchiveUploaded {
 		exists, err := s.storage.Exists(ctx, reservation.Object.Key)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if exists {
-			return nil
+			return true, nil
 		}
 	}
 	if s.config.UploadTimeout > 0 {
@@ -128,16 +130,25 @@ func (s *Service) uploadReservedFile(
 	object, err := s.pusher.Push(ctx, file)
 	metrics.upload = time.Since(start)
 	if err != nil {
-		return err
+		if errors.Is(err, strata.ErrFileChanged) {
+			if remover, ok := s.storage.(ObjectRemover); ok {
+				delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(ctx), strata.ArchiveLeaseReleaseTimeout)
+				_ = remover.Delete(delCtx, reservation.Object.Key)
+				cancelDel()
+			}
+		}
+		return false, err
 	}
 	metrics.uploadCompleted = true
 	reservation.Object = object
-	return nil
+	return false, nil
 }
 
-func (s *Service) commitFile(ctx context.Context, reservation *strata.ArchiveReservation) error {
-	if err := s.repo.MarkUploaded(ctx, reservation); err != nil {
-		return err
+func (s *Service) commitFile(ctx context.Context, reservation *strata.ArchiveReservation, markUploaded bool) error {
+	if markUploaded {
+		if err := s.repo.MarkUploaded(ctx, reservation); err != nil {
+			return err
+		}
 	}
 	return s.repo.Commit(ctx, reservation.ID, reservation.LeaseToken)
 }

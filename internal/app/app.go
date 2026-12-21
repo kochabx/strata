@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	kitapp "github.com/kochabx/kit/app"
 	"github.com/kochabx/kit/cx"
 	"github.com/kochabx/kit/log"
-	kitdb "github.com/kochabx/kit/x/store/gorm"
-	kitpostgres "github.com/kochabx/kit/x/store/gorm/postgres"
+	"github.com/kochabx/kit/x/store/pg"
 	"github.com/kochabx/strata/internal/config"
 	"github.com/kochabx/strata/internal/ingest"
 	"github.com/kochabx/strata/internal/restore"
@@ -17,8 +17,6 @@ import (
 	"github.com/kochabx/strata/internal/storage/postgres"
 	"github.com/kochabx/strata/internal/storage/s3"
 	"github.com/kochabx/strata/internal/strata"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 type MigrateRuntime struct {
@@ -92,7 +90,7 @@ func RunServer(ctx context.Context, configPath string) error {
 func runApplication(ctx context.Context, application *kitapp.Application, cleanup func()) error {
 	err := application.Run(ctx)
 	switch application.Container().State() {
-	case cx.StateFailed, cx.StateNew:
+	case cx.StateFailed, cx.StateNew, cx.StateStopFailed:
 		cleanup()
 	}
 	return err
@@ -120,7 +118,7 @@ func newPullRuntime(pull *restore.Service) *PullRuntime {
 func provideArchiveService(
 	cfg ingest.Config,
 	repo *postgres.Repository,
-	storage ingest.ObjectStore,
+	storage ingest.ObjectLookup,
 	scanner ingest.FileScanner,
 	processor ingest.FileProcessor,
 	pusher ingest.FilePusher,
@@ -140,22 +138,20 @@ func provideArchiveService(
 	return service, service.Close, nil
 }
 
-func provideDatabase(cfg config.Database) (*kitdb.Client, func(), error) {
-	databaseConfig := kitpostgres.Config{
-		Host:          cfg.Host,
-		Port:          cfg.Port,
-		Username:      cfg.User,
-		Password:      cfg.Password,
-		Database:      cfg.Name,
-		SSLMode:       cfg.SSLMode,
-		RuntimeParams: map[string]string{"timezone": cfg.TimeZone},
+func provideDatabase(cfg config.Database) (*pg.Client, func(), error) {
+	databaseConfig := pg.Config{
+		Host:               cfg.Host,
+		Port:               cfg.Port,
+		Username:           cfg.User,
+		Password:           cfg.Password,
+		Database:           cfg.Name,
+		SSLMode:            cfg.SSLMode,
+		MaxConns:           int32(cfg.MaxConns),
+		MinConns:           int32(cfg.MinConns),
+		SlowQueryThreshold: cfg.SlowQueryThreshold,
+		RuntimeParams:      map[string]string{"timezone": cfg.TimeZone},
 	}
-	client, err := kitpostgres.New(databaseConfig,
-		kitdb.WithLogger(log.Default().Slog()),
-		kitdb.WithGormConfig(func(c *gorm.Config) {
-			c.Logger = c.Logger.LogMode(databaseLogLevel(cfg.LogLevel))
-		}),
-	)
+	client, err := pg.New(databaseConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -166,27 +162,14 @@ func provideDatabase(cfg config.Database) (*kitdb.Client, func(), error) {
 	}, nil
 }
 
-func databaseLogLevel(level string) logger.LogLevel {
-	switch level {
-	case "error":
-		return logger.Error
-	case "warn":
-		return logger.Warn
-	case "info":
-		return logger.Info
-	default:
-		return logger.Silent
-	}
-}
-
-func provideArchiveRepository(db *gorm.DB) *postgres.Repository {
-	return postgres.NewRepository(db)
+func provideArchiveRepository(pool *pgxpool.Pool) *postgres.Repository {
+	return postgres.NewRepository(pool)
 }
 
 func provideRestoreService(
 	cfg restore.Config,
 	repo restore.ArchiveRestoreReader,
-	storage ingest.ObjectStore,
+	storage restore.ObjectReader,
 ) (*restore.Service, func(), error) {
 	service, err := restore.NewService(cfg, repo, storage)
 	if err != nil {
@@ -240,8 +223,8 @@ func provideScanner(cfg fs.ScannerConfig, locker *fs.FileLocker) *fs.Scanner {
 	return fs.NewScanner(cfg, locker)
 }
 
-func providePusher(cfg config.Archive, storage ingest.ObjectStore) *fs.Pusher {
-	return fs.NewPusher(
+func providePusher(cfg config.Archive, storage ingest.ObjectUploader) *ingest.Pusher {
+	return ingest.NewPusher(
 		storage,
 		fs.NewByteLimiter(cfg.Limits.ReadBytesPerSecond.Int64()),
 		fs.NewByteLimiter(cfg.Limits.UploadBytesPerSecond.Int64()),
@@ -282,12 +265,8 @@ func schedulerTask(cfg config.TaskSchedule) scheduler.TaskSchedule {
 	return scheduler.TaskSchedule{Enabled: cfg.Enabled, Interval: cfg.Interval}
 }
 
-func provideGormDB(client *kitdb.Client) *gorm.DB {
-	return client.DB()
-}
-
-func provideMigrator(db *gorm.DB) *postgres.Migrator {
-	return postgres.NewMigrator(db)
+func provideMigrator(pool *pgxpool.Pool) *postgres.Migrator {
+	return postgres.NewMigrator(pool)
 }
 
 type previewRuntime struct {
@@ -311,7 +290,7 @@ func PreviewPush(
 	ctx context.Context,
 	configPath string,
 	req *ingest.Command,
-	emit func(ingest.PreviewEntry) error,
+	emit func(strata.PreviewEntry) error,
 ) error {
 	runtime, err := initializePreviewRuntime(ctx, configPath)
 	if err != nil {

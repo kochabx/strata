@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 
@@ -18,13 +17,12 @@ const (
 	fingerprintSampleSize = 64 * 1024
 )
 
-var (
-	bufferPool = sync.Pool{
-		New: func() any {
-			return make([]byte, fileBufferSize)
-		},
-	}
-)
+var bufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, fileBufferSize)
+		return &buf
+	},
+}
 
 type FileStat struct {
 	Size       int64
@@ -40,7 +38,6 @@ func Stat(path string) (*FileStat, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	return fileStatFromStatx(stat), nil
 }
 
@@ -78,15 +75,23 @@ func fingerprintReader(reader io.ReadSeeker, path string, stat *FileStat) (strin
 	if _, err := io.WriteString(h, path); err != nil {
 		return "", fmt.Errorf("failed to write file path: %w", err)
 	}
-	if _, err := h.Write(fingerprintMetadata(stat)); err != nil {
+	var metaBuf [96]byte
+	if _, err := h.Write(appendFingerprintMetadata(metaBuf[:0], stat)); err != nil {
 		return "", fmt.Errorf("failed to write file metadata: %w", err)
 	}
 
-	buf := bufferPool.Get().([]byte)
-	defer bufferPool.Put(buf)
+	bufPtr := bufferPool.Get().(*[]byte)
+	defer bufferPool.Put(bufPtr)
+	buf := *bufPtr
 
+	var offsets [2]int64
+	nOffsets := 1
+	if stat.Size > fingerprintSampleSize {
+		offsets[1] = stat.Size - fingerprintSampleSize
+		nOffsets = 2
+	}
 	lastOffset := int64(-1)
-	for _, offset := range fingerprintOffsets(stat.Size) {
+	for _, offset := range offsets[:nOffsets] {
 		if offset == lastOffset {
 			continue
 		}
@@ -107,16 +112,7 @@ func fingerprintReader(reader io.ReadSeeker, path string, stat *FileStat) (strin
 	return fmt.Sprintf("%016x", h.Sum64()), nil
 }
 
-func fingerprintOffsets(size int64) []int64 {
-	if size <= fingerprintSampleSize {
-		return []int64{0}
-	}
-	last := size - fingerprintSampleSize
-	return []int64{0, last}
-}
-
-func fingerprintMetadata(stat *FileStat) []byte {
-	buf := make([]byte, 0, 96)
+func appendFingerprintMetadata(buf []byte, stat *FileStat) []byte {
 	buf = appendIntField(buf, stat.Size)
 	buf = appendIntField(buf, stat.BirthTime)
 	buf = appendIntField(buf, stat.ModifyTime)
@@ -127,17 +123,4 @@ func fingerprintMetadata(stat *FileStat) []byte {
 func appendIntField(buf []byte, n int64) []byte {
 	buf = append(buf, '|')
 	return strconv.AppendInt(buf, n, 10)
-}
-
-func RelativePath(base, target string) (string, error) {
-	return filepath.Rel(base, target)
-}
-
-func RemoveFile(paths ...string) error {
-	for _, path := range paths {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to remove file %s: %w", path, err)
-		}
-	}
-	return nil
 }

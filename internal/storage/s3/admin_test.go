@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 type managementFake struct {
 	*fakeLifecycleClient
+	mu           sync.Mutex
 	headErr      error
 	uploadPages  []*awss3.ListMultipartUploadsOutput
 	uploadInputs []awss3.ListMultipartUploadsInput
@@ -55,8 +57,11 @@ func (f *managementFake) AbortMultipartUpload(
 	in *awss3.AbortMultipartUploadInput,
 	_ ...func(*awss3.Options),
 ) (*awss3.AbortMultipartUploadOutput, error) {
+	f.mu.Lock()
 	f.aborted = append(f.aborted, aws.ToString(in.UploadId))
-	return &awss3.AbortMultipartUploadOutput{}, f.abortErr[aws.ToString(in.UploadId)]
+	err := f.abortErr[aws.ToString(in.UploadId)]
+	f.mu.Unlock()
+	return &awss3.AbortMultipartUploadOutput{}, err
 }
 
 func (f *managementFake) ListObjectsV2(

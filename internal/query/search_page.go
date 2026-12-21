@@ -54,9 +54,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 	if r.deps.Nodes == nil {
 		return nil, fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
 	}
-	if nodes, ok := r.deps.Nodes.(interface {
-		WithNodeSnapshot(context.Context) context.Context
-	}); ok {
+	if nodes, ok := r.deps.Nodes.(SnapshotContext); ok {
 		ctx = nodes.WithNodeSnapshot(ctx)
 	}
 	listing, err := r.localFiles(ctx, req.Filter, req.Scope, c.After, c.Snapshot, 0)
@@ -181,9 +179,7 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 			pending := jobs[next]
 			ready := make(chan struct{})
 			done[next] = ready
-			// Keep one extra hit to distinguish an unfinished file from
-			// one that fits the remaining page exactly.
-			limit := min(maxMatches, page.matches+1)
+			limit := min(maxMatches, page.matches)
 			wg.Go(func() {
 				defer close(ready)
 				pending.scan, pending.err = pending.run(ctx, limit)

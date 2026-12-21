@@ -15,20 +15,26 @@ func TimeRange(lookback, start, end string, startUnix, endUnix *int64) (strata.T
 	if lookback != "" && (start != "" || end != "" || startUnix != nil || endUnix != nil) {
 		return r, fmt.Errorf("%w: range cannot be used with start or end bounds", strata.ErrInvalidInput)
 	}
+	if start != "" && startUnix != nil {
+		return r, fmt.Errorf("%w: start and start_unix cannot both be set", strata.ErrInvalidInput)
+	}
+	if end != "" && endUnix != nil {
+		return r, fmt.Errorf("%w: end and end_unix cannot both be set", strata.ErrInvalidInput)
+	}
 	var err error
 	if lookback != "" {
 		if r.Start, err = ParseLookbackStart(lookback); err != nil {
-			return r, fmt.Errorf("parse range: %w", err)
+			return r, fmt.Errorf("%w: parse range: %v", strata.ErrInvalidInput, err)
 		}
 	}
 	if start != "" {
 		if r.Start, err = ParseStartDate(start); err != nil {
-			return r, fmt.Errorf("parse start: %w", err)
+			return r, fmt.Errorf("%w: parse start: %v", strata.ErrInvalidInput, err)
 		}
 	}
 	if end != "" {
 		if r.End, err = ParseEndDate(end); err != nil {
-			return r, fmt.Errorf("parse end: %w", err)
+			return r, fmt.Errorf("%w: parse end: %v", strata.ErrInvalidInput, err)
 		}
 	}
 	if startUnix != nil {

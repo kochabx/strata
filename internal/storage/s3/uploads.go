@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -30,7 +32,7 @@ func (m *Admin) Uploads(ctx context.Context, filter UploadFilter) ([]Upload, err
 		Prefix: aws.String(filter.Prefix),
 	}
 	uploads := make([]Upload, 0)
-	seen := make(map[[2]string]bool)
+	var prevMarker [2]string
 	for {
 		page, err := m.client.ListMultipartUploads(ctx, input)
 		if err != nil {
@@ -49,10 +51,10 @@ func (m *Admin) Uploads(ctx context.Context, filter UploadFilter) ([]Upload, err
 			break
 		}
 		marker := [2]string{aws.ToString(page.NextKeyMarker), aws.ToString(page.NextUploadIdMarker)}
-		if marker[0] == "" || seen[marker] {
+		if marker[0] == "" || marker == prevMarker {
 			return nil, fmt.Errorf("multipart pagination did not advance")
 		}
-		seen[marker] = true
+		prevMarker = marker
 		input.KeyMarker = page.NextKeyMarker
 		input.UploadIdMarker = page.NextUploadIdMarker
 	}
@@ -65,39 +67,58 @@ type AbortResult struct {
 	Error string `json:"error,omitzero"`
 }
 
+const abortUploadWorkers = 8
+
 func (m *Admin) AbortUploads(ctx context.Context, uploads []Upload, dryRun bool) ([]AbortResult, error) {
-	results := make([]AbortResult, 0, len(uploads))
-	var errs []error
 	for _, upload := range uploads {
-		if err := ctx.Err(); err != nil {
-			return results, err
-		}
-		result := AbortResult{
-			Upload: upload,
-			State:  "would-abort",
-		}
 		if upload.Key == "" || upload.ID == "" {
-			return results, fmt.Errorf("abort requires a non-empty object key and upload ID")
+			return nil, fmt.Errorf("abort requires a non-empty object key and upload ID")
 		}
-		if !dryRun {
-			_, err := m.client.AbortMultipartUpload(ctx, &awss3.AbortMultipartUploadInput{
-				Bucket:   aws.String(m.config.Bucket),
-				Key:      aws.String(upload.Key),
-				UploadId: aws.String(upload.ID),
-			})
-			apiErr, isAPIError := errors.AsType[smithy.APIError](err)
-			switch {
-			case err == nil:
-				result.State = "aborted"
-			case isAPIError && apiErr.ErrorCode() == "NoSuchUpload":
-				result.State = "already-gone"
-			default:
-				result.State = "failed"
-				result.Error = err.Error()
-				errs = append(errs, fmt.Errorf("abort %q: %w", upload.Key, err))
+	}
+	results := make([]AbortResult, len(uploads))
+	if dryRun || len(uploads) == 0 {
+		for i, upload := range uploads {
+			results[i] = AbortResult{Upload: upload, State: "would-abort"}
+		}
+		return results, nil
+	}
+
+	errs := make([]error, len(uploads))
+	var next atomic.Int64
+	workers := min(abortUploadWorkers, len(uploads))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(uploads) || ctx.Err() != nil {
+					return
+				}
+				upload := uploads[i]
+				result := AbortResult{Upload: upload}
+				_, err := m.client.AbortMultipartUpload(ctx, &awss3.AbortMultipartUploadInput{
+					Bucket:   aws.String(m.config.Bucket),
+					Key:      aws.String(upload.Key),
+					UploadId: aws.String(upload.ID),
+				})
+				apiErr, isAPIError := errors.AsType[smithy.APIError](err)
+				switch {
+				case err == nil:
+					result.State = "aborted"
+				case isAPIError && apiErr.ErrorCode() == "NoSuchUpload":
+					result.State = "already-gone"
+				default:
+					result.State = "failed"
+					result.Error = err.Error()
+					errs[i] = fmt.Errorf("abort %q: %w", upload.Key, err)
+				}
+				results[i] = result
 			}
-		}
-		results = append(results, result)
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return results, err
 	}
 	return results, errors.Join(errs...)
 }

@@ -65,7 +65,7 @@ func TestArchiveReturnsFailuresAndPreservesSourceAndObject(t *testing.T) {
 			}, repo, store,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
-				fs.NewPusher(store, nil, nil))
+				NewPusher(store, nil, nil))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -3,13 +3,10 @@ package api
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/kochabx/kit/log"
 	kithttp "github.com/kochabx/kit/x/transport/http"
-	kitgin "github.com/kochabx/kit/x/transport/http/gin"
 	"github.com/kochabx/kit/x/transport/http/prom"
 	"github.com/kochabx/strata/docs"
 	"github.com/prometheus/client_golang/prometheus"
@@ -23,73 +20,68 @@ type Config struct {
 	Gauges         func() map[string]float64
 	Counters       func() map[string]float64
 	Address        string
-	Debug          bool // Gin debug mode (route logging); release otherwise
+	Debug          bool
 	OpenAPIEnabled bool
 	MCPHandler     http.Handler
 	Auth           AuthConfig
 }
 
 func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
-	gin.SetMode(gin.ReleaseMode)
-	if cfg.Debug {
-		gin.SetMode(gin.DebugMode)
-	}
-	engine := gin.New()
 	logger := log.Default().Slog()
-	engine.Use(kitgin.Adapt(kithttp.Recovery(logger)))
 	timeout := cfg.QueryTimeout
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	engine.Use(func(c *gin.Context) {
-		if path := c.Request.URL.Path; strings.HasPrefix(path, v1Prefix) {
-			ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
-			defer cancel()
-			c.Request = c.Request.WithContext(ctx)
-		}
-		c.Next()
-	})
+
+	mux := http.NewServeMux()
 	keys := newKeyring(cfg.Auth.Credentials)
-	routes := engine.Group("/")
-	if cfg.Auth.Enabled {
-		routes.Use(keys.requireAuth("strata"))
+	v1Wrap := func(next http.Handler) http.Handler {
+		h := timeoutHandler(timeout, next)
+		if cfg.Auth.Enabled {
+			h = keys.requireAuth("strata")(h)
+		}
+		return h
 	}
-	fileHandler.RegisterRoutes(routes)
-	engine.GET("/ready", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+	fileHandler.RegisterRoutes(mux, v1Wrap)
+
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		if cfg.Ready != nil {
 			if err := cfg.Ready(ctx); err != nil {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not-ready"})
+				kithttp.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not-ready"})
 				return
 			}
 		}
-		c.JSON(http.StatusOK, gin.H{"status": "ready"})
+		kithttp.JSON(w, http.StatusOK, map[string]string{"status": "ready"})
 	})
+
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	registry.MustRegister(&runtimeCollector{reader: cfg.Observations, gauges: cfg.Gauges, counters: cfg.Counters})
 
-	engine.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		kithttp.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	engine.GET("/metrics", gin.WrapH(prom.Handler(registry)))
+	mux.Handle("GET /metrics", prom.Handler(registry))
+
+	if cfg.MCPHandler != nil {
+		// /mcp always requires one of its own credentials, even without auth.enabled.
+		mcpKeys := newKeyring(cfg.Auth.MCPCredentials)
+		mux.Handle("/mcp", mcpKeys.mcpAuth(cfg.MCPHandler))
+	}
+
+	handler := kithttp.Recovery(logger)(kithttp.Logger(logger)(mux))
 
 	opts := []kithttp.ServerOption{
 		kithttp.WithName("strata"),
 		kithttp.WithAddr(cfg.Address),
 		kithttp.WithLogger(logger),
 	}
-	if cfg.MCPHandler != nil {
-		// /mcp always requires one of its own credentials, even without auth.enabled.
-		mcpKeys := newKeyring(cfg.Auth.MCPCredentials)
-		engine.Any("/mcp", gin.WrapH(mcpKeys.mcpAuth(cfg.MCPHandler)))
-	}
 	if cfg.MCPHandler != nil || fileHandler != nil {
-		// Keep the connection open for the full tool and search deadline.
-		opts = append(opts, kithttp.WithTimeouts(10*time.Second, max(75*time.Second, timeout), 60*time.Second))
+		// Keep the connection open with headroom beyond the full tool/search deadline.
+		opts = append(opts, kithttp.WithTimeouts(10*time.Second, max(75*time.Second, timeout+15*time.Second), 60*time.Second))
 	}
-
 	if cfg.OpenAPIEnabled {
 		opts = append(opts, kithttp.WithOpenAPI(kithttp.OpenAPIConfig{
 			UIPath:   "/openapi/",
@@ -98,5 +90,13 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 		}))
 	}
 
-	return kithttp.NewServer(engine, opts...)
+	return kithttp.NewServer(handler, opts...)
+}
+
+func timeoutHandler(timeout time.Duration, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }

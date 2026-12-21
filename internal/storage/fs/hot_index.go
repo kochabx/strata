@@ -15,12 +15,14 @@ const (
 	hotIndexTTL          = 2 * time.Second
 	hotIndexMaxFiles     = 100000
 	hotIndexMaxNameBytes = 16 << 20
+	hotBuildTimeout      = 30 * time.Second
 )
 
 // Each source retains one complete, immutable snapshot. An unsuccessful
 // refresh falls back to walking the source and is never published as complete.
 type hotIndex struct {
 	mu         sync.Mutex
+	now        func() time.Time
 	files      []hotIndexEntry
 	disk       *hotDiskIndex
 	expires    time.Time
@@ -34,6 +36,32 @@ type hotIndexEntry struct {
 	name       string
 	size, born int64
 	modified   time.Time
+}
+
+func (i *hotIndex) clock() time.Time {
+	if i.now != nil {
+		return i.now()
+	}
+	return time.Now()
+}
+
+func (i *hotIndex) close() error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.diskTimer != nil {
+		i.diskTimer.Stop()
+		i.diskTimer = nil
+	}
+	var err error
+	if i.disk != nil {
+		err = i.disk.file.Close()
+		i.disk = nil
+	}
+	i.files = nil
+	i.expires = time.Time{}
+	i.diskUntil = time.Time{}
+	i.version = ""
+	return err
 }
 
 func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.LocalFilesRequest, snapshot func(source, version string), yield func(strata.FileInfo, error) bool) bool {
@@ -109,7 +137,7 @@ func (f hotIndexEntry) file(source string) strata.FileInfo {
 // retainDisk is called with the index locked. Only the owner descriptor is
 // closed at expiration; active readers own duplicated descriptors.
 func (i *hotIndex) retainDisk() {
-	i.diskUntil = time.Now().Add(hotDiskIdle)
+	i.diskUntil = i.clock().Add(hotDiskIdle)
 	if i.diskTimer == nil {
 		i.diskTimer = time.AfterFunc(hotDiskIdle, i.expireDisk)
 	}
@@ -118,8 +146,10 @@ func (i *hotIndex) retainDisk() {
 func (i *hotIndex) expireDisk() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if wait := time.Until(i.diskUntil); wait > 0 {
-		i.diskTimer.Reset(wait)
+	if wait := i.diskUntil.Sub(i.clock()); wait > 0 {
+		if i.diskTimer != nil {
+			i.diskTimer.Reset(wait)
+		}
 		return
 	}
 	i.diskTimer = nil
@@ -133,8 +163,9 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 	index := h.indexes[source]
 	for ctx.Err() == nil {
 		index.mu.Lock()
-		fresh := h.now().Before(index.expires)
-		diskFresh := index.disk != nil && time.Now().Before(index.diskUntil)
+		now := h.now()
+		fresh := now.Before(index.expires)
+		diskFresh := index.disk != nil && now.Before(index.diskUntil)
 		version := index.version
 		if expected != "" && (version != expected || !diskFresh && (!fresh || index.files == nil)) {
 			index.mu.Unlock()
@@ -142,18 +173,20 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		}
 		if diskFresh {
 			disk, err := index.disk.borrow()
-			if err == nil {
-				if continuing {
-					index.retainDisk()
-				}
+			if err != nil {
 				index.mu.Unlock()
-				return nil, disk, version
+				return nil, nil, ""
 			}
+			if continuing {
+				index.retainDisk()
+			}
+			index.mu.Unlock()
+			return nil, disk, version
 		}
 		if fresh && (expected == "" || index.files != nil) {
 			files := index.files
 			if expected != "" {
-				index.expires = h.now().Add(hotIndexTTL)
+				index.expires = now.Add(hotIndexTTL)
 			}
 			index.mu.Unlock()
 			return files, nil, version
@@ -175,10 +208,18 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		index.refreshing = done
 		index.mu.Unlock()
 
-		files, disk := h.buildSnapshot(ctx, source, maxFiles)
+		base := h.baseCtx
+		if base == nil {
+			base = context.Background()
+		}
+		buildCtx, cancelBuild := context.WithTimeout(base, hotBuildTimeout)
+		files, disk := h.buildSnapshot(buildCtx, source, maxFiles)
+		valid := buildCtx.Err() == nil
+		cancelBuild()
+
 		index.mu.Lock()
-		valid := ctx.Err() == nil
 		version = ""
+		var reader *hotDiskIndex
 		if valid {
 			if files != nil || disk != nil {
 				version = rand.Text()
@@ -190,15 +231,17 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			index.disk = disk
 			index.files = files
 			index.expires = h.now().Add(hotIndexTTL)
-		}
-		var reader *hotDiskIndex
-		if disk != nil {
-			if valid {
-				index.retainDisk()
-				reader, _ = disk.borrow()
-			} else {
-				_ = disk.file.Close()
+			if disk != nil {
+				var borrowErr error
+				reader, borrowErr = disk.borrow()
+				if borrowErr == nil {
+					index.retainDisk()
+				} else {
+					version = ""
+				}
 			}
+		} else if disk != nil {
+			_ = disk.file.Close()
 		}
 		index.refreshing = nil
 		close(done)

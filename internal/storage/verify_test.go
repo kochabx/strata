@@ -1,4 +1,4 @@
-package restore
+package storage
 
 import (
 	"context"
@@ -8,6 +8,37 @@ import (
 
 	"github.com/kochabx/strata/internal/strata"
 )
+
+type staticFileRepository struct {
+	files []*strata.File
+}
+
+func (r staticFileRepository) Walk(_ context.Context, _ strata.Filter, visit func(*strata.File) error) error {
+	for _, f := range r.files {
+		if err := visit(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r staticFileRepository) WalkLatest(ctx context.Context, criteria strata.Filter, visit func(*strata.File) error) error {
+	latest := make(map[strata.FileIdentity]*strata.File)
+	var order []strata.FileIdentity
+	for _, f := range r.files {
+		id := f.FileIdentity()
+		if _, ok := latest[id]; !ok {
+			order = append(order, id)
+		}
+		latest[id] = f
+	}
+	for _, id := range order {
+		if err := visit(latest[id]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type inspectionStore struct{}
 

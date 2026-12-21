@@ -1,7 +1,6 @@
 package config
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -78,33 +77,3 @@ type Restore struct {
 
 // DecompressEnabled defaults to true when unset.
 func (r Restore) DecompressEnabled() bool { return r.Decompress == nil || *r.Decompress }
-
-type ArchiveSettings struct {
-	Sources  []Source `json:"sources" validate:"required,min=1,dive"`
-	Archive  Archive  `json:"archive"`
-	Database Database `json:"database"`
-	Storage  Storage  `json:"storage"`
-	Log      Log      `json:"log"`
-}
-
-func (c *ArchiveSettings) Validate(context.Context) error {
-	if err := c.Archive.validate(); err != nil {
-		return err
-	}
-	return validateSources(c.Sources)
-}
-
-func LoadArchive(ctx context.Context, path string) (*ArchiveSettings, error) {
-	return loadConfig[ArchiveSettings](ctx, path)
-}
-
-type RestoreSettings struct {
-	Restore  Restore  `json:"restore"`
-	Database Database `json:"database"`
-	Storage  Storage  `json:"storage"`
-	Log      Log      `json:"log"`
-}
-
-func LoadRestore(ctx context.Context, path string) (*RestoreSettings, error) {
-	return loadConfig[RestoreSettings](ctx, path)
-}
