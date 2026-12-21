@@ -183,8 +183,6 @@ server:
         - matchExpressions:
           - key: node-role.kubernetes.io/control-plane
             operator: DoesNotExist
-          - key: node-role.kubernetes.io/master
-            operator: DoesNotExist
   podAnnotations:
     prometheus.io/scrape: 'true'
     prometheus.io/port: '8080'
