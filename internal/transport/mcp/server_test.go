@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -458,5 +459,89 @@ func TestSearchCoverageCompleteWithContinuation(t *testing.T) {
 	result, err := tool.renderSearchPage(query.SearchResult{NextCursor: "next"}, false)
 	if err != nil || result.Coverage != coverageComplete || result.Cursor == nil {
 		t.Fatalf("gap-free page with a continuation: %+v, %v", result, err)
+	}
+}
+
+func TestRenderSearchPageZeroMatchesExceedingBudgetDoesNotPanic(t *testing.T) {
+	tool := &tools{opts: Options{MaxResultBytes: 128}}
+	_, err := tool.renderSearchPage(query.SearchResult{
+		Warnings: []strata.NodeWarning{
+			{MachineID: "m1", Error: strings.Repeat("warning-", 30)},
+		},
+	}, false)
+	if !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestRenderSearchPageDropsContextBeforeTruncatingText(t *testing.T) {
+	tool := &tools{opts: Options{MaxResultBytes: 400}}
+	for _, matchText := range []string{"short-match", ""} {
+		result, err := tool.renderSearchPage(query.SearchResult{
+			Files: []query.SearchedFile{{
+				FileInfo: strata.FileInfo{
+					Source:    "api",
+					MachineID: "m1",
+					Name:      "app.log",
+					Location:  strata.LocationLocal,
+				},
+				Matches: []strata.Match{{
+					Line:   42,
+					Text:   matchText,
+					Before: []strata.TextLine{{Text: strings.Repeat("b", 300)}},
+					After:  []strata.TextLine{{Text: strings.Repeat("a", 300)}},
+				}},
+			}},
+		}, false)
+		if err != nil {
+			t.Fatalf("matchText=%q: unexpected error: %v", matchText, err)
+		}
+		if len(result.Files) != 1 || len(result.Files[0].Matches) != 1 {
+			t.Fatalf("matchText=%q: unexpected files: %+v", matchText, result.Files)
+		}
+		m := result.Files[0].Matches[0]
+		if m.Truncated || m.Text != matchText || len(m.Before) != 0 || len(m.After) != 0 {
+			t.Fatalf("matchText=%q: got %+v", matchText, m)
+		}
+	}
+}
+
+func TestReadFileSchemaBoundsMatchMaxReadLines(t *testing.T) {
+	session := connect(t, New(&fakeReader{}, Options{}))
+	list, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readTool *mcpsdk.Tool
+	for _, tool := range list.Tools {
+		if tool.Name == "read_file" {
+			readTool = tool
+			break
+		}
+	}
+	if readTool == nil {
+		t.Fatal("read_file tool not found")
+	}
+	raw, err := json.Marshal(readTool.InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Description string  `json:"description"`
+			Maximum     float64 `json:"maximum"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"count", "tail"} {
+		prop := schema.Properties[field]
+		if prop.Maximum != float64(query.MaxReadLines) {
+			t.Fatalf("%s maximum = %v, want %d", field, prop.Maximum, query.MaxReadLines)
+		}
+		if strings.Contains(prop.Description, "10000") || !strings.Contains(prop.Description, "1000") {
+			t.Fatalf("%s description = %q, want 1000 instead of 10000", field, prop.Description)
+		}
 	}
 }

@@ -48,19 +48,26 @@ func ServeStdio(ctx context.Context, server *mcpsdk.Server) error {
 	return server.Run(ctx, &mcpsdk.StdioTransport{})
 }
 
-const searchUseCases = "Search Strata-managed logs to investigate incidents, look up a request ID or trace ID, find errors or timeouts, or retrieve surrounding log lines. "
+const searchUseCases = "Search text inside Strata-managed files (e.g. logs, configs, reports) to look up identifiers, errors, keywords, or surrounding lines. "
 
-const searchUsage = "Supply one body matcher. Use text for a case-sensitive substring or regex for per-line RE2, including (?i) for case-insensitive matching. " +
-	"Use before_lines and after_lines for context. When cursor is non-null, pass it with the same search arguments. " +
-	"Zero matching lines do not establish that a file is absent. Searchable masked fields can be matched with their full original value using text. Returned lines show the masked value."
+const searchUsage = "Pass either text (case-sensitive substring) or regex (per-line RE2; use (?i) for case-insensitive). " +
+	"Use before_lines/after_lines for context. Follow a non-null cursor with identical arguments. " +
+	"Zero matches do not mean a file is absent—use list_files to verify. Searchable redacted fields match their original value with text, while returned lines stay redacted."
 
 // serverInstructions is returned by server/discover.
-const serverInstructions = `Choose the tool by intent: list_sources discovers accessible sources and nodes, list_files finds files, read_file views a known file, and search_content finds matching lines.
+const serverInstructions = `Strata provides read-only access to live and archived text files (logs, configs, reports, etc.) across sources and nodes.
 
-- Respect source permissions. Use list_sources or strata://sources to discover accessible sources and nodes.
-- Use dates from the request or filename to select the time window. For broad searches, cover the available live and archived logs.
-- Coverage complete means no gaps have been found through the current page. Coverage partial means a gap was found on this or an earlier page. Follow any non-null cursor for more results. Report no matches only after all pages returned zero matches and the final coverage is complete. Cold archives may require operator thawing.
-- Server policy may redact log contents.`
+Tool selection:
+- list_sources (or strata://sources): discover allowed sources and live nodes first when source names are unknown.
+- list_files: locate files by name, path fragment, source, or time window.
+- read_file: read a known file by range (from/count) or end (tail). Responses are byte-budgeted; follow next_from to continue reading forward, and note tail returns the newest lines that fit the budget.
+- search_content: search line contents across files by literal text or RE2 regex.
+
+Rules:
+- Respect source permissions; restricted credentials must pass an allowed source.
+- Pick time windows (since/until) from the request or filenames; cover both live and archived files for broad searches.
+- Follow any non-null cursor with identical arguments. coverage="complete" means no gaps through the current page; coverage="partial" means a gap occurred (check issues). Report no matches only when cursor is null, matches are empty, and coverage is complete. Cold archives may require operator thawing.
+- Server policy may redact file contents.`
 
 func New(reader Reader, opts Options) *mcpsdk.Server {
 	opts.MaxResultBytes = cmp.Or(opts.MaxResultBytes, defaultMaxResultBytes)
@@ -77,8 +84,8 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	searchTool := &mcpsdk.Tool{
 		Name: "search_content",
 		Description: searchUseCases +
-			"Searches live files and archives according to the deployment (scope all, local or archived). " +
-			"Pass since as a lookback or a timestamp with a timezone. Start with 24h if neither the request nor the filename indicates a time range. " +
+			"Searches live and archived files (scope: all, local, or archived). " +
+			"Pass since as a lookback (e.g. 24h) or RFC 3339 timestamp with timezone; start with 24h when no time range is implied. " +
 			searchUsage,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
@@ -95,7 +102,7 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	setIntBounds(schema, "after_lines", 0, query.MaxContextLines)
 	setIntBounds(schema, "max_matches", 1, query.MaxMatchesLimit)
 	schema.Properties["max_matches"].Description = fmt.Sprintf(
-		"Matches returned per call across all files, 1 to %d, defaults to %d. Output size is limited to %d bytes. A non-null cursor continues the search.",
+		"Matches returned per call across all files, 1 to %d (default %d). Output is capped at %d bytes; follow a non-null cursor to continue.",
 		query.MaxMatchesLimit, query.DefaultMaxMatches, opts.MaxResultBytes,
 	)
 	searchTool.InputSchema = schema
@@ -140,7 +147,7 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	server.AddResource(&mcpsdk.Resource{
 		URI:         sourcesURI,
 		Name:        "sources",
-		Description: "Sources this token may read, and the live agents serving them.",
+		Description: "Sources this credential can read and the live nodes serving them.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
 		var overview SourcesOverview
@@ -162,16 +169,16 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 
 	server.AddPrompt(&mcpsdk.Prompt{
 		Name:        "investigate-logs",
-		Description: "Search logs and retrieve matching lines and context with search_content.",
+		Description: "Search files and inspect matching lines and context with search_content and read_file.",
 		Arguments: []*mcpsdk.PromptArgument{
-			{Name: "symptom", Description: "What went wrong, e.g. an error message or request ID", Required: true},
+			{Name: "symptom", Description: "What to look for, e.g. an error message, keyword, or request ID", Required: true},
 			{Name: "source", Description: "Source name, if known"},
-			{Name: "since", Description: "When it started, e.g. 2h or 2026-01-02T15:04:05Z"},
+			{Name: "since", Description: "Start of time window, e.g. 2h or 2026-01-02T15:04:05Z"},
 		},
 	}, func(_ context.Context, req *mcpsdk.GetPromptRequest) (*mcpsdk.GetPromptResult, error) {
 		args := req.Params.Arguments
 		return &mcpsdk.GetPromptResult{
-			Description: "Investigate logs with Strata",
+			Description: "Investigate files with Strata",
 			Messages: []*mcpsdk.PromptMessage{{
 				Role:    "user",
 				Content: &mcpsdk.TextContent{Text: investigatePrompt(args["symptom"], args["source"], args["since"])},

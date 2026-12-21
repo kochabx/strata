@@ -166,6 +166,9 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 
 	// Even the first match exceeded MaxResultBytes; drop its context and truncate
 	// its line text so the caller still receives a bounded match.
+	if len(refs) == 0 {
+		return SearchContentResult{}, fmt.Errorf("%w: search output exceeds the result budget", strata.ErrInvalidInput)
+	}
 	candidate, err := build(1)
 	if err != nil {
 		return SearchContentResult{}, err
@@ -174,6 +177,13 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 		m := &candidate.Files[0].Matches[0]
 		m.Before = nil
 		m.After = nil
+		data, err := json.Marshal(candidate)
+		if err != nil {
+			return SearchContentResult{}, err
+		}
+		if len(data) <= t.opts.MaxResultBytes {
+			return candidate, nil
+		}
 		m.Truncated = true
 		for len(m.Text) > 0 {
 			end := len(m.Text) / 2
@@ -190,7 +200,7 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 			}
 		}
 	}
-	return SearchContentResult{}, fmt.Errorf("search output exceeds the result budget")
+	return SearchContentResult{}, fmt.Errorf("%w: search output exceeds the result budget", strata.ErrInvalidInput)
 }
 
 type matchRef struct {

@@ -110,3 +110,54 @@ func paginationFields(t *testing.T, content any) map[string]any {
 	}
 	return fields
 }
+
+func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
+	dir := t.TempDir()
+	var lines []string
+	for i := range 10 {
+		lines = append(lines, fmt.Sprintf("line-%02d-%s", i, strings.Repeat("a", 160)))
+	}
+	lines = append(lines, "line-last")
+	if err := os.WriteFile(filepath.Join(dir, "tail.log"), []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	longLast := "last-" + strings.Repeat("z", 1200)
+	if err := os.WriteFile(filepath.Join(dir, "long-tail.log"), []byte("first-line\n"+longLast+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+	session := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: 1100}))
+
+	var tailed readFileResult
+	wire := paginationFields(t, call(t, session, "read_file", map[string]any{
+		"source": "api", "name": "tail.log", "location": "local", "tail": 10,
+	}, &tailed).StructuredContent)
+	if _, ok := wire["next_from"]; ok || tailed.NextFrom != 0 {
+		t.Fatalf("unexpected next_from on tail: %v, %+v", wire, tailed)
+	}
+	if len(tailed.Lines) == 0 || len(tailed.Lines) >= 10 {
+		t.Fatalf("expected trimmed tail lines, got %d", len(tailed.Lines))
+	}
+	if got := tailed.Lines[len(tailed.Lines)-1].Text; got != "line-last" {
+		t.Fatalf("expected last line to be preserved, got %q", got)
+	}
+	wantFirst := lines[len(lines)-len(tailed.Lines)]
+	if got := tailed.Lines[0].Text; got != wantFirst {
+		t.Fatalf("expected trailing window starting at %q, got %q", wantFirst, got)
+	}
+
+	var longTailed readFileResult
+	call(t, session, "read_file", map[string]any{
+		"source": "api", "name": "long-tail.log", "location": "local", "tail": 2,
+	}, &longTailed)
+	if len(longTailed.Lines) != 1 || !longTailed.Lines[0].Truncated {
+		t.Fatalf("expected 1 truncated line, got %+v", longTailed.Lines)
+	}
+	if !strings.HasPrefix(longTailed.Lines[0].Text, "last-") {
+		t.Fatalf("expected last line to be truncated and returned, got %q", longTailed.Lines[0].Text)
+	}
+}

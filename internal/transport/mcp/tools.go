@@ -52,21 +52,21 @@ func sanitizeError(err error) error {
 }
 
 type fileFilters struct {
-	Scope            string `json:"scope,omitzero" jsonschema:"all (default), local (live files on agents) or archived (object storage)"`
-	MachineID        string `json:"machine_id,omitzero" jsonschema:"Exact machine ID of the producing agent"`
-	Source           string `json:"source,omitzero" jsonschema:"Exact configured log source name, such as files. Omit to search all sources with an unrestricted credential"`
-	Name             string `json:"name,omitzero" jsonschema:"Exact source-relative filename"`
-	FilenameContains string `json:"filename_contains,omitzero" jsonschema:"Substring of the source-relative filename. Use for a log basename, path fragment, or service directory in live and archived files"`
-	Until            string `json:"until,omitzero" jsonschema:"Optional end of the time window, in the same forms as since (2h means two hours ago); files created before it are searched. Omit to search up to now"`
+	Scope            string `json:"scope,omitzero" jsonschema:"all (default), local (live files on nodes), or archived (object storage)"`
+	MachineID        string `json:"machine_id,omitzero" jsonschema:"Exact machine ID of the node"`
+	Source           string `json:"source,omitzero" jsonschema:"Exact configured source name. Omit to search all sources with an unrestricted credential"`
+	Name             string `json:"name,omitzero" jsonschema:"Exact source-relative file path"`
+	FilenameContains string `json:"filename_contains,omitzero" jsonschema:"Substring matched against the source-relative file path (filename, directory, or path fragment)"`
+	Until            string `json:"until,omitzero" jsonschema:"Optional end of time window, same format as since (e.g. 2h means two hours ago). Omit to search up to now"`
 }
 
 type filterArgs struct {
 	fileFilters
 	Group           string `json:"group,omitzero" jsonschema:"Exact archive display group"`
-	FilenamePattern string `json:"filename_pattern,omitzero" jsonschema:"POSIX regular expression matched against the source-relative filename of archives, e.g. app-2026-12-0[1-3]; only archives are searched when it is set"`
+	FilenamePattern string `json:"filename_pattern,omitzero" jsonschema:"POSIX regex matched against archive source-relative paths (e.g. app-2026-12-0[1-3]); searches archives only when set"`
 	Fingerprint     string `json:"fingerprint,omitzero" jsonschema:"Exact file fingerprint"`
-	Since           string `json:"since" jsonschema:"Required. Start of the time window: a lookback from now such as 30m, 24h or 7d, or a timestamp with a zone offset. Cover dates in the request or filename. Otherwise start with 24h and widen as needed. Files last written at or after it are searched"`
-	Cursor          string `json:"cursor,omitzero" jsonschema:"Non-null cursor from the previous page. Keep the same search arguments"`
+	Since           string `json:"since" jsonschema:"Required. Start of time window: lookback (e.g. 30m, 24h, 7d) or RFC 3339 timestamp with timezone. Match dates from the request or filename, or start with 24h and widen as needed"`
+	Cursor          string `json:"cursor,omitzero" jsonschema:"Non-null cursor from the previous page. Keep all other arguments identical"`
 }
 
 // filter applies the same rules as the CLI filter flags.
@@ -92,7 +92,7 @@ func (a filterArgs) filter(requireSince bool) (strata.Scope, strata.Filter, erro
 
 type searchArgs struct {
 	Text  string `json:"text,omitzero" jsonschema:"Case-sensitive literal substring. Supply either text or regex"`
-	Regex string `json:"regex,omitzero" jsonschema:"Go (RE2) regular expression matched against each line. Supply either regex or text"`
+	Regex string `json:"regex,omitzero" jsonschema:"Go (RE2) regular expression matched per line. Supply either regex or text"`
 	filterArgs
 	BeforeLines int `json:"before_lines,omitzero" jsonschema:"Context lines before each match, 0 to 5"`
 	AfterLines  int `json:"after_lines,omitzero" jsonschema:"Context lines after each match, 0 to 5"`

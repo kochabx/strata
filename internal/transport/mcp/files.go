@@ -18,22 +18,22 @@ type listSourcesArgs struct{}
 type listFilesArgs struct {
 	fileFilters
 	Group           string `json:"group,omitzero" jsonschema:"Exact archive display group"`
-	FilenamePattern string `json:"filename_pattern,omitzero" jsonschema:"POSIX regular expression matched against the source-relative filename of archives"`
+	FilenamePattern string `json:"filename_pattern,omitzero" jsonschema:"POSIX regex matched against archive source-relative paths (searches archives only when set)"`
 	Fingerprint     string `json:"fingerprint,omitzero" jsonschema:"Exact file fingerprint"`
-	Since           string `json:"since,omitzero" jsonschema:"Optional start as a lookback or timestamp with timezone"`
-	Limit           int    `json:"limit,omitzero" jsonschema:"Page size, 1 to 1000, defaults to 50"`
-	Cursor          string `json:"cursor,omitzero" jsonschema:"cursor from the previous page. Keep the filters the same. The cursor keeps the original time window"`
+	Since           string `json:"since,omitzero" jsonschema:"Optional start of time window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone"`
+	Limit           int    `json:"limit,omitzero" jsonschema:"Page size, 1 to 1000 (default 50)"`
+	Cursor          string `json:"cursor,omitzero" jsonschema:"Non-null cursor from the previous page. Keep all other filters identical; preserves the original time window"`
 }
 
 type readFileArgs struct {
-	Source    string          `json:"source,omitzero" jsonschema:"Exact source from list_files. Required for restricted credentials"`
+	Source    string          `json:"source,omitzero" jsonschema:"Exact source name from list_files. Required for restricted credentials"`
 	Name      string          `json:"name,omitzero" jsonschema:"Exact source-relative path from list_files"`
-	Location  strata.Location `json:"location,omitzero" jsonschema:"local or archived. Omit to prefer live files"`
-	MachineID string          `json:"machine_id,omitzero" jsonschema:"Machine ID from list_files to distinguish identical paths"`
-	ArchiveID int64           `json:"archive_id,omitzero" jsonschema:"Archive id from list_files, for reading a specific archived version"`
-	From      int64           `json:"from,omitzero" jsonschema:"First line, 1-based. Omit to start at the beginning"`
-	Count     int             `json:"count,omitzero" jsonschema:"Number of lines to read, 1 to 10000, defaults to 50"`
-	Tail      int             `json:"tail,omitzero" jsonschema:"Read the last N lines, 1 to 10000. Use by itself instead of from and count"`
+	Location  strata.Location `json:"location,omitzero" jsonschema:"local or archived. Omit to prefer live files and fall back to archives"`
+	MachineID string          `json:"machine_id,omitzero" jsonschema:"Machine ID from list_files when multiple nodes serve the same source"`
+	ArchiveID int64           `json:"archive_id,omitzero" jsonschema:"Archive ID from list_files to read a specific archived version"`
+	From      int64           `json:"from,omitzero" jsonschema:"First line to read, 1-based. Omit to start at line 1"`
+	Count     int             `json:"count,omitzero" jsonschema:"Number of lines to read, 1 to 1000 (default 50). May return fewer lines if the byte budget is reached; use next_from to continue"`
+	Tail      int             `json:"tail,omitzero" jsonschema:"Read the last N lines, 1 to 1000. Use alone without from/count. Returns the newest lines that fit the response byte budget"`
 }
 
 // ListedFile is the lean file metadata returned by list_files.
@@ -101,7 +101,7 @@ func setIntBounds(schema *jsonschema.Schema, field string, minVal, maxVal float6
 func (t *tools) registerSourceTools(server *mcpsdk.Server) {
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "list_sources",
-		Description: "Discover log sources this credential can read and the live agents currently serving them.",
+		Description: "Discover file sources this credential can read and the live nodes currently serving them.",
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
 			IdempotentHint: true,
@@ -128,7 +128,7 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "list_files",
-		Description: "Use first to find logs by filename, path, source or time. Lists available live and archived files, including empty files. Follow cursor for more. Use coverage to identify gaps and issues for their details.",
+		Description: "Find live and archived files (including empty files) by filename, path, source, or time window. Follow a non-null cursor with identical arguments for more pages. Check coverage and issues for any gaps.",
 		InputSchema: listSchema,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
@@ -206,7 +206,7 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "read_file",
-		Description: "Read the head, tail or numbered lines of a known live or archived log with server redaction. Use list_files first if the exact path, machine or archive ID is unknown. Continue with from set to next_from when next_from is present. Use search_content to find lines by keyword.",
+		Description: "Read lines from a known live or archived file (with server redaction) using from/count or tail. Call list_files first if the exact path, machine_id, or archive_id is unknown. Output is byte-budgeted: follow next_from as from to continue forward; tail returns the newest lines that fit. Use search_content to find lines by keyword.",
 		InputSchema: readSchema,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
@@ -274,7 +274,11 @@ func (t *tools) fitReadResult(result readFileResult, args readFileArgs) (readFil
 	}
 	build := func(n int) readFileResult {
 		page := result
-		page.Lines = lines[:n]
+		if args.Tail > 0 {
+			page.Lines = lines[len(lines)-n:]
+		} else {
+			page.Lines = lines[:n]
+		}
 		more := n < len(lines) || (args.Tail == 0 && args.Count == query.MaxReadLines && n == args.Count)
 		if args.Tail == 0 && more && n > 0 && lines[n-1].Number > 0 {
 			page.NextFrom = lines[n-1].Number + 1
@@ -308,6 +312,9 @@ func (t *tools) fitReadResult(result readFileResult, args readFileArgs) (readFil
 	if available > 0 {
 		page := build(1)
 		line := lines[0]
+		if args.Tail > 0 {
+			line = lines[len(lines)-1]
+		}
 		line.Truncated = true
 		for len(line.Text) > 0 {
 			end := len(line.Text) / 2

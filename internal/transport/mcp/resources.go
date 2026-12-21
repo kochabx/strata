@@ -60,10 +60,10 @@ func investigatePrompt(symptom, source, since string) string {
 	if since != "" {
 		window = fmt.Sprintf("Pass since %q to search_content.", since)
 	}
-	return fmt.Sprintf(`Investigate this problem in the logs: %s
+	return fmt.Sprintf(`Investigate this target across Strata-managed files: %s
 
-1. %s %s Call search_content with a literal or regex. Request context lines for error investigation; omit them for an exact lookup.
-2. While cursor is non-null, pass it with the same arguments. Report any coverage issues.
-3. Use read_file with the returned source, name, machine_id or archive_id (and line numbers) when you need surrounding log lines.
-4. Summarize the evidence with file names, line numbers, and matching excerpts.`, symptom, scope, window)
+1. %s %s Call search_content with text or regex. Include before_lines/after_lines when surrounding context helps; omit them for exact lookups.
+2. While cursor is non-null, repeat the call with identical arguments. Report any coverage gaps from issues.
+3. Use read_file with the returned source, name, machine_id, or archive_id (and from/count or tail) to inspect surrounding lines.
+4. Summarize findings with file paths, line numbers, and relevant excerpts.`, symptom, scope, window)
 }
