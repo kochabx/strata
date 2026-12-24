@@ -9,9 +9,12 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -274,6 +277,7 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 		MaxMatches:      req.MaxMatches,
 		MaxBytes:        cmp.Or(req.MaxBytes, defaultScanBytes),
 		Deadline:        time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
+		Fields:          req.Fields,
 	})
 	if err == nil && isLeasable && identity != "" {
 		if scan.More || scan.Next != nil || len(scan.Hits) > 0 || (scan.Summary != nil && scan.Summary.Count > 0) {
@@ -413,4 +417,190 @@ func (n *LocalNodes) Read(ctx context.Context, machineID string, req strata.Loca
 		return strata.ReadResult{}, err
 	}
 	return n.local.Read(ctx, req)
+}
+
+func (n *LocalNodes) Aggregate(ctx context.Context, machineID string, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+	if req.ResumeMachine != "" && (req.ResumeMachine != n.local.machineID || n.check(machineID, req.Source) != nil) {
+		return strata.NodeAggregateResult{}, strata.ErrNotFound
+	}
+	if n.check(machineID, req.Source) != nil {
+		return strata.NodeAggregateResult{}, nil
+	}
+	out, err := n.local.Aggregate(ctx, req)
+	if out.Next != "" {
+		out.NextMachine = n.local.machineID
+	}
+	return out, err
+}
+
+// Aggregate executes a node-level Map+Combine aggregation across local files.
+func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+	var q *content.Query
+	if req.Text != "" || req.Regex != "" {
+		var err error
+		q, err = l.matcher(content.Matcher{Text: req.Text, Regex: req.Regex})
+		if err != nil {
+			return strata.NodeAggregateResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+		}
+	}
+	redactor, err := l.redactor(req.Redact)
+	if err != nil {
+		return strata.NodeAggregateResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+	}
+	extractor, err := content.CompileExtractor(req.Spec)
+	if err != nil {
+		return strata.NodeAggregateResult{}, err
+	}
+
+	next, err := decodeCursor(req.After)
+	if err != nil || (next.Phase != "" && next.Phase != strata.LocationLocal) {
+		return strata.NodeAggregateResult{}, fmt.Errorf("%w: invalid agent aggregation cursor", strata.ErrInvalidInput)
+	}
+	after := next.After
+	if next.File != "" {
+		after = next.File
+	}
+	listing, listErr := l.Files(ctx, strata.LocalFilesRequest{
+		Source:             req.Source,
+		Name:               req.Name,
+		Contains:           req.Contains,
+		TimeRange:          req.TimeRange,
+		After:              after,
+		IncludeFingerprint: req.IncludeFingerprints,
+		Limit:              -1,
+	})
+	var warnings []strata.NodeWarning
+	if errors.Is(listErr, strata.ErrIncompleteFileList) {
+		warnings = append(warnings, strata.NodeWarning{MachineID: l.machineID, Error: listErr.Error(), IncompleteFileList: true})
+	} else if listErr != nil {
+		return strata.NodeAggregateResult{}, listErr
+	}
+
+	deadline := time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout))
+	if soft := aggregateDeadline(ctx); !soft.IsZero() && soft.Before(deadline) {
+		deadline = soft
+	}
+
+	agg := content.NewAggregator(extractor.Keys(), req.Spec.MaxGroups, req.Spec.IncludeSample)
+	files := listing.Files
+	if next.File != "" {
+		source, name, ok := strata.CutFileCursor(next.File)
+		if !ok || source == "" || name == "" || (req.Source != "" && req.Source != source) ||
+			(req.Name != "" && req.Name != name) || !strings.Contains(name, req.Contains) {
+			return strata.NodeAggregateResult{}, fmt.Errorf("%w: invalid agent aggregation file", strata.ErrInvalidInput)
+		}
+		files = append([]strata.FileInfo{{Source: source, Name: name}}, files...)
+	}
+	type fileOut struct {
+		scan strata.ScanResult
+		err  error
+	}
+	results := make([]fileOut, len(files))
+	workers := min(max(runtime.GOMAXPROCS(0), 2), 8, len(files))
+	var wg sync.WaitGroup
+	var index atomic.Int64
+	for range workers {
+		wg.Go(func() {
+			for ctx.Err() == nil && !aggregateDeadlineReached(deadline) {
+				i := int(index.Add(1) - 1)
+				if i >= len(files) {
+					return
+				}
+				f := files[i]
+				var pos strata.ScanPosition
+				var identity string
+				if i == 0 && next.File != "" {
+					pos, identity = next.Pos, next.FileIdentity
+				}
+				scan, err := l.scanAggregateFile(ctx, f, pos, identity, content.ScanOptions{
+					Query: q, Source: f.Source, Redactor: redactor,
+					MaxBytes: cmp.Or(req.MaxBytes, defaultScanBytes), Deadline: deadline,
+					Aggregate:     extractor,
+					AggregateMeta: content.ExtractMeta{Source: f.Source, Machine: l.machineID, File: f.Name},
+					MaxGroups:     req.Spec.MaxGroups, IncludeSample: req.Spec.IncludeSample,
+				})
+				results[i] = fileOut{scan: scan, err: err}
+			}
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return strata.NodeAggregateResult{}, err
+	}
+
+	out := strata.NodeAggregateResult{Warnings: warnings}
+	resume := next
+	resume.Phase = strata.LocationLocal
+	for i, f := range files {
+		res := results[i]
+		if (res.scan.Aggregate == nil && res.scan.Next == nil && res.err == nil) || errors.Is(res.err, context.DeadlineExceeded) {
+			out.Next = resume.encode()
+			break
+		}
+		if i == 0 && next.File != "" && res.err != nil {
+			return strata.NodeAggregateResult{}, fmt.Errorf("resume aggregation for %q: %w", f.Name, res.err)
+		}
+		if res.err != nil && !errors.Is(res.err, content.ErrBinary) && !errors.Is(res.err, os.ErrNotExist) {
+			out.Warnings = append(out.Warnings, strata.NodeWarning{
+				MachineID: l.machineID, Error: fmt.Sprintf("%s: %v", f.Name, res.err),
+			})
+		}
+		key := strata.LocalFileCursor(f.Source, f.Name)
+		rotation := localRotationKey(strata.LocalFileCursor(l.machineID, key), res.scan.FileIdentity)
+		if i == 0 && next.File != "" {
+			resume.ResumedFiles = appendResumedFile(resume.ResumedFiles, rotation)
+		} else if slices.Contains(resume.ResumedFiles, rotation) {
+			resume = cursor{Phase: strata.LocationLocal, After: key, ResumedFiles: resume.ResumedFiles}
+			continue
+		}
+		if res.scan.Aggregate != nil {
+			out.ScannedFiles++
+			out.ScannedBytes += res.scan.Scanned
+			if res.scan.Aggregate.TotalMatched > 0 {
+				out.MatchedFiles++
+				agg.Merge(*res.scan.Aggregate)
+			}
+		}
+		if res.scan.Next != nil {
+			if res.scan.FileIdentity == "" {
+				return strata.NodeAggregateResult{}, fmt.Errorf("cannot resume aggregation for %q without its file identity", f.Name)
+			}
+			out.Next = (cursor{Phase: strata.LocationLocal, File: key, Pos: *res.scan.Next, FileIdentity: res.scan.FileIdentity, ResumedFiles: resume.ResumedFiles}).encode()
+			break
+		}
+		if req.IncludeFingerprints && f.Fingerprint != "" {
+			out.Fingerprints = append(out.Fingerprints, archiveIdentity(f))
+		}
+		resume = cursor{Phase: strata.LocationLocal, After: key, ResumedFiles: resume.ResumedFiles}
+	}
+	out.Aggregate = agg.Snapshot(0)
+	return out, nil
+}
+
+func (l *Local) scanAggregateFile(ctx context.Context, f strata.FileInfo, pos strata.ScanPosition, identity string, opts content.ScanOptions) (strata.ScanResult, error) {
+	file, reader, err := l.openContent(ctx, f.Source, f.Name, identity)
+	if err != nil {
+		return strata.ScanResult{}, err
+	}
+	defer file.Close()
+	var current string
+	if identified, ok := file.(interface{ FileIdentity(string) (string, error) }); ok {
+		current, err = identified.FileIdentity(identity)
+		if err != nil {
+			return strata.ScanResult{}, err
+		}
+	}
+	if (identity != "" && identity != current) || pos.Offset > file.Size() {
+		return strata.ScanResult{}, strata.ErrOnlineFileChanged
+	}
+	scan, err := reader.ScanAggregateFrom(ctx, pos, opts)
+	if leased, ok := file.(leasedFile); ok {
+		if err == nil && scan.Next != nil && current != "" {
+			leased.Retain(current)
+		} else if identity != "" {
+			leased.Release(identity)
+		}
+	}
+	scan.FileIdentity = current
+	return scan, err
 }

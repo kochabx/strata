@@ -1,6 +1,8 @@
 package ingest
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -32,4 +34,20 @@ func newTestArchiveService(t *testing.T, cfg Config, repo ArchiveWriter, storage
 		fs.NewProcessor(locker),
 		NewPusher(storage, nil, nil),
 	)
+}
+
+func TestScheduledRunYieldsWhenDiskPressureWaitingUnderActiveLock(t *testing.T) {
+	s, err := newTestArchiveService(t, Config{}, noopFileRepository{}, noopObjectStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Simulate a DiskPressure caller that incremented diskPressureWaiting after
+	// Scheduled passed the pre-lock check.
+	s.diskPressureWaiting.Store(1)
+	_, err = s.Run(t.Context(), &Command{Mode: strata.ArchiveModeScheduled})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run(Scheduled) with diskPressureWaiting=1 err = %v, want context.Canceled", err)
+	}
 }

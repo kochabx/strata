@@ -129,7 +129,7 @@ func (s *Service) downloadDecompressed(ctx context.Context, key string, dst io.W
 		_ = pw.CloseWithError(err)
 		getErrCh <- err
 	}()
-	decoder, err := content.NewDecoder(strata.ContextReader(ctx, pr))
+	decoder, err := content.BorrowDecoder(strata.ContextReader(ctx, pr))
 	if err != nil {
 		_ = pr.CloseWithError(err)
 		return errors.Join(err, <-getErrCh)
@@ -138,7 +138,7 @@ func (s *Service) downloadDecompressed(ctx context.Context, key string, dst io.W
 	if copyErr != nil {
 		_ = pr.CloseWithError(copyErr)
 	}
-	decoder.Close()
+	content.ReturnDecoder(decoder)
 	_ = pr.Close()
 	getErr := <-getErrCh
 	if copyErr != nil {

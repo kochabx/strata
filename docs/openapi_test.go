@@ -22,7 +22,7 @@ func TestOpenAPIJSONIsValid(t *testing.T) {
 		t.Fatal("OpenAPI 3.1 document must declare its JSON Schema dialect")
 	}
 	for path, method := range map[string]string{
-		"/v1/files": "get", "/v1/files/search": "post", "/v1/files/read": "get", "/v1/nodes": "get", "/v1/status": "get",
+		"/v1/files": "get", "/v1/files/search": "post", "/v1/files/aggregate": "post", "/v1/files/read": "get", "/v1/nodes": "get", "/v1/status": "get",
 	} {
 		if methods := document.Paths[path]; len(methods) != 1 || methods[method] == nil {
 			t.Errorf("%s: expected only %s", path, method)

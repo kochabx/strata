@@ -19,6 +19,7 @@ import (
 type FileReader interface {
 	Files(context.Context, query.FilesRequest) (query.FilesResult, error)
 	Search(context.Context, query.SearchRequest) (query.SearchResult, error)
+	Aggregate(context.Context, query.AggregateRequest) (query.AggregateResult, error)
 	Read(context.Context, query.ReadRequest) (strata.ReadResult, error)
 	ListNodes(context.Context) ([]strata.NodeLease, error)
 	CheckStatus(context.Context, query.StatusRequest) (query.StatusResult, error)
@@ -50,6 +51,7 @@ func (h *FileHandler) RegisterRoutes(mux *http.ServeMux, wrap func(http.Handler)
 	}
 	handle("GET "+FilesPath, h.List)
 	handle("POST "+SearchPath, h.Search)
+	handle("POST "+AggregatePath, h.Aggregate)
 	handle("GET "+ReadPath, h.Read)
 	handle("GET "+NodesPath, h.Nodes)
 	handle("GET "+StatusPath, h.Status)
@@ -81,25 +83,53 @@ func (h *FileHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // SearchBody is the POST /v1/files/search request.
 type SearchBody struct {
-	Text        string `json:"text,omitzero"`
-	Regex       string `json:"regex,omitzero"`
-	Scope       string `json:"scope,omitzero"`
-	MachineID   string `json:"machine_id,omitzero"`
-	Source      string `json:"source,omitzero"`
-	Group       string `json:"group,omitzero"`
-	Name        string `json:"name,omitzero"`
-	Contains    string `json:"contains,omitzero"`
-	Pattern     string `json:"pattern,omitzero"`
-	Fingerprint string `json:"fingerprint,omitzero"`
-	Range       string `json:"range,omitzero"`
-	Start       string `json:"start,omitzero"`
-	End         string `json:"end,omitzero"`
-	StartUnix   *int64 `json:"start_unix,omitzero"`
-	EndUnix     *int64 `json:"end_unix,omitzero"`
-	BeforeLines int    `json:"before_lines,omitzero"`
-	AfterLines  int    `json:"after_lines,omitzero"`
-	MaxMatches  int    `json:"max_matches,omitzero"`
-	Cursor      string `json:"cursor,omitzero"`
+	Text        string   `json:"text,omitzero"`
+	Regex       string   `json:"regex,omitzero"`
+	Fields      []string `json:"fields,omitzero"`
+	Scope       string   `json:"scope,omitzero"`
+	MachineID   string   `json:"machine_id,omitzero"`
+	Source      string   `json:"source,omitzero"`
+	Group       string   `json:"group,omitzero"`
+	Name        string   `json:"name,omitzero"`
+	Contains    string   `json:"contains,omitzero"`
+	Pattern     string   `json:"pattern,omitzero"`
+	Fingerprint string   `json:"fingerprint,omitzero"`
+	Range       string   `json:"range,omitzero"`
+	Start       string   `json:"start,omitzero"`
+	End         string   `json:"end,omitzero"`
+	StartUnix   *int64   `json:"start_unix,omitzero"`
+	EndUnix     *int64   `json:"end_unix,omitzero"`
+	BeforeLines int      `json:"before_lines,omitzero"`
+	AfterLines  int      `json:"after_lines,omitzero"`
+	MaxMatches  int      `json:"max_matches,omitzero"`
+	Cursor      string   `json:"cursor,omitzero"`
+}
+
+// AggregateBody is the POST /v1/files/aggregate request.
+type AggregateBody struct {
+	Text          string   `json:"text,omitzero"`
+	Regex         string   `json:"regex,omitzero"`
+	GroupBy       []string `json:"group_by,omitzero"`
+	ExtractRegex  string   `json:"extract_regex,omitzero"`
+	TimeBucket    string   `json:"time_bucket,omitzero"`
+	TimeField     string   `json:"time_field,omitzero"`
+	MaxGroups     int      `json:"max_groups,omitzero"`
+	TopN          int      `json:"top_n,omitzero"`
+	IncludeSample bool     `json:"include_sample,omitzero"`
+	Scope         string   `json:"scope,omitzero"`
+	MachineID     string   `json:"machine_id,omitzero"`
+	Source        string   `json:"source,omitzero"`
+	Group         string   `json:"group,omitzero"`
+	Name          string   `json:"name,omitzero"`
+	Contains      string   `json:"contains,omitzero"`
+	Pattern       string   `json:"pattern,omitzero"`
+	Fingerprint   string   `json:"fingerprint,omitzero"`
+	Range         string   `json:"range,omitzero"`
+	Start         string   `json:"start,omitzero"`
+	End           string   `json:"end,omitzero"`
+	StartUnix     *int64   `json:"start_unix,omitzero"`
+	EndUnix       *int64   `json:"end_unix,omitzero"`
+	Cursor        string   `json:"cursor,omitzero"`
 }
 
 const (
@@ -148,12 +178,68 @@ func (b SearchBody) request() (query.SearchRequest, error) {
 		return query.SearchRequest{}, err
 	}
 	return query.SearchRequest{Scope: scope, Filter: filter,
-		Text: b.Text, Regex: b.Regex,
+		Text: b.Text, Regex: b.Regex, Fields: b.Fields,
 		Before: b.BeforeLines, After: b.AfterLines,
 		MaxMatches: b.MaxMatches,
 		MaxBytes:   maxHTTPSearchBytes,
 		Cursor:     b.Cursor,
 	}, nil
+}
+
+func (b AggregateBody) request() (query.AggregateRequest, error) {
+	if len(b.ExtractRegex) > 4096 || len(b.TimeBucket) > 64 || len(b.TimeField) > 128 {
+		return query.AggregateRequest{}, fmt.Errorf("%w: aggregate parameter exceeds size limit", strata.ErrInvalidInput)
+	}
+	base := SearchBody{
+		Text: b.Text, Regex: b.Regex, Scope: b.Scope, MachineID: b.MachineID,
+		Source: b.Source, Group: b.Group, Name: b.Name, Contains: b.Contains,
+		Pattern: b.Pattern, Fingerprint: b.Fingerprint, Range: b.Range,
+		Start: b.Start, End: b.End, StartUnix: b.StartUnix, EndUnix: b.EndUnix,
+		Cursor: b.Cursor,
+	}
+	req, err := base.request()
+	if err != nil {
+		return query.AggregateRequest{}, err
+	}
+	return query.AggregateRequest{
+		Scope:  req.Scope,
+		Filter: req.Filter,
+		Text:   b.Text,
+		Regex:  b.Regex,
+		Spec: strata.AggregateSpec{
+			GroupBy:       b.GroupBy,
+			ExtractRegex:  b.ExtractRegex,
+			TimeBucket:    b.TimeBucket,
+			TimeField:     b.TimeField,
+			MaxGroups:     b.MaxGroups,
+			TopN:          b.TopN,
+			IncludeSample: b.IncludeSample,
+		},
+		Cursor: b.Cursor,
+	}, nil
+}
+
+func (h *FileHandler) Aggregate(w http.ResponseWriter, r *http.Request) {
+	var body AggregateBody
+	if err := json.UnmarshalRead(http.MaxBytesReader(w, r.Body, maxSearchBody), &body); err != nil {
+		writeFault(w, r, fault.BadRequest("invalid aggregate body").WithCause(err))
+		return
+	}
+	req, err := body.request()
+	if err != nil {
+		writeDetailed(w, r, err)
+		return
+	}
+	if err := strata.PrincipalFrom(r.Context()).CheckSource(req.Filter.SourceName); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	result, err := h.files.Aggregate(r.Context(), req)
+	if err != nil {
+		writeRequestError(w, r, err)
+		return
+	}
+	writeOK(w, result)
 }
 
 func (h *FileHandler) Search(w http.ResponseWriter, r *http.Request) {

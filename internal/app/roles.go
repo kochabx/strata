@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"sync"
 	"time"
 
 	kitapp "github.com/kochabx/kit/app"
@@ -156,7 +157,7 @@ func provideFileHandler(router *query.Router) *api.FileHandler { return api.NewF
 
 func sourcesReady(sources []config.Source) error {
 	for _, source := range sources {
-		info, err := os.Lstat(source.Path)
+		info, err := os.Stat(source.Path)
 		if err != nil {
 			return err
 		}
@@ -307,14 +308,30 @@ func buildApplication(
 	)
 }
 
+type localCloser struct {
+	once  sync.Once
+	close func()
+}
+
+func (l *localCloser) Start(context.Context) error { return nil }
+
+func (l *localCloser) Stop(context.Context) error {
+	if l != nil && l.close != nil {
+		l.once.Do(l.close)
+	}
+	return nil
+}
+
 var databaseKey = cx.NewKey[*pg.Client]("db")
 var archiveServiceKey = cx.NewKey[*ingest.Service]("archive-service")
+var localFilesKey = cx.NewKey[*localCloser]("local-files")
 
 // newArchiveWorkerApplication registers the shared lifecycle for run and agent.
 func newArchiveWorkerApplication(
 	cfg config.Archive,
 	db *pg.Client,
 	metrics *runtimeMetrics,
+	localClose *localCloser,
 	service *ingest.Service,
 	scheduler *scheduler.Scheduler,
 	agent *clusterAgent,
@@ -323,30 +340,36 @@ func newArchiveWorkerApplication(
 	return buildApplication(cfg.ShutdownTimeout, server,
 		supply("db", db),
 		supply("runtime-metrics", metrics),
+		supply("local-files", localClose),
 		supply("archive-service", service),
 		supply("scheduler", scheduler, cx.DependsOn(databaseKey, archiveServiceKey)),
-		supply("cluster-agent", agent, cx.DependsOn(databaseKey, archiveServiceKey)),
+		supply("cluster-agent", agent, cx.DependsOn(databaseKey, archiveServiceKey, localFilesKey)),
 	)
 }
 
 // newServerApplication: `strata server`, the stateless query plane.
 func newServerApplication(
+	queryTimeout time.Duration,
 	db *pg.Client,
 	q *serverQuery,
 	metrics *runtimeMetrics,
 	server *kithttp.Server,
 ) (*kitapp.Application, error) {
-	return buildApplication(0, server,
+	return buildApplication(queryTimeout, server,
 		supply("db", db),
 		supply("server-query", q, cx.DependsOn(databaseKey)),
 		supply("runtime-metrics", metrics),
 	)
 }
 
-func newOnlineWorkerApplication(metrics *runtimeMetrics, agent *clusterAgent, server *kithttp.Server) (*kitapp.Application, error) {
-	return buildApplication(0, server, supply("runtime-metrics", metrics), supply("cluster-agent", agent))
+func newOnlineWorkerApplication(metrics *runtimeMetrics, localClose *localCloser, agent *clusterAgent, server *kithttp.Server) (*kitapp.Application, error) {
+	return buildApplication(0, server,
+		supply("runtime-metrics", metrics),
+		supply("local-files", localClose),
+		supply("cluster-agent", agent, cx.DependsOn(localFilesKey)),
+	)
 }
 
-func newOnlineServerApplication(metrics *runtimeMetrics, q *serverQuery, server *kithttp.Server) (*kitapp.Application, error) {
-	return buildApplication(0, server, supply("runtime-metrics", metrics), supply("server-query", q))
+func newOnlineServerApplication(queryTimeout time.Duration, metrics *runtimeMetrics, q *serverQuery, server *kithttp.Server) (*kitapp.Application, error) {
+	return buildApplication(queryTimeout, server, supply("runtime-metrics", metrics), supply("server-query", q))
 }

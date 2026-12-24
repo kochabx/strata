@@ -10,12 +10,12 @@
 strata -c config.local.yaml run
 ```
 
-环境变量覆盖文件值，名称使用配置路径的大写形式，以 `_` 替换 `.`，**没有 `STRATA_` 前缀**。配置文件仅展开标识符形式的 `${VAR}`，变量名须匹配 `[A-Za-z_][A-Za-z0-9_]*`。裸 `$VAR` 和 `${1}` 保留原样，`$${VAR}` 产生字面量 `${VAR}`。来源的 `match.include/exclude`、`display.match/group`、`store.match/group` 及 `query.redact.rules.pattern/replacement` 保留原始正则和模板，支持数字及命名捕获。
+环境变量覆盖文件值使用 `STRATA_` 前缀，后接配置路径的大写形式，以 `_` 替换 `.`。配置文件中的 `${VAR}` 占位符则直接展开同名环境变量（无前缀要求），变量名须匹配 `[A-Za-z_][A-Za-z0-9_]*`。裸 `$VAR` 和 `${1}` 保留原样，`$${VAR}` 产生字面量 `${VAR}`。来源的 `match.include/exclude`、`display.match/group`、`store.match/group` 及 `query.redact.rules.pattern/replacement` 保留原始正则和模板，支持数字及命名捕获。
 
 ```bash
-export DATABASE_PASSWORD='replace-me'
-export STORAGE_S3_BUCKET='your-bucket-name'
-export ARCHIVE_TIMEOUT=2h
+export STRATA_DATABASE_PASSWORD='replace-me'
+export STRATA_STORAGE_S3_BUCKET='your-bucket-name'
+export STRATA_ARCHIVE_TIMEOUT=2h
 ```
 
 ### 运行模式
@@ -35,7 +35,7 @@ export ARCHIVE_TIMEOUT=2h
 | `cluster.server.discovery.endpoints` | 在线集群的 Server 和独立查询进程必须配置该列表。接受 `host:port` 或 `dns:///host:port` 列表。DNS 查询展开为多个 Agent 地址，刷新间隔由 `cluster.server.discovery.ttl` 配置，默认 10 秒 |
 | `server.http` / `server.openapi` | HTTP 地址 `:8080`，查询期限默认 `60s`，OpenAPI UI 默认开启，路径 `/openapi/`。监听只提供 HTTP，TLS 由前置的网关或反向代理终止 |
 | `server.auth` | 唯一的命名令牌入口。`tokens[]` 为 `{name, value, allowedSources, scopes}`，令牌至少 32 字符，`scopes` 取 `api`、`mcp`（为空仅允许 API）。`enabled: true` 时 `/v1/*` 需要 scope 含 `api` 的令牌；令牌显式包含 `mcp` 时挂载 `/mcp` 并要求令牌 |
-| `query` | 在线检索与读取：`cache.maxBytes`（纯内存 LRU 帧缓存，默认 256 MiB，0 关闭）、`cache.ttl`（默认 `10m`）、`scanChunkBytes`（单个扫描块的字节上限，默认 256 MiB）、`scanChunkTimeout`（默认 `30s`）、`searchConcurrency`（一页搜索内同时扫描的文件数，0–10，0 或未设置为 4；结果仍按文件顺序返回）、`redact` |
+| `query` | 在线检索与读取：`cache.maxBytes`（纯内存 LRU 帧缓存，默认 256 MiB，0 关闭）、`cache.ttl`（默认 `10m`）、`scanChunkBytes`（单个扫描块的字节上限，默认 256 MiB）、`scanChunkTimeout`（默认 `30s`）、`searchConcurrency`（一页搜索内同时扫描的文件数，0–32，0 或未设置为 4；结果仍按文件顺序返回）、`redact` |
 | `query.mcp.maxResultBytes` | MCP 结构化结果预算，默认 128 KiB。显式设置时至少 4 KiB，设为 0 使用默认值 |
 | `query.redact` | 默认关闭；启用时至少配置一条内置或自定义规则。仅处理查询显示结果，规则与示例见下文 |
 | `cluster.agent` | Agent 的 RPC 监听地址（默认 `:9090`）、广播地址和混合模式租约。心跳默认 10s，租约默认 30s，租约至少为心跳间隔的两倍 |
@@ -56,7 +56,7 @@ export ARCHIVE_TIMEOUT=2h
 
 配置文件在命令入口读取并检查一次，日志与业务加载共享该快照；各加载入口仍独立应用所需默认值和业务校验。日志只在命令入口初始化一次，`--debug` 覆盖配置中的日志级别，业务服务及依赖构造不修改全局日志。
 
-所有命令都会检查完整配置文件的字段名称，未知配置字段都会报错，包括值为空或 `null` 的未知字段。共享配置文件可以供所有命令使用，已知但当前命令不用的字段不会进行业务校验。升级时，将集群令牌迁移到 `cluster.token` 或 `CLUSTER_TOKEN`，将 Agent 监听和租约字段放入 `cluster.agent`，将客户端超时和发现设置放入 `cluster.server`。HTTP MCP 令牌统一配置在 `server.auth.tokens`。
+所有命令都会检查完整配置文件的字段名称，未知配置字段都会报错，包括值为空或 `null` 的未知字段。共享配置文件可以供所有命令使用，已知但当前命令不用的字段不会进行业务校验。升级时，将集群令牌迁移到 `cluster.token` 或 `STRATA_CLUSTER_TOKEN`，将 Agent 监听和租约字段放入 `cluster.agent`，将客户端超时和发现设置放入 `cluster.server`。HTTP MCP 令牌统一配置在 `server.auth.tokens`。
 
 | 命令 | 校验范围 |
 | --- | --- |
@@ -132,7 +132,7 @@ archive:
 
 级别按 `klauspost/compress/zstd.EncoderLevelFromZstd` 映射到最接近的编码档位，多个数值可能使用相同档位，不代表 22 个独立实现。负数和大于 `22` 的数值无效。
 
-省略 `sources[].compression` 或设置为 `0` 时上传原始内容。启用后，新归档统一采用 2 MiB 帧的 seekable zstd。
+省略 `sources[].compression` 或设置为 `0` 时上传原始内容。启用后，归档采用 2 MiB 帧的 seekable zstd，包含 seek table 和行索引。
 
 两个限速器在同一实例内由上传文件共享，不提供跨实例总限速；`0` 表示不限速。`archive.timeout` 从单文件开始压缩上传时计时，包含限速等待，`0` 表示不限制。若限速下所需时间超过超时，会中止本次上传；当前没有整文件自动重试或断点续传。`run` 的后续扫描会重新处理仍满足条件的源文件，手动 `push` 需重新执行。
 

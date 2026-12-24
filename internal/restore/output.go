@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"uuid"
 
 	"github.com/kochabx/strata/internal/content"
@@ -61,11 +62,11 @@ func (o *restoreOutput) copy(ctx context.Context, work *os.Root, job *restoreDow
 	defer file.Close()
 	var reader io.Reader = file
 	if decompress && job.entry.Object.Compressed && !job.decompressed {
-		decoder, err := content.NewDecoder(strata.ContextReader(ctx, file))
+		decoder, err := content.BorrowDecoder(strata.ContextReader(ctx, file))
 		if err != nil {
 			return err
 		}
-		defer decoder.Close()
+		defer content.ReturnDecoder(decoder)
 		reader = decoder
 	}
 	if decompress && join && o.hasData && o.last != '\n' {
@@ -182,7 +183,24 @@ func syncRootDirectory(root *os.Root, name string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
-func syncOutputParents(output string) error {
+func deepestExistingDir(output string) string {
+	path, err := filepath.Abs(output)
+	if err != nil {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return ""
+		}
+		path = parent
+	}
+}
+
+func syncOutputParents(output, existingRoot string) error {
 	path, err := filepath.Abs(output)
 	if err != nil {
 		return err
@@ -190,10 +208,20 @@ func syncOutputParents(output string) error {
 	for {
 		dir, err := os.Open(path)
 		if err != nil {
+			if path == existingRoot && ignorableAncestorSyncErr(err) {
+				return nil
+			}
 			return err
 		}
-		if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
-			return err
+		syncErr := errors.Join(dir.Sync(), dir.Close())
+		if syncErr != nil {
+			if path == existingRoot && ignorableAncestorSyncErr(syncErr) {
+				return nil
+			}
+			return syncErr
+		}
+		if path == existingRoot {
+			return nil
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
@@ -201,6 +229,10 @@ func syncOutputParents(output string) error {
 		}
 		path = parent
 	}
+}
+
+func ignorableAncestorSyncErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EROFS)
 }
 
 // spaceWriter checks the actual output filesystem, covering downloads and the

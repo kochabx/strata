@@ -49,16 +49,6 @@ func (g *TaskGroup) Shutdown() {
 	}
 }
 
-func (g *TaskGroup) Drain() {
-	if g.markStopped() {
-		g.wg.Wait()
-		close(g.done)
-	} else {
-		<-g.done
-	}
-	g.cancel()
-}
-
 func (g *TaskGroup) markStopped() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()

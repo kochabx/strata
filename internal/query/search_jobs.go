@@ -44,11 +44,11 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 	next := 0
 	maxMatches := page.matches
 	for i, job := range jobs {
-		if page.matches <= 0 || (i > 0 && page.exhausted()) {
+		if (!page.summaryOnly && page.matches <= 0) || (i > 0 && page.exhausted()) {
 			return &job.at, nil
 		}
 		parallel := page.parallelism(r.cfg.SearchConcurrency)
-		if i == 0 && (job.at.Pos.Offset > 0 || job.at.Skip > 0 || page.matches <= 10) {
+		if i == 0 && (job.at.Pos.Offset > 0 || job.at.Skip > 0 || (!page.summaryOnly && page.matches <= 10)) {
 			parallel = 1
 		}
 		for next < len(jobs) && next < i+parallel {
@@ -69,6 +69,7 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 		}
 		at, scan, scanErr := job.at, job.scan, job.err
 		page.scannedFiles++
+		page.scannedBytes += scan.Scanned
 		if at.FileIdentity == "" && len(at.ResumedFiles) > 0 &&
 			slices.Contains(at.ResumedFiles, localRotationKey(at.File, scan.FileIdentity)) {
 			continue
@@ -78,7 +79,7 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 				return nil, ctx.Err()
 			}
 			at.FileIdentity = cmp.Or(at.FileIdentity, scan.FileIdentity)
-			if scanErr == nil && scan.Summary != nil && scan.Summary.Count > page.matches {
+			if !page.summaryOnly && scanErr == nil && scan.Summary != nil && scan.Summary.Count > page.matches {
 				// A prefetched slice used the budget available when it started.
 				// Repeat it with the exact remaining limit to locate the next match.
 				scan, scanErr = r.scanJob(ctx, job, page.matches, at)
@@ -87,7 +88,7 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 				}
 			}
 			file := searched(job.file, scan, scanErr)
-			if len(file.Matches) > page.matches {
+			if !page.summaryOnly && len(file.Matches) > page.matches {
 				file.Matches, file.MoreMatches = file.Matches[:page.matches], true
 				page.append(result, file, at)
 				at.Skip = max(at.Skip, file.Matches[len(file.Matches)-1].Line)
@@ -107,6 +108,7 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 			}
 			at = resume
 			scan, scanErr = r.scanJob(ctx, job, page.matches, at)
+			page.scannedBytes += scan.Scanned
 		}
 		if page.exhausted() && i+1 < len(jobs) {
 			return &jobs[i+1].at, nil

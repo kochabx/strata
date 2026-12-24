@@ -215,29 +215,27 @@ func (s *SeekableWriter) Frames() []Frame { return s.frames }
 // CompressedSize is the number of bytes written, including index frames.
 func (s *SeekableWriter) CompressedSize() int64 { return s.written }
 
-// readSeekTable parses the trailing seek table and optional line index. It
-// returns nil frames (and no error) when ra has no seek table.
+// readSeekTable parses the seek table and mandatory line index written by Strata.
 func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, error) {
 	if size < footerSize+skippableHeader {
-		return nil, nil
+		return nil, errors.New("invalid Strata archive seek table")
 	}
 	var footer [footerSize]byte
 	if _, err := ra.ReadAt(footer[:], size-footerSize); err != nil {
 		return nil, fmt.Errorf("read seek table footer: %w", err)
 	}
 	if binary.LittleEndian.Uint32(footer[5:]) != seekableFooter {
-		return nil, nil
+		return nil, errors.New("invalid Strata archive seek table")
 	}
 	count := int64(binary.LittleEndian.Uint32(footer[:]))
-	checksums := footer[4]&0x80 != 0
-	entry := int64(8)
-	if checksums {
-		entry = 12
+	if footer[4] != 0 {
+		return nil, errors.New("unsupported Strata archive seek table descriptor")
 	}
+	const entry = int64(8)
 	tableSize := count*entry + footerSize
 	const maxSeekFrames = 1 << 20
 	if count == 0 || count > maxSeekFrames || tableSize > maxSeekTableBytes || tableSize+skippableHeader > size {
-		return nil, nil
+		return nil, errors.New("invalid Strata archive seek table")
 	}
 	table := make([]byte, tableSize+skippableHeader)
 	tableStart := size - int64(len(table))
@@ -245,7 +243,7 @@ func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, error) {
 		return nil, fmt.Errorf("read seek table: %w", err)
 	}
 	if binary.LittleEndian.Uint32(table) != seekTableMagic || int64(binary.LittleEndian.Uint32(table[4:])) != tableSize {
-		return nil, nil
+		return nil, errors.New("invalid Strata archive seek table")
 	}
 	frames := make([]Frame, count)
 	var offset, start int64
@@ -256,29 +254,30 @@ func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, error) {
 			CompressedSize:   int64(binary.LittleEndian.Uint32(p)),
 			DecompressedSize: int64(binary.LittleEndian.Uint32(p[4:])),
 			Start:            start,
-			Lines:            -1,
 		}
 		offset += frames[i].CompressedSize
 		start += frames[i].DecompressedSize
 	}
-	readLineIndex(ra, tableStart, frames)
+	if err := readLineIndex(ra, tableStart, offset, frames); err != nil {
+		return nil, err
+	}
 	return frames, nil
 }
 
-// readLineIndex fills Lines when the Strata line index precedes the seek table.
-func readLineIndex(ra io.ReaderAt, end int64, frames []Frame) {
+// readLineIndex fills the line counts and checks the frame sizes.
+func readLineIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame) error {
 	payload := int64(len(frames))*4 + 4
 	start := end - payload - skippableHeader
-	if start < 0 {
-		return
+	if start < 0 || start != frameBytes {
+		return errors.New("invalid Strata archive line index offset")
 	}
 	buf := make([]byte, payload+skippableHeader)
 	if _, err := ra.ReadAt(buf, start); err != nil {
-		return
+		return fmt.Errorf("read Strata archive line index: %w", err)
 	}
 	if binary.LittleEndian.Uint32(buf) != lineIndexMagic || int64(binary.LittleEndian.Uint32(buf[4:])) != payload ||
 		int(binary.LittleEndian.Uint32(buf[len(buf)-4:])) != len(frames) {
-		return
+		return errors.New("invalid Strata archive line index")
 	}
 	var before int64
 	for i := range frames {
@@ -286,4 +285,5 @@ func readLineIndex(ra io.ReaderAt, end int64, frames []Frame) {
 		frames[i].LinesBefore = before
 		before += frames[i].Lines
 	}
+	return nil
 }

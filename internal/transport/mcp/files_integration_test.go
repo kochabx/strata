@@ -321,7 +321,7 @@ func BenchmarkMCPOnlineSearch(b *testing.B) {
 }
 
 func TestLiveSearchContinuesAfterRotation(t *testing.T) {
-	for _, mode := range []string{"content", "files_only"} {
+	for _, mode := range []string{"content"} {
 		for _, leased := range []bool{true, false} {
 			for _, replacement := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/leased=%t/replacement=%t", mode, leased, replacement), func(t *testing.T) {
@@ -393,7 +393,7 @@ func TestLiveSearchContinuesAfterRotation(t *testing.T) {
 	}
 }
 
-func TestLiveSearchLegacyCursorWithoutIdentityReportsPartial(t *testing.T) {
+func TestLiveSearchCursorWithoutIdentityRejected(t *testing.T) {
 	dir := t.TempDir()
 	original := filepath.Join(dir, "a.log")
 	for _, name := range []string{original, filepath.Join(dir, "b.log")} {
@@ -440,10 +440,142 @@ func TestLiveSearchLegacyCursorWithoutIdentityReportsPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	var second SearchContentResult
-	if response := call(t, session, "search_content", args, &second); response.IsError ||
-		second.Coverage != coveragePartial || len(second.Issues) != 1 || second.Issues[0].File != "a.log" ||
-		!strings.Contains(second.Issues[0].Message, "without its identity") ||
-		len(second.Files) != 1 || second.Files[0].Name != "b.log" {
-		t.Fatalf("legacy continuation: %+v, %s", second, errorText(response))
+	response := call(t, session, "search_content", args, &second)
+	if !response.IsError || !strings.Contains(strings.ToLower(errorText(response)), "invalid") ||
+		!strings.Contains(strings.ToLower(errorText(response)), "cursor") {
+		t.Fatalf("expected invalid cursor error, got: %+v, %s", second, errorText(response))
+	}
+}
+
+func TestMCPAggregateFieldsAndSinglePageFilesOnly(t *testing.T) {
+	dir := t.TempDir()
+	var body strings.Builder
+	for i := range 1200 {
+		fmt.Fprintf(&body, `{"ts":"2026-12-24T10:00:00Z","url":"/u/%d","errno":500,"method":"POST","secret":"drop"}`+"\n", i%4)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app.log"), []byte(body.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline, SearchConcurrency: 4, ScanChunkBytes: 1024}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+	session := connect(t, New(router, Options{OnlineOnly: true}))
+
+	// 1. aggregate_content returns all 1200 matches grouped in 1 call.
+	var agg AggregateContentResult
+	if resp := call(t, session, "aggregate_content", map[string]any{
+		"source":   "api",
+		"group_by": []string{"url", "errno"},
+		"top_n":    10,
+	}, &agg); resp.IsError {
+		t.Fatalf("aggregate_content error: %s", errorText(resp))
+	}
+	if agg.TotalMatched != 1200 || len(agg.Buckets) != 4 || agg.Cursor != nil || agg.Stats.ScannedFiles != 1 || agg.Stats.StopReason != "complete" {
+		t.Fatalf("unexpected aggregate result: %+v", agg)
+	}
+
+	// 2. search_content with output_mode=files_only returns all 1200 matches in 1 page despite max_matches=10.
+	var summary SearchContentResult
+	if resp := call(t, session, "search_content", map[string]any{
+		"source":      "api",
+		"text":        "500",
+		"output_mode": "files_only",
+		"max_matches": 10,
+	}, &summary); resp.IsError {
+		t.Fatalf("files_only error: %s", errorText(resp))
+	}
+	if summary.Cursor != nil || len(summary.Files) != 1 || summary.Files[0].MatchCount != 1200 || summary.Stats.ReturnedMatches != 1200 {
+		t.Fatalf("expected 1-page files_only with 1200 matches, got %+v", summary)
+	}
+
+	// 3. search_content with fields projects only requested JSON fields.
+	var detail SearchContentResult
+	if resp := call(t, session, "search_content", map[string]any{
+		"source":      "api",
+		"text":        "500",
+		"fields":      []string{"url", "errno"},
+		"max_matches": 2,
+	}, &detail); resp.IsError {
+		t.Fatalf("search_content fields error: %s", errorText(resp))
+	}
+	if len(detail.Files) != 1 || len(detail.Files[0].Matches) != 2 {
+		t.Fatalf("unexpected detail result: %+v", detail)
+	}
+	m := detail.Files[0].Matches[0]
+	if m.Text != "" || m.Fields["errno"] != float64(500) {
+		t.Fatalf("expected structured fields without raw text, got %+v", m)
+	}
+	if _, leaked := m.Fields["secret"]; leaked {
+		t.Fatalf("unselected field leaked: %+v", m.Fields)
+	}
+}
+
+type timedAggregateStore struct {
+	testHotStore
+	blocked *atomic.Bool
+}
+
+func (s timedAggregateStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
+	return s.OpenLeased(ctx, source, name, "")
+}
+
+func (s timedAggregateStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
+	f, err := s.HotFiles.OpenLeased(ctx, source, name, identity)
+	if err != nil {
+		return nil, err
+	}
+	return timedAggregateFile{f, s.blocked}, nil
+}
+
+type timedAggregateFile struct {
+	*fs.HotFile
+	blocked *atomic.Bool
+}
+
+func (f timedAggregateFile) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if off >= 64<<10 && f.blocked.CompareAndSwap(false, true) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	return f.ReadAt(p, off)
+}
+
+func TestMCPAggregateResumesAfterTimeoutAndRotation(t *testing.T) {
+	dir := t.TempDir()
+	const count = 9000
+	body := strings.Repeat("{\"status\":\"error\"}\n", count)
+	name := filepath.Join(dir, "live.log")
+	if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{
+		Mode: strata.ModeOnline, ScanChunkBytes: 16 << 10, ScanChunkTimeout: 200 * time.Millisecond,
+	}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", timedAggregateStore{testHotStore{store}, &atomic.Bool{}})),
+	})
+	session := connect(t, New(router, Options{OnlineOnly: true}))
+	args := map[string]any{"source": "api", "group_by": []string{"status"}}
+	var first AggregateContentResult
+	if resp := call(t, session, "aggregate_content", args, &first); resp.IsError {
+		t.Fatalf("first page: %s", errorText(resp))
+	}
+	if first.Cursor == nil || first.Stats.StopReason != "deadline" || first.TotalMatched <= 0 || first.TotalMatched >= count {
+		t.Fatalf("expected partial aggregate: %+v", first)
+	}
+	if err := os.Rename(name, filepath.Join(dir, "rotated.log")); err != nil {
+		t.Fatal(err)
+	}
+	args["cursor"] = *first.Cursor
+	var last AggregateContentResult
+	if resp := call(t, session, "aggregate_content", args, &last); resp.IsError {
+		t.Fatalf("resumed page: %s", errorText(resp))
+	}
+	if last.Cursor != nil || last.Stats.StopReason != "complete" || last.Coverage != coverageComplete ||
+		first.TotalMatched+last.TotalMatched != count || first.Stats.ScannedBytes+last.Stats.ScannedBytes != int64(len(body)) {
+		t.Fatalf("expected exactly %d matched lines across pages, got %+v and %+v", count, first, last)
 	}
 }

@@ -46,9 +46,17 @@ type ScanOptions struct {
 	Redactor        *Redactor
 	Before          int // context lines before a match (0–5)
 	After           int // context lines after a match (0–5)
-	MaxMatches      int // stop and report More after this many matches
+	MaxMatches      int // stop and report More after this many matches (content mode)
 	MaxBytes        int64
 	Deadline        time.Time
+
+	Fields        []string
+	Aggregate     *Extractor
+	AggregateMeta ExtractMeta
+	MaxGroups     int
+	IncludeSample bool
+
+	aggregateInto *Aggregator
 }
 
 // Hit is a matching line with optional context.
@@ -74,8 +82,6 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 		var err error
 		if r.kind == KindPlain {
 			preceding, err = tailPlainFrom(ctx, r.ra, start.Offset, count, start.Line)
-		} else if r.kind == KindStream {
-			return r.scanStreamWithContext(ctx, start, opts, count)
 		} else {
 			preceding, err = r.ReadLines(ctx, start.Line-int64(count), count)
 		}
@@ -89,35 +95,6 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 	}
 	defer src.Close()
 	return scan(ctx, src, start, opts, preceding)
-}
-
-// scanStreamWithContext reads the lead-in and the scan slice from one
-// sequential download, retaining only the requested preceding lines.
-func (r *Reader) scanStreamWithContext(ctx context.Context, start Position, opts ScanOptions, count int) (ScanResult, error) {
-	src, err := r.openAt(ctx, 0)
-	if err != nil {
-		return ScanResult{}, err
-	}
-	defer src.Close()
-	br := bufio.NewReaderSize(strata.ContextReader(ctx, src), 64<<10)
-	lead := &io.LimitedReader{R: br, N: start.Offset}
-	leadBR := bufio.NewReaderSize(lead, 4096)
-	ring := newContextRing(count)
-	number := int64(1)
-	for {
-		raw, consumed, truncated, err := readRawLine(leadBR)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return ScanResult{}, err
-		}
-		if consumed > 0 {
-			ring.push(number, raw, truncated)
-			number++
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
-	return scanBuffered(ctx, br, start, opts, ring)
 }
 
 // Scan reads lines from src, which starts at position start, and returns hits.
@@ -165,10 +142,24 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		return excerpt(redactor.apply(source, redactor.apply(source, decode(raw), false, &outView), true, &outView), 0)
 	}
 	result := ScanResult{}
-	if opts.SummaryOnly {
+	var agg *Aggregator
+	switch {
+	case opts.Aggregate != nil:
+		agg = opts.aggregateInto
+		if agg == nil {
+			agg = NewAggregator(opts.Aggregate.Keys(), opts.MaxGroups, opts.IncludeSample)
+		}
+	case opts.SummaryOnly:
 		result.Summary = &strata.ScanSummary{}
-	} else {
+	default:
 		result.Hits = []Hit{}
+	}
+	finish := func(next *Position) (ScanResult, error) {
+		result.Next = next
+		if agg != nil && opts.aggregateInto == nil {
+			result.Aggregate = new(agg.Snapshot(0))
+		}
+		return result, nil
 	}
 	count := 0
 	var view foldView
@@ -180,13 +171,14 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 			resume = new(pos)
 		}
 		if resume != nil && !needAfter {
-			result.Next = resume
-			return result, nil
+			return finish(resume)
 		}
 		raw, consumed, truncated, err := readRawLine(br)
 		if consumed == 0 && errors.Is(err, io.EOF) {
-			result.Next = resume
-			return result, nil
+			return finish(resume)
+		}
+		if agg != nil && errors.Is(err, context.DeadlineExceeded) {
+			return finish(new(pos))
 		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return ScanResult{}, err
@@ -197,31 +189,61 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		result.Scanned += consumed
 
 		if resume == nil && number > opts.SkipThroughLine {
-			if q.admits(raw, redactor, source, &view) {
+			if q == nil || q.admits(raw, redactor, source, &view) {
 				var match, out string
-				if opts.SummaryOnly && q.literal != nil {
+				literalQuery := q != nil && q.literal != nil
+				if opts.SummaryOnly && literalQuery {
 					match = redactor.apply(source, decode(raw), false, &outView)
 				} else {
-					match, out = redactor.views(source, decode(raw), q.literal != nil, &outView)
+					match, out = redactor.views(source, decode(raw), literalQuery, &outView)
 				}
-				if matched := q.match(match); matched >= 0 {
-					if count == opts.MaxMatches {
-						result.More = true
-						resume = new(lineStart)
-					} else if result.Summary != nil {
+				matched := 0
+				if q != nil {
+					matched = q.match(match)
+				} else if len(raw) == 0 {
+					matched = -1
+				}
+				if matched >= 0 {
+					switch {
+					case agg != nil:
+						if values, ok := opts.Aggregate.Extract(out, opts.AggregateMeta); ok {
+							var sample string
+							if opts.IncludeSample {
+								sample = excerpt(out, min(matched, len(out)))
+							}
+							agg.Add(values, sample)
+						}
+					case result.Summary != nil:
 						count++
 						result.Summary.Count = count
 						if count == 1 {
 							result.Summary.FirstLine = number
 						}
 						result.Summary.LastLine = number
-					} else {
+					case count == opts.MaxMatches:
+						result.More = true
+						resume = new(lineStart)
+					default:
 						count++
-						result.Hits = append(result.Hits, Hit{
-							Line: number, Text: excerpt(out, min(matched, len(out))),
+						hit := Hit{
+							Line:      number,
 							Truncated: truncated || len(out) > MaxExcerptBytes,
 							Before:    ring.lines(shown),
-						})
+						}
+						if len(opts.Fields) > 0 {
+							if projected, ok := ProjectJSON(out, opts.Fields); ok {
+								if len(projected) > 0 {
+									hit.Fields = projected
+								} else {
+									hit.Text = "{}"
+								}
+							} else {
+								hit.Text = excerpt(out, min(matched, len(out)))
+							}
+						} else {
+							hit.Text = excerpt(out, min(matched, len(out)))
+						}
+						result.Hits = append(result.Hits, hit)
 					}
 				}
 			}
@@ -239,10 +261,11 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 				hit.After = append(hit.After, line)
 			}
 		}
-		ring.push(number, raw, truncated)
+		if opts.Before > 0 {
+			ring.push(number, raw, truncated)
+		}
 		if errors.Is(err, io.EOF) {
-			result.Next = resume
-			return result, nil
+			return finish(resume)
 		}
 	}
 }

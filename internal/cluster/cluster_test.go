@@ -15,8 +15,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -81,6 +83,31 @@ func (f *fakeLocal) Read(_ context.Context, req strata.LocalReadRequest) (strata
 	return strata.ReadResult{
 		File:  strata.FileInfo{Source: req.Source, Name: req.Name, Size: 10},
 		Lines: []strata.TextLine{{Number: 1, Text: "x"}},
+	}, nil
+}
+
+func (f *fakeLocal) Aggregate(_ context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if req.Name == "missing" {
+		return strata.NodeAggregateResult{}, strata.ErrNotFound
+	}
+	return strata.NodeAggregateResult{
+		Aggregate: strata.ScanAggregate{
+			Keys:         req.Spec.GroupBy,
+			TotalMatched: 2,
+			Buckets: []strata.AggregateBucket{{
+				Values: []string{"500"},
+				Count:  2,
+				Files:  1,
+				Sample: `{"errno":500}`,
+			}},
+		},
+		ScannedFiles: 1,
+		MatchedFiles: 1,
+		ScannedBytes: 128,
+		Fingerprints: []strata.ArchiveIdentity{{SourceName: req.Source, Name: f.name, Fingerprint: "fp-1"}},
 	}, nil
 }
 
@@ -605,5 +632,175 @@ func TestClusterMTLS(t *testing.T) {
 	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"})
 	if err != nil || len(listing.Files) != 1 || listing.Files[0].Name != "tls.log" {
 		t.Fatalf("mTLS Files = %+v, err=%v", listing, err)
+	}
+}
+
+type countingLocal struct {
+	fakeLocal
+	filesCalls atomic.Int32
+}
+
+func (c *countingLocal) Files(ctx context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+	c.filesCalls.Add(1)
+	return c.fakeLocal.Files(ctx, req)
+}
+
+type mutableNodes struct {
+	mu    sync.Mutex
+	nodes []strata.NodeLease
+}
+
+func (m *mutableNodes) ListActiveNodes(context.Context) ([]strata.NodeLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.nodes), nil
+}
+
+func TestClientFilesPropagatesCancelAndStopsAtLimitInMachineOrder(t *testing.T) {
+	l1 := &countingLocal{fakeLocal: fakeLocal{name: "a.log"}}
+	l2 := &countingLocal{fakeLocal: fakeLocal{name: "b.log"}}
+	a1 := agent(t, l1)
+	a2 := agent(t, l2)
+	nodes := staticNodes{
+		{MachineID: "m2", AdvertiseURL: a2, Sources: []string{"api"}},
+		{MachineID: "m1", AdvertiseURL: a1, Sources: []string{"api"}},
+	}
+	client := newClient(t, ClientConfig{Token: token, Concurrency: 4}, nodes)
+
+	// Limit=1 should be satisfied by m1 and never call m2.
+	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api", Limit: 1})
+	if err != nil || len(listing.Files) != 1 || listing.Files[0].MachineID != "m1" {
+		t.Fatalf("Files(Limit=1) = %+v, err=%v", listing, err)
+	}
+	if l1.filesCalls.Load() != 1 || l2.filesCalls.Load() != 0 {
+		t.Fatalf("expected only m1 called, got m1=%d m2=%d", l1.filesCalls.Load(), l2.filesCalls.Load())
+	}
+
+	// Canceled context must return ctx.Err() rather than swallowing into warnings.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := client.Files(ctx, "", strata.LocalFilesRequest{Source: "api"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Files(canceled) err = %v, want context.Canceled", err)
+	}
+}
+
+func TestClientPrunesRemovedNodeConnections(t *testing.T) {
+	a1 := agent(t, &fakeLocal{name: "a.log"})
+	a2 := agent(t, &fakeLocal{name: "b.log"})
+	reg := &mutableNodes{nodes: []strata.NodeLease{
+		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: a1, Sources: []string{"api"}},
+		{MachineID: "m2", InstanceID: "i2", AdvertiseURL: a2, Sources: []string{"api"}},
+	}}
+	client := newClient(t, ClientConfig{Token: token}, reg)
+	if _, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"}); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	initialConns := len(client.conns)
+	client.mu.Unlock()
+	if initialConns != 2 {
+		t.Fatalf("expected 2 cached conns, got %d", initialConns)
+	}
+
+	reg.mu.Lock()
+	reg.nodes = reg.nodes[:1]
+	reg.mu.Unlock()
+
+	if _, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"}); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	_, hasM1 := client.conns["m1"]
+	_, hasM2 := client.conns["m2"]
+	client.mu.Unlock()
+	if !hasM1 || hasM2 {
+		t.Fatalf("expected m1 kept and m2 pruned, got hasM1=%v hasM2=%v", hasM1, hasM2)
+	}
+}
+
+func TestClientAggregateNodeLevelMapReduce(t *testing.T) {
+	l1 := &fakeLocal{name: "a.log"}
+	l2 := &fakeLocal{name: "b.log"}
+	a1 := agent(t, l1)
+	a2 := agent(t, l2)
+	nodes := staticNodes{
+		{MachineID: "m1", AdvertiseURL: a1, Sources: []string{"api"}},
+		{MachineID: "m2", AdvertiseURL: a2, Sources: []string{"api"}},
+	}
+	client := newClient(t, ClientConfig{Token: token, Concurrency: 2}, nodes)
+	res, err := client.Aggregate(t.Context(), "", strata.NodeAggregateRequest{
+		Source:              "api",
+		IncludeFingerprints: true,
+		Spec:                strata.AggregateSpec{GroupBy: []string{"errno"}, IncludeSample: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ScannedFiles != 2 || res.MatchedFiles != 2 || res.ScannedBytes != 256 {
+		t.Fatalf("unexpected stats: %+v", res)
+	}
+	if res.Aggregate.TotalMatched != 4 || len(res.Aggregate.Buckets) != 1 || res.Aggregate.Buckets[0].Count != 4 || res.Aggregate.Buckets[0].Files != 2 {
+		t.Fatalf("unexpected merged aggregate: %+v", res.Aggregate)
+	}
+	if len(res.Fingerprints) != 2 {
+		t.Fatalf("expected 2 fingerprints, got %+v", res.Fingerprints)
+	}
+}
+
+type splitAggregateAgent struct {
+	fakeLocal
+	timedOut atomic.Bool
+}
+
+func (f *splitAggregateAgent) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+	if f.timedOut.CompareAndSwap(false, true) {
+		return strata.NodeAggregateResult{}, context.DeadlineExceeded
+	}
+	result, err := f.fakeLocal.Aggregate(ctx, req)
+	switch req.After {
+	case "":
+		result.Next = "agent-resume"
+	case "agent-resume":
+	default:
+		return strata.NodeAggregateResult{}, fmt.Errorf("unexpected continuation %q", req.After)
+	}
+	return result, err
+}
+
+func TestClientAggregateResumesOrderedAgentPrefix(t *testing.T) {
+	first := &fakeLocal{name: "first"}
+	middle := &splitAggregateAgent{fakeLocal: fakeLocal{name: "middle"}}
+	last := &fakeLocal{name: "last"}
+	client := newClient(t, ClientConfig{Token: token, Concurrency: 3}, staticNodes{
+		{MachineID: "m3", AdvertiseURL: agent(t, last), Sources: []string{"api"}},
+		{MachineID: "m2", AdvertiseURL: agent(t, middle), Sources: []string{"api"}},
+		{MachineID: "m1", AdvertiseURL: agent(t, first), Sources: []string{"api"}},
+	})
+	req := strata.NodeAggregateRequest{Source: "api", Spec: strata.AggregateSpec{GroupBy: []string{"errno"}}}
+	var count int64
+	for i, want := range []struct {
+		machine string
+		after   string
+		count   int64
+		timeout bool
+	}{
+		{"m2", "", 2, true},
+		{"m2", "agent-resume", 2, false},
+		{"m3", "", 2, false},
+		{"", "", 2, false},
+	} {
+		result, err := client.Aggregate(t.Context(), "", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.NextMachine != want.machine || result.Next != want.after || result.Aggregate.TotalMatched != want.count ||
+			result.TimedOut != want.timeout || len(result.Warnings) != 0 {
+			t.Fatalf("page %d: %+v", i, result)
+		}
+		req.ResumeMachine, req.After = result.NextMachine, result.Next
+		count += result.Aggregate.TotalMatched
+	}
+	if count != 8 {
+		t.Fatalf("count = %d, want 8", count)
 	}
 }

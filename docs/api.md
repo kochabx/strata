@@ -13,7 +13,8 @@
 | `GET /ready` | 按角色和模式检查数据库结构或本地来源 |
 | `GET /metrics` | Prometheus 指标 |
 | `GET /v1/files` | 统一列出在线文件与归档（支持范围筛选、去重和分页） |
-| `POST /v1/files/search` | 跨在线文件与归档检索正文，支持上下文与续扫游标 |
+| `POST /v1/files/search` | 跨在线文件与归档检索正文，支持 `fields` 投影、上下文与续扫游标 |
+| `POST /v1/files/aggregate` | 跨在线文件与归档做服务端分组统计、Top-N 与时间分桶聚合 |
 | `GET /v1/files/read` | 读取一个文件的行区间或末尾若干行 |
 | `GET /v1/nodes` | 在线 Agent、服务的来源与剩余租约 |
 | `GET /v1/status` | 任务进度（`job_id`）或归档可用性与解冻状态（`archive_id`） |
@@ -212,7 +213,10 @@ curl -sS http://127.0.0.1:8080/mcp \
 | `list_sources` | 获取凭证允许访问的来源及其在线节点。受限凭证在其他工具中须显式传入允许的 `source` |
 | `list_files` | 按来源、文件名或时间查找文件，包括空文件。默认每页最多 200 条 |
 | `read_file` | 用来源、完整相对路径和机器 ID 读取在线文件，或用归档 ID 读取指定版本。用 `from` / `count` 正向读取，或用 `tail` 读取末尾。正向默认 200 行，尾读省略行号 |
-| `search_content` | 用区分大小写的 `text` 或逐行 RE2 `regex` 搜索正文。宽范围排查可设 `output_mode: "files_only"`，只返回文件、命中总数及首末命中行号 |
+| `search_content` | 用区分大小写的 `text` 或逐行 RE2 `regex` 搜索正文。宽范围排查可设 `output_mode: "files_only"`（不受 `max_matches` 截断）；JSON 日志可传 `fields` 只返回指定字段 |
+| `aggregate_content` | 在服务端对匹配行做分组统计、Top-N 与时间分桶聚合（Map-Reduce）。支持 JSON 字段路径（`group_by`，含 `$source`/`$machine`/`$file`）或文本正则命名捕获（`extract_regex`），`text`/`regex` 过滤条件可选 |
+
+`aggregate_content` 遇到扫描截止时间时返回当前页统计和续扫游标。使用相同参数和返回的 `cursor` 继续调用，直到 `cursor` 为 null。总匹配数可将各页的 `total_matched` 相加。分组排名和文件数是每页统计。
 
 `strata://sources` 提供来源概览，`investigate-logs` 提供排查提示。用 `tools/list` 查看完整参数。默认范围为 `scope: "all"`，也可指定 `local` 或 `archived`。纯在线模式可省略 `since`，归档和混合模式的正文搜索需提供起始时间，支持 `24h` 等相对时间或带时区的时间戳。
 

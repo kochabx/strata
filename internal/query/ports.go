@@ -13,12 +13,6 @@ type ArchiveReader interface {
 	FindByID(context.Context, int64) (*strata.File, error)
 }
 
-// ObjectStreamReader opens an object for incremental reads; closing the stream
-// stops the download.
-type ObjectStreamReader interface {
-	Open(ctx context.Context, key string) (io.ReadCloser, error)
-}
-
 // ObjectOpener gives random access to a stored object by ranged reads.
 type ObjectOpener interface {
 	ReaderAt(ctx context.Context, key string, size int64) io.ReaderAt
@@ -31,6 +25,7 @@ type Nodes interface {
 	Files(ctx context.Context, machineID string, req strata.LocalFilesRequest) (strata.NodeFileListing, error)
 	Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error)
 	Read(ctx context.Context, machineID string, req strata.LocalReadRequest) (strata.ReadResult, error)
+	Aggregate(ctx context.Context, machineID string, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error)
 }
 
 // ThawStatusReader reports the cold-storage state of an object.

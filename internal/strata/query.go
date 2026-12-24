@@ -80,13 +80,62 @@ type TextLine struct {
 	Truncated bool   `json:"truncated,omitzero"`
 }
 
-// Match is a matching line with optional context lines.
+// Match is a matching line with optional context lines or projected fields.
 type Match struct {
-	Line      int64      `json:"line"`
-	Text      string     `json:"text"`
-	Truncated bool       `json:"truncated,omitzero"`
-	Before    []TextLine `json:"before,omitzero"`
-	After     []TextLine `json:"after,omitzero"`
+	Line      int64          `json:"line"`
+	Text      string         `json:"text,omitzero"`
+	Fields    map[string]any `json:"fields,omitzero"`
+	Truncated bool           `json:"truncated,omitzero"`
+	Before    []TextLine     `json:"before,omitzero"`
+	After     []TextLine     `json:"after,omitzero"`
+}
+
+// QueryStats summarizes scan execution for a search or aggregation call.
+type QueryStats struct {
+	ScannedFiles    int    `json:"scanned_files"`
+	MatchedFiles    int    `json:"matched_files"`
+	ScannedBytes    int64  `json:"scanned_bytes"`
+	ReturnedMatches int    `json:"returned_matches,omitzero"`
+	StopReason      string `json:"stop_reason,omitzero"`
+}
+
+const (
+	DefaultMaxGroups = 500
+	MaxGroupsLimit   = 2000
+	DefaultTopN      = 50
+	MaxTopNLimit     = 200
+	MaxGroupByFields = 5
+	MaxProjectFields = 32
+)
+
+// AggregateSpec configures server-side grouping and Top-N aggregation.
+type AggregateSpec struct {
+	GroupBy       []string `json:"group_by,omitzero"`
+	ExtractRegex  string   `json:"extract_regex,omitzero"`
+	TimeBucket    string   `json:"time_bucket,omitzero"`
+	TimeField     string   `json:"time_field,omitzero"`
+	MaxGroups     int      `json:"max_groups,omitzero"`
+	TopN          int      `json:"top_n,omitzero"`
+	IncludeSample bool     `json:"include_sample,omitzero"`
+}
+
+// AggregateBucket is one aggregated group with its match and file counts.
+type AggregateBucket struct {
+	Key    map[string]string `json:"key"`
+	Values []string          `json:"-"`
+	Count  int64             `json:"count"`
+	Files  int               `json:"files"`
+	Share  float64           `json:"share"`
+	Sample string            `json:"sample,omitzero"`
+}
+
+// ScanAggregate holds grouped counts produced by a scan or combine stage.
+type ScanAggregate struct {
+	Keys            []string          `json:"keys"`
+	Buckets         []AggregateBucket `json:"buckets"`
+	TotalMatched    int64             `json:"total_matched"`
+	OtherCount      int64             `json:"other_count"`
+	GroupsTruncated bool              `json:"groups_truncated"`
 }
 
 // ScanPosition is a resumable scan point: the decompressed byte offset of a
@@ -105,12 +154,13 @@ type ScanSummary struct {
 }
 
 type ScanResult struct {
-	FileIdentity string        `json:"-"`
-	Summary      *ScanSummary  `json:"summary,omitzero"`
-	Hits         []Match       `json:"hits"`
-	More         bool          `json:"more,omitzero"`
-	Next         *ScanPosition `json:"next,omitzero"`
-	Scanned      int64         `json:"scanned_bytes"`
+	FileIdentity string         `json:"-"`
+	Summary      *ScanSummary   `json:"summary,omitzero"`
+	Aggregate    *ScanAggregate `json:"aggregate,omitzero"`
+	Hits         []Match        `json:"hits"`
+	More         bool           `json:"more,omitzero"`
+	Next         *ScanPosition  `json:"next,omitzero"`
+	Scanned      int64          `json:"scanned_bytes"`
 }
 
 // Names of the built-in query redaction rules.
@@ -149,7 +199,6 @@ type FileInfo struct {
 	ObjectKey    string    `json:"-"`
 	ObjectSize   int64     `json:"-"`
 	Compressed   bool      `json:"compressed,omitzero"`
-	Seekable     bool      `json:"seekable,omitzero"`
 }
 
 // LocalScanRequest asks an agent to scan one of its local files.
@@ -168,6 +217,37 @@ type LocalScanRequest struct {
 	TimeoutMS       int64        `json:"timeout_ms,omitzero"` // scan slice deadline
 	Start           ScanPosition `json:"start"`
 	Redact          []RedactRule `json:"redact,omitzero"`
+	Fields          []string     `json:"fields,omitzero"`
+}
+
+// NodeAggregateRequest asks an agent to aggregate matching lines across its local files.
+type NodeAggregateRequest struct {
+	Source              string        `json:"source,omitzero"`
+	Name                string        `json:"name,omitzero"`
+	Contains            string        `json:"contains,omitzero"`
+	TimeRange           TimeRange     `json:"time_range,omitzero"`
+	Text                string        `json:"text,omitzero"`
+	Regex               string        `json:"regex,omitzero"`
+	Redact              []RedactRule  `json:"redact,omitzero"`
+	Spec                AggregateSpec `json:"spec"`
+	IncludeFingerprints bool          `json:"include_fingerprints,omitzero"`
+	MaxBytes            int64         `json:"max_bytes,omitzero"`
+	TimeoutMS           int64         `json:"timeout_ms,omitzero"`
+	After               string        `json:"after,omitzero"`
+	ResumeMachine       string        `json:"-"` // Router-side starting agent for a multi-node continuation.
+}
+
+// NodeAggregateResult holds the combined aggregation from one or more agents.
+type NodeAggregateResult struct {
+	Aggregate    ScanAggregate
+	ScannedFiles int
+	MatchedFiles int
+	ScannedBytes int64
+	Fingerprints []ArchiveIdentity
+	Next         string
+	Warnings     []NodeWarning
+	NextMachine  string // Agent that owns Next.
+	TimedOut     bool   // The agent RPC timed out before returning a page.
 }
 
 // LocalReadRequest asks an agent for a line range or the tail of a local file.

@@ -287,3 +287,23 @@ sources:
 		t.Fatal("defaults, explicit false or capture mapping changed")
 	}
 }
+
+func TestLoadQueryAllowsHybridWithoutClusterOrLocalSources(t *testing.T) {
+	path := writeSettings(t, `
+mode: hybrid
+database:
+  password: secret
+storage:
+  s3:
+    bucket: strata-bucket
+cluster:
+  enabled: false
+`)
+	cfg, err := LoadQuery(context.Background(), path)
+	if err != nil {
+		t.Fatalf("LoadQuery(hybrid, cluster=false, no sources) unexpected error: %v", err)
+	}
+	if len(cfg.Sources) != 0 {
+		t.Fatalf("expected empty sources, got %d", len(cfg.Sources))
+	}
+}

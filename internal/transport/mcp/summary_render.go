@@ -20,6 +20,7 @@ type fileIdentityKey struct {
 func (t *tools) renderFilesOnlyPage(page query.SearchResult, priorGap bool) (SearchContentResult, error) {
 	result := SearchContentResult{
 		Window: searchWindow(page.Window),
+		Stats:  page.Stats,
 		Files:  []SearchedFile{},
 		Issues: fileListIssues(page.Warnings),
 	}

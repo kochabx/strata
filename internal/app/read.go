@@ -9,21 +9,24 @@ import (
 
 // Re-exported read-path types, so commands depend on app only.
 type (
-	SearchRequest = query.SearchRequest
-	SearchResult  = query.SearchResult
-	SearchedFile  = query.SearchedFile
-	ReadRequest   = query.ReadRequest
-	FilesRequest  = query.FilesRequest
-	FilesResult   = query.FilesResult
-	StatusRequest = query.StatusRequest
-	StatusResult  = query.StatusResult
+	SearchRequest    = query.SearchRequest
+	SearchResult     = query.SearchResult
+	SearchedFile     = query.SearchedFile
+	AggregateRequest = query.AggregateRequest
+	AggregateResult  = query.AggregateResult
+	ReadRequest      = query.ReadRequest
+	FilesRequest     = query.FilesRequest
+	FilesResult      = query.FilesResult
+	StatusRequest    = query.StatusRequest
+	StatusResult     = query.StatusResult
 )
 
-// Reader is the read path used by ls, search, cat, nodes and check-status,
+// Reader is the read path used by ls, search, aggregate, cat, nodes and check-status,
 // served in process or by a remote strata server.
 type Reader interface {
 	Files(context.Context, query.FilesRequest) (query.FilesResult, error)
 	Search(context.Context, query.SearchRequest) (query.SearchResult, error)
+	Aggregate(context.Context, query.AggregateRequest) (query.AggregateResult, error)
 	Read(context.Context, query.ReadRequest) (strata.ReadResult, error)
 	ListNodes(context.Context) ([]strata.NodeLease, error)
 	CheckStatus(context.Context, query.StatusRequest) (query.StatusResult, error)

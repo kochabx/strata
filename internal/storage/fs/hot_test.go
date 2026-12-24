@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -812,5 +813,125 @@ func TestHotSearchSkipsRenamedFileAcrossPages(t *testing.T) {
 	want := []string{"a.log:match old1", "a.log:match old2", "b.log:match other"}
 	if req.Cursor != "" || !slices.Equal(found, want) {
 		t.Fatalf("matches=%v, want %v, remaining cursor=%q", found, want, req.Cursor)
+	}
+}
+
+func TestHotLeasesPreferIdleEvictionAndReRegisterEvictedActive(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	leases := newHotLeases(func() time.Time { return now })
+	leases.maxOpen = 2
+	t.Cleanup(func() { _ = leases.close() })
+
+	openTemp := func(name string) *os.File {
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString("hello\n"); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	// Retain A (active, refs=1) at t=0, and B (idle, refs=0) at t=1s.
+	fA := openTemp("a.log")
+	eA := leases.retain("logs", "a.log", "id-a", fA, "ino-a")
+	if eA == nil {
+		t.Fatal("expected lease entry for a.log")
+	}
+
+	now = now.Add(time.Second)
+	fB := openTemp("b.log")
+	eB := leases.retain("logs", "b.log", "id-b", fB, "ino-b")
+	if eB == nil {
+		t.Fatal("expected lease entry for b.log")
+	}
+	if err := leases.releaseRef(eB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retaining C should evict idle B rather than active A even though A is older.
+	now = now.Add(time.Second)
+	fC := openTemp("c.log")
+	eC := leases.retain("logs", "c.log", "id-c", fC, "ino-c")
+	if eC == nil {
+		t.Fatal("expected lease entry for c.log")
+	}
+	if eA.evicted {
+		t.Fatal("active lease A was evicted while idle lease B existed")
+	}
+	if !eB.evicted {
+		t.Fatal("expected idle lease B to be evicted")
+	}
+
+	// Force eviction of A by filling capacity with another active lease D.
+	now = now.Add(time.Second)
+	fD := openTemp("d.log")
+	eD := leases.retain("logs", "d.log", "id-d", fD, "ino-d")
+	if eD == nil {
+		t.Fatal("expected lease entry for d.log")
+	}
+	if !eA.evicted {
+		t.Fatal("expected active lease A to be evicted when all entries are active")
+	}
+
+	// Calling touch (via Retain) on evicted active lease A must re-register it
+	// so releasing its ref keeps the FD open and borrowable.
+	now = now.Add(time.Second)
+	leases.touch(eA)
+	if eA.evicted {
+		t.Fatal("expected touch to re-register evicted active lease A")
+	}
+	if err := leases.releaseRef(eA); err != nil {
+		t.Fatal(err)
+	}
+	borrowed, ok := leases.borrow(t.Context(), "logs", "a.log", "id-a", nil)
+	if !ok {
+		t.Fatal("expected re-registered lease A to remain borrowable after releaseRef")
+	}
+	_ = borrowed.Close()
+}
+
+func TestHotListIgnoresVanishedFileDuringWalk(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep.log")
+	vanish := filepath.Join(dir, "vanish.log")
+	for _, p := range []string{keep, vanish} {
+		if err := os.WriteFile(p, []byte("ok\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	t.Cleanup(func() { _ = hot.Close() })
+
+	root, _, err := hot.openRoot("logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	var names []string
+	var errs []error
+	ok := hot.listSourceWithWalk(t.Context(), "logs", strata.LocalFilesRequest{}, func(f strata.FileInfo, err error) bool {
+		if err != nil {
+			errs = append(errs, err)
+			return true
+		}
+		names = append(names, f.Name)
+		return true
+	}, func(fsys iofs.FS, rootDir string, fn iofs.WalkDirFunc) error {
+		return iofs.WalkDir(fsys, rootDir, func(path string, d iofs.DirEntry, err error) error {
+			if path == "vanish.log" {
+				_ = os.Remove(vanish)
+			}
+			return fn(path, d, err)
+		})
+	})
+	if !ok || len(errs) != 0 {
+		t.Fatalf("walk failed on vanished file: ok=%v, errs=%v", ok, errs)
+	}
+	if !slices.Equal(names, []string{"keep.log"}) {
+		t.Fatalf("names=%v, want [keep.log]", names)
 	}
 }

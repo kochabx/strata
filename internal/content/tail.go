@@ -10,7 +10,7 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// Tail returns the last n lines. Seekable archives with a line index return
+// Tail returns the last n lines. Compressed archives return
 // exact 1-based line numbers; plain-text files return line number 0 so tailing
 // large files stays O(tail) without scanning from byte 0.
 func (r *Reader) Tail(ctx context.Context, n int) ([]Line, error) {
@@ -19,9 +19,6 @@ func (r *Reader) Tail(ctx context.Context, n int) ([]Line, error) {
 	}
 	if r.kind == KindPlain {
 		return tailPlain(ctx, r.ra, r.size, n)
-	}
-	if r.kind == KindStream || r.frames[0].Lines < 0 {
-		return r.tailSequential(ctx, n)
 	}
 	// The newline count gives the earliest possible start. A final
 	// unterminated line contributes one extra result, which is trimmed below.
@@ -74,7 +71,9 @@ func tailPlainFrom(ctx context.Context, ra io.ReaderAt, size int64, n int, nextL
 	// Ignore a trailing newline: it terminates the last line.
 	if size > 0 {
 		var b [1]byte
-		if _, err := ra.ReadAt(b[:], size-1); err == nil && b[0] == '\n' {
+		if _, err := strata.ReadAtContext(ctx, ra, b[:], size-1); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		} else if err == nil && b[0] == '\n' {
 			pos = size - 1
 		}
 	}
@@ -86,10 +85,11 @@ search:
 		}
 		chunk := min(int64(block), pos)
 		pos -= chunk
-		if _, err := ra.ReadAt(buf[:chunk], pos); err != nil && !errors.Is(err, io.EOF) {
+		nRead, err := strata.ReadAtContext(ctx, ra, buf[:chunk], pos)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
-		for i := chunk - 1; i >= 0; i-- {
+		for i := int64(nRead) - 1; i >= 0; i-- {
 			if buf[i] == '\n' {
 				newlines++
 				if newlines == n {
@@ -122,33 +122,4 @@ search:
 			return nil, err
 		}
 	}
-}
-
-func (r *Reader) tailSequential(ctx context.Context, n int) ([]Line, error) {
-	rc, err := r.openAt(ctx, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	br := bufio.NewReaderSize(strata.ContextReader(ctx, rc), 64<<10)
-	lines := make([]Line, n)
-	i := 0
-	for {
-		text, truncated, err := readLine(br)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		if err == nil || text != "" || truncated {
-			lines[i%n] = Line{Number: int64(i) + 1, Text: text, Truncated: truncated}
-			i++
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
-	if i <= n {
-		return lines[:i], nil
-	}
-	start := i % n
-	return append(lines[start:n:n], lines[:start]...), nil
 }

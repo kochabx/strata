@@ -10,7 +10,7 @@ import (
 
 // SearchLine is one line of a match or its context.
 type SearchLine struct {
-	Text      string `json:"text"`
+	Text      string `json:"text,omitzero"`
 	Truncated bool   `json:"truncated,omitzero"`
 }
 
@@ -22,12 +22,13 @@ func searchContext(lines []strata.TextLine) []SearchLine {
 	return result
 }
 
-// SearchMatch is one matching line with its line number and context.
+// SearchMatch is one matching line with its line number, projected fields, and context.
 type SearchMatch struct {
 	Line int64 `json:"line,omitzero"`
 	SearchLine
-	Before []SearchLine `json:"before,omitzero"`
-	After  []SearchLine `json:"after,omitzero"`
+	Fields map[string]any `json:"fields,omitzero"`
+	Before []SearchLine   `json:"before,omitzero"`
+	After  []SearchLine   `json:"after,omitzero"`
 }
 
 // SearchedFile groups matching lines (or summary counts) under their source file.
@@ -62,11 +63,12 @@ type SearchWindow struct {
 
 // SearchContentResult is the search_content tool output.
 type SearchContentResult struct {
-	Window   SearchWindow   `json:"window"`
-	Files    []SearchedFile `json:"files"`
-	Cursor   *string        `json:"cursor"`
-	Coverage string         `json:"coverage"`
-	Issues   []SearchIssue  `json:"issues"`
+	Window   SearchWindow     `json:"window"`
+	Stats    strata.QueryStats `json:"stats"`
+	Files    []SearchedFile   `json:"files"`
+	Cursor   *string          `json:"cursor"`
+	Coverage string           `json:"coverage"`
+	Issues   []SearchIssue    `json:"issues"`
 }
 
 // Coverage describes known gaps through the current page.
@@ -101,6 +103,7 @@ func searchWindow(r query.SearchWindow) SearchWindow {
 func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (SearchContentResult, error) {
 	full, refs := formatSearchPage(page, priorGap)
 	full.Window = searchWindow(page.Window)
+	full.Stats = page.Stats
 	full.Coverage = coverageOf(full.Issues)
 
 	build := func(count int) (SearchContentResult, error) {
@@ -195,6 +198,7 @@ func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResu
 			sf.Matches = append(sf.Matches, SearchMatch{
 				Line:       hit.Line,
 				SearchLine: SearchLine{Text: hit.Text, Truncated: hit.Truncated},
+				Fields:     hit.Fields,
 				Before:     searchContext(hit.Before),
 				After:      searchContext(hit.After),
 			})

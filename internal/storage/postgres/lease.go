@@ -29,14 +29,14 @@ const reserveSQL = `
 INSERT INTO archives (
 	machine_id, source_name, display_group, name, fingerprint,
 	meta_size, meta_birth_time, meta_modify_time, meta_change_time, meta_access_time,
-	object_key, object_size, object_compressed, object_seekable,
+	object_key, object_size, object_compressed,
 	object_availability, state, lease_token, lease_until,
 	created_at, updated_at
 ) VALUES (
 	$1, $2, $3, $4, $5,
 	$6, $7, $8, $9, $10,
-	$11, $12, $13, $14,
-	'` + string(strata.ObjectUnknown) + `', '` + string(strata.ArchivePending) + `', $15, clock_timestamp() + ($16 * interval '1 millisecond'),
+	$11, $12, $13,
+	'` + string(strata.ObjectUnknown) + `', '` + string(strata.ArchivePending) + `', $14, clock_timestamp() + ($15 * interval '1 millisecond'),
 	EXTRACT(EPOCH FROM clock_timestamp())::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint
 )
 ON CONFLICT (machine_id, source_name, name, fingerprint) DO UPDATE SET
@@ -52,9 +52,8 @@ ON CONFLICT (machine_id, source_name, name, fingerprint) DO UPDATE SET
 	display_group = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.display_group ELSE EXCLUDED.display_group END,
 	object_key = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_key ELSE EXCLUDED.object_key END,
 	object_size = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_size ELSE EXCLUDED.object_size END,
-	object_compressed = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_compressed ELSE EXCLUDED.object_compressed END,
-	object_seekable = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_seekable ELSE EXCLUDED.object_seekable END
-WHERE (archives.state <> '` + string(strata.ArchiveCommitted) + `' OR ($17 <> '' AND archives.object_key = $17))
+	object_compressed = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_compressed ELSE EXCLUDED.object_compressed END
+WHERE (archives.state <> '` + string(strata.ArchiveCommitted) + `' OR ($16 <> '' AND archives.object_key = $16))
   AND (archives.lease_token = '' OR archives.lease_until IS NULL OR archives.lease_until <= clock_timestamp())
 RETURNING ` + reservationColumns
 
@@ -77,7 +76,7 @@ func (d *Repository) Reserve(
 	row := d.pool.QueryRow(ctx, reserveSQL,
 		candidate.MachineID, candidate.SourceName, candidate.DisplayGroup, candidate.Name, candidate.Fingerprint,
 		candidate.Metadata.Size, candidate.Metadata.BirthTime, candidate.Metadata.ModifyTime, candidate.Metadata.ChangeTime, candidate.Metadata.AccessTime,
-		candidate.Object.Key, candidate.Object.Size, candidate.Object.Compressed, candidate.Object.Seekable,
+		candidate.Object.Key, candidate.Object.Size, candidate.Object.Compressed,
 		token, strata.ArchiveLeaseDuration.Milliseconds(), expectedKey,
 	)
 	res, err := scanReservation(row)
@@ -123,10 +122,10 @@ func (d *Repository) MarkUploaded(ctx context.Context, entry *strata.ArchiveRese
 		return strata.ErrInvalidInput
 	}
 	tag, err := d.pool.Exec(ctx,
-		`UPDATE archives SET state = $1, object_size = $2, object_seekable = $3, updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
-		 WHERE id = $4 AND lease_token = $5 AND state <> $6 AND lease_until > clock_timestamp()
-		   AND object_key = $7 AND object_compressed = $8`,
-		string(strata.ArchiveUploaded), entry.Object.Size, entry.Object.Seekable,
+		`UPDATE archives SET state = $1, object_size = $2, updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
+		 WHERE id = $3 AND lease_token = $4 AND state <> $5 AND lease_until > clock_timestamp()
+		   AND object_key = $6 AND object_compressed = $7`,
+		string(strata.ArchiveUploaded), entry.Object.Size,
 		entry.ID, entry.LeaseToken, string(strata.ArchiveCommitted),
 		entry.Object.Key, entry.Object.Compressed,
 	)

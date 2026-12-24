@@ -30,10 +30,17 @@ func (c *Client) WithNodeSnapshot(ctx context.Context) context.Context {
 func (c *Client) activeNodes(ctx context.Context) ([]strata.NodeLease, error) {
 	snapshot, _ := ctx.Value(nodeSnapshotKey{}).(*nodeSnapshot)
 	if snapshot == nil || snapshot.owner != c {
-		return c.nodes.ListActiveNodes(ctx)
+		nodes, err := c.nodes.ListActiveNodes(ctx)
+		if err == nil {
+			c.pruneConns(nodes)
+		}
+		return nodes, err
 	}
 	snapshot.once.Do(func() {
 		snapshot.nodes, snapshot.err = c.nodes.ListActiveNodes(ctx)
+		if snapshot.err == nil {
+			c.pruneConns(snapshot.nodes)
+		}
 	})
 	return snapshot.nodes, snapshot.err
 }

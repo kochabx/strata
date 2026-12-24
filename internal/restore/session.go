@@ -28,6 +28,10 @@ type restoreSession struct {
 }
 
 func newRestoreSession(output string, durable bool) (*restoreSession, error) {
+	var existingRoot string
+	if durable {
+		existingRoot = deepestExistingDir(output)
+	}
 	if err := os.MkdirAll(output, 0755); err != nil {
 		return nil, err
 	}
@@ -42,7 +46,7 @@ func newRestoreSession(output string, durable bool) (*restoreSession, error) {
 		syncedDirs: make(map[string]struct{}),
 	}
 	if session.durable {
-		if err := syncOutputParents(output); err != nil {
+		if err := syncOutputParents(output, existingRoot); err != nil {
 			return nil, errors.Join(err, root.Close())
 		}
 	}

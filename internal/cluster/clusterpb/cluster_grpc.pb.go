@@ -26,6 +26,7 @@ const (
 	AgentService_Info_FullMethodName      = "/cluster.v1.AgentService/Info"
 	AgentService_ListFiles_FullMethodName = "/cluster.v1.AgentService/ListFiles"
 	AgentService_Scan_FullMethodName      = "/cluster.v1.AgentService/Scan"
+	AgentService_Aggregate_FullMethodName = "/cluster.v1.AgentService/Aggregate"
 	AgentService_Read_FullMethodName      = "/cluster.v1.AgentService/Read"
 	AgentService_Follow_FullMethodName    = "/cluster.v1.AgentService/Follow"
 )
@@ -42,6 +43,8 @@ type AgentServiceClient interface {
 	ListFiles(ctx context.Context, in *ListFilesRequest, opts ...grpc.CallOption) (*ListFilesResponse, error)
 	// Scan searches one bounded slice of one live file; resume from `next`.
 	Scan(ctx context.Context, in *ScanRequest, opts ...grpc.CallOption) (*ScanResponse, error)
+	// Aggregate runs a node-level Map+Combine aggregation over matching live files.
+	Aggregate(ctx context.Context, in *AggregateRequest, opts ...grpc.CallOption) (*AggregateResponse, error)
 	// Read returns a line range or the tail of one live file.
 	Read(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (*ReadResponse, error)
 	// Follow streams lines appended to a live file (tail -f). Reserved for a
@@ -81,6 +84,16 @@ func (c *agentServiceClient) Scan(ctx context.Context, in *ScanRequest, opts ...
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ScanResponse)
 	err := c.cc.Invoke(ctx, AgentService_Scan_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentServiceClient) Aggregate(ctx context.Context, in *AggregateRequest, opts ...grpc.CallOption) (*AggregateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AggregateResponse)
+	err := c.cc.Invoke(ctx, AgentService_Aggregate_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +141,8 @@ type AgentServiceServer interface {
 	ListFiles(context.Context, *ListFilesRequest) (*ListFilesResponse, error)
 	// Scan searches one bounded slice of one live file; resume from `next`.
 	Scan(context.Context, *ScanRequest) (*ScanResponse, error)
+	// Aggregate runs a node-level Map+Combine aggregation over matching live files.
+	Aggregate(context.Context, *AggregateRequest) (*AggregateResponse, error)
 	// Read returns a line range or the tail of one live file.
 	Read(context.Context, *ReadRequest) (*ReadResponse, error)
 	// Follow streams lines appended to a live file (tail -f). Reserved for a
@@ -151,6 +166,9 @@ func (UnimplementedAgentServiceServer) ListFiles(context.Context, *ListFilesRequ
 }
 func (UnimplementedAgentServiceServer) Scan(context.Context, *ScanRequest) (*ScanResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Scan not implemented")
+}
+func (UnimplementedAgentServiceServer) Aggregate(context.Context, *AggregateRequest) (*AggregateResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Aggregate not implemented")
 }
 func (UnimplementedAgentServiceServer) Read(context.Context, *ReadRequest) (*ReadResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Read not implemented")
@@ -233,6 +251,24 @@ func _AgentService_Scan_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_Aggregate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AggregateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).Aggregate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_Aggregate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).Aggregate(ctx, req.(*AggregateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _AgentService_Read_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReadRequest)
 	if err := dec(in); err != nil {
@@ -280,6 +316,10 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Scan",
 			Handler:    _AgentService_Scan_Handler,
+		},
+		{
+			MethodName: "Aggregate",
+			Handler:    _AgentService_Aggregate_Handler,
 		},
 		{
 			MethodName: "Read",

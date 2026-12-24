@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 
 	"github.com/kochabx/strata/internal/content"
@@ -31,15 +30,8 @@ func (r *Router) openArchived(ctx context.Context, f strata.FileInfo) (*content.
 	if r.deps.Objects == nil {
 		return nil, errors.New("object storage is not configured")
 	}
-	if f.Compressed && !f.Seekable {
-		if objects, ok := r.deps.Objects.(ObjectStreamReader); ok {
-			return content.OpenStream(func() (io.ReadCloser, error) { return objects.Open(ctx, f.ObjectKey) }), nil
-		}
-	}
 	ra := r.deps.Objects.ReaderAt(ctx, f.ObjectKey, f.ObjectSize)
-	if f.Seekable || !f.Compressed {
-		ra = r.cache.ReaderAtContext(ctx, f.ObjectKey, ra, f.ObjectSize)
-	}
+	ra = r.cache.ReaderAtContext(ctx, f.ObjectKey, ra, f.ObjectSize)
 	return content.OpenReaderAt(ra, f.ObjectSize, f.Compressed)
 }
 

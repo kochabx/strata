@@ -15,7 +15,6 @@ CREATE TABLE IF NOT EXISTS archives (
     object_key text NOT NULL,
     object_size bigint NOT NULL,
     object_compressed boolean NOT NULL DEFAULT false,
-    object_seekable boolean NOT NULL DEFAULT false,
     object_availability text NOT NULL DEFAULT 'unknown'
         CHECK (object_availability IN ('unknown','available','missing','expired')),
     object_checked_at timestamptz,
@@ -37,7 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_archives_display_group_birth_id ON archives(displ
 CREATE INDEX IF NOT EXISTS idx_archives_restore ON archives(source_name,name,meta_birth_time,id) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_latest ON archives(source_name,name,id DESC) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_latest_size ON archives(machine_id,source_name,name,meta_birth_time DESC,id DESC) WHERE state='committed';
-CREATE INDEX IF NOT EXISTS idx_archives_object_key ON archives(object_key text_pattern_ops,id);
+CREATE INDEX IF NOT EXISTS idx_archives_object_key ON archives(object_key COLLATE "C",id);
 CREATE INDEX IF NOT EXISTS idx_archives_name_trgm ON archives USING gin (name gin_trgm_ops) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_runtime ON archives(state,lease_until) WHERE state<>'committed';
 CREATE INDEX IF NOT EXISTS archives_committed_source_window ON archives(source_name,GREATEST(meta_modify_time,meta_birth_time) DESC) WHERE state='committed';

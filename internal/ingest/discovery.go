@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"context"
+	"time"
 
 	"github.com/kochabx/strata/internal/strata"
 )
@@ -69,8 +70,16 @@ const maxDiskPressureCandidates = 4096
 
 func (p *Planner) diskCandidates(stream strata.FileStream) ([]*strata.LockedFile, error) {
 	var candidates []*strata.LockedFile
+	now := time.Now()
 	for file := range stream.Files {
-		if !p.shouldUpload(file.File) && !p.shouldReclaimExcluded(file.File) {
+		plan, err := p.Plan(file.File)
+		if err != nil {
+			file.Release()
+			continue
+		}
+		reclaimExcluded := !plan.Upload && plan.ExcludedRetention > 0 &&
+			!time.Unix(file.File.Metadata.ModifyTime, 0).After(now.Add(-plan.ExcludedRetention))
+		if !plan.Upload && !reclaimExcluded {
 			file.Release()
 			continue
 		}

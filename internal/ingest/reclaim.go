@@ -73,6 +73,10 @@ func (s *Service) recordReclaim(taskID, path, key, phase string, result strata.R
 	case strata.ReclaimChanged, strata.ReclaimFailed:
 		level = slog.LevelWarn
 	}
+	logger := log.Default().Slog()
+	if !logger.Enabled(context.Background(), level) {
+		return result
+	}
 	attrs := []any{
 		"task_id", taskID, "file", path, "object_key", key,
 		"reclaim_phase", phase, "reclaim_outcome", string(result.Outcome), "reclaim_reason", string(result.Reason),
@@ -80,6 +84,6 @@ func (s *Service) recordReclaim(taskID, path, key, phase string, result strata.R
 	if result.Err != nil {
 		attrs = append(attrs, "error", result.Err)
 	}
-	log.Default().Slog().Log(context.Background(), level, "Source reclaim result", attrs...)
+	logger.Log(context.Background(), level, "Source reclaim result", attrs...)
 	return result
 }

@@ -14,18 +14,20 @@ import (
 // A search cursor is self-contained so any server replica can continue it:
 // it freezes the time window and binds the query by hash.
 type cursor struct {
-	Version      int                 `json:"v"`
-	FileIdentity string              `json:"fi,omitzero"`
-	ResumedFiles []string            `json:"rf,omitzero"`
-	Phase        strata.Location     `json:"p"`
-	After        string              `json:"k,omitzero"` // local: key of the last finished file
-	Archive      string              `json:"a,omitzero"` // archived: page cursor after the last finished file
-	File         string              `json:"f,omitzero"` // file still being scanned
-	Pos          strata.ScanPosition `json:"o,omitzero"`
-	Skip         int64               `json:"l,omitzero"` // File: drop matches at or before this line
-	Start        int64               `json:"ws,omitzero"`
-	End          int64               `json:"we,omitzero"`
-	Query        string              `json:"q,omitzero"` // searchHash of the request
+	Version          int                 `json:"v"`
+	FileIdentity     string              `json:"fi,omitzero"`
+	ResumedFiles     []string            `json:"rf,omitzero"`
+	Phase            strata.Location     `json:"p"`
+	After            string              `json:"k,omitzero"` // local: key of the last finished file
+	Archive          string              `json:"a,omitzero"` // archived: page cursor after the last finished file
+	File             string              `json:"f,omitzero"` // file still being scanned
+	Pos              strata.ScanPosition `json:"o,omitzero"`
+	Skip             int64               `json:"l,omitzero"` // File: drop matches at or before this line
+	Start            int64               `json:"ws,omitzero"`
+	End              int64               `json:"we,omitzero"`
+	Query            string              `json:"q,omitzero"` // searchHash of the request
+	AggregateMachine string              `json:"am,omitzero"`
+	AggregateDedup   bool                `json:"ad,omitzero"`
 }
 
 const maxCursorBytes = 2048
@@ -68,6 +70,10 @@ func decodeCursor(value string) (cursor, error) {
 		return c, invalid
 	}
 	if c.Pos.Offset < 0 || c.Pos.Line < 0 || c.Skip < 0 {
+		return c, invalid
+	}
+	if c.Phase == strata.LocationLocal && c.File != "" && c.FileIdentity == "" &&
+		(c.Pos != (strata.ScanPosition{}) || c.Skip > 0) {
 		return c, invalid
 	}
 	if c.Archive != "" {

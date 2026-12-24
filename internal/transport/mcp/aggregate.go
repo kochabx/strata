@@ -1,0 +1,129 @@
+package mcp
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/kochabx/strata/internal/query"
+	"github.com/kochabx/strata/internal/strata"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type aggregateArgs struct {
+	filterArgs
+	Text          string   `json:"text,omitzero" jsonschema:"Optional case-sensitive literal substring filter before aggregation"`
+	Regex         string   `json:"regex,omitzero" jsonschema:"Optional RE2 regular expression filter before aggregation"`
+	GroupBy       []string `json:"group_by,omitzero" jsonschema:"JSON field paths (e.g. [\"url\", \"errno\", \"method\"]) or virtual fields ($source, $machine, $file) to group by. Supply either group_by or extract_regex"`
+	ExtractRegex  string   `json:"extract_regex,omitzero" jsonschema:"RE2 regex with named capture groups (?P<name>...) for non-JSON text logs. Supply either extract_regex or group_by"`
+	TimeBucket    string   `json:"time_bucket,omitzero" jsonschema:"Optional time bucket duration (e.g. 1m, 5m, 15m, 1h, 6h, 1d) to add $time_bucket dimension"`
+	TimeField     string   `json:"time_field,omitzero" jsonschema:"Optional JSON timestamp field name for time_bucket (defaults to ts/timestamp/time or leading line timestamp)"`
+	TopN          int      `json:"top_n,omitzero"`
+	IncludeSample bool     `json:"include_sample,omitzero" jsonschema:"Include one redacted sample line per bucket"`
+}
+
+// AggregateContentResult is the aggregate_content tool output.
+type AggregateContentResult struct {
+	Window          SearchWindow             `json:"window"`
+	Keys            []string                 `json:"keys"`
+	Buckets         []strata.AggregateBucket `json:"buckets"`
+	TotalMatched    int64                    `json:"total_matched"`
+	OtherCount      int64                    `json:"other_count"`
+	GroupsTruncated bool                     `json:"groups_truncated"`
+	Stats           strata.QueryStats        `json:"stats"`
+	Cursor          *string                  `json:"cursor"`
+	Coverage        string                   `json:"coverage"`
+	Issues          []SearchIssue            `json:"issues"`
+}
+
+func (t *tools) registerAggregateTool(server *mcpsdk.Server, onlineOnly bool) {
+	schema, err := jsonschema.For[aggregateArgs](nil)
+	if err != nil {
+		panic(err)
+	}
+	setScopeSchema(schema, onlineOnly)
+	setIntBounds(schema, "top_n", 1, strata.MaxTopNLimit)
+	if prop, ok := schema.Properties["top_n"]; ok {
+		prop.Description = fmt.Sprintf("Maximum number of top groups to return by count, 1 to %d (default %d)", strata.MaxTopNLimit, strata.DefaultTopN)
+	}
+	desc := "Aggregate and count matching lines across live and archived files on the server (Map-Reduce) instead of fetching raw lines. " +
+		"Use for statistics, Top-N rankings, error distributions, or time-bucketed trends. " +
+		"Pass group_by for JSON fields (or $source, $machine, $file) or extract_regex with (?P<name>...) for plain-text logs; text/regex filters are optional. A non-null cursor means the counts and rankings cover this page only. Repeat the same arguments with the cursor and sum total_matched across pages."
+	if onlineOnly {
+		schema.Required = slices.DeleteFunc(schema.Required, func(field string) bool { return field == "since" })
+		schema.Properties["since"].Description = "Optional start of the aggregation window, as a lookback such as 24h or an RFC 3339 timestamp."
+		schema.Properties["scope"].Description = "local or all aggregates online files."
+	}
+	mcpsdk.AddTool(server, &mcpsdk.Tool{
+		Name:        toolAggregateContent,
+		Description: desc,
+		InputSchema: schema,
+		Annotations: &mcpsdk.ToolAnnotations{
+			ReadOnlyHint:   true,
+			IdempotentHint: true,
+			OpenWorldHint:  new(false),
+		},
+	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, args aggregateArgs) (*mcpsdk.CallToolResult, AggregateContentResult, error) {
+		var result AggregateContentResult
+		scope, filter, err := args.filter(!onlineOnly)
+		if err != nil {
+			return nil, result, sanitizeError(err)
+		}
+		principal := t.principal(ctx)
+		if err := principal.CheckSource(filter.SourceName); err != nil {
+			return nil, result, sanitizeError(err)
+		}
+		token, err := decodeToolCursor(args.Cursor)
+		if err != nil {
+			return nil, result, sanitizeError(err)
+		}
+		var aggRes query.AggregateResult
+		err = t.run(ctx, func(ctx context.Context) error {
+			var err error
+			aggRes, err = t.reader.Aggregate(strata.WithPrincipal(ctx, principal), query.AggregateRequest{
+				Scope:  scope,
+				Filter: filter,
+				Text:   args.Text,
+				Regex:  args.Regex,
+				Spec: strata.AggregateSpec{
+					GroupBy:       args.GroupBy,
+					ExtractRegex:  args.ExtractRegex,
+					TimeBucket:    args.TimeBucket,
+					TimeField:     args.TimeField,
+					TopN:          args.TopN,
+					IncludeSample: args.IncludeSample,
+				},
+				Cursor:     token.Position,
+				OnProgress: progressReporter(ctx, req),
+			})
+			return err
+		})
+		if err != nil {
+			return nil, result, sanitizeError(err)
+		}
+		issues := appendPriorGap(fileListIssues(aggRes.Warnings), token.Partial)
+		coverage := coverageOf(issues)
+		keys := aggRes.Keys
+		if keys == nil {
+			keys = []string{}
+		}
+		buckets := aggRes.Buckets
+		if buckets == nil {
+			buckets = []strata.AggregateBucket{}
+		}
+		result = AggregateContentResult{
+			Window:          searchWindow(aggRes.Window),
+			Keys:            keys,
+			Buckets:         buckets,
+			TotalMatched:    aggRes.TotalMatched,
+			OtherCount:      aggRes.OtherCount,
+			GroupsTruncated: aggRes.GroupsTruncated,
+			Stats:           aggRes.Stats,
+			Cursor:          pageCursor(aggRes.NextCursor, coverage),
+			Coverage:        coverage,
+			Issues:          issues,
+		}
+		return nil, result, nil
+	})
+}

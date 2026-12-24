@@ -29,6 +29,7 @@ func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *conte
 	page := &pageBudget{
 		matches:      req.MaxMatches,
 		compact:      req.CompactPage,
+		summaryOnly:  req.SummaryOnly,
 		stamp:        stamp,
 		bytesLeft:    req.MaxBytes,
 		byteBudgeted: req.MaxBytes > 0,
@@ -38,7 +39,7 @@ func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *conte
 	defer func() {
 		switch {
 		case result.StopReason != "":
-		case page.matches <= 0:
+		case !page.summaryOnly && page.matches <= 0:
 			result.StopReason = PageStopMatches
 		case page.byteBudgeted && page.bytesLeft <= 0:
 			result.StopReason = PageStopBytes
@@ -46,6 +47,13 @@ func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *conte
 			result.StopReason = PageStopDeadline
 		default:
 			result.StopReason = PageStopComplete
+		}
+		result.Stats = strata.QueryStats{
+			ScannedFiles:    page.scannedFiles,
+			MatchedFiles:    page.matchedFiles,
+			ScannedBytes:    page.scannedBytes,
+			ReturnedMatches: page.totalMatches,
+			StopReason:      string(result.StopReason),
 		}
 	}()
 	if c.Phase == strata.LocationLocal {
@@ -83,10 +91,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 		if next != nil || err != nil {
 			return next, err
 		}
-		history := c.ResumedFiles
-		if c.FileIdentity != "" {
-			history = appendResumedFile(history, localRotationKey(c.File, c.FileIdentity))
-		}
+		history := appendResumedFile(c.ResumedFiles, localRotationKey(c.File, c.FileIdentity))
 		c = cursor{Phase: strata.LocationLocal, After: c.File, ResumedFiles: history}
 	}
 	for {
@@ -119,7 +124,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 func (r *Router) resumeLocalFile(ctx context.Context, req SearchRequest, c cursor, page *pageBudget, result *SearchResult) (*cursor, error) {
 	machine, relative, machineOK := strata.CutFileCursor(c.File)
 	source, name, fileOK := strata.CutFileCursor(relative)
-	if !machineOK || !fileOK || machine == "" || source == "" || name == "" ||
+	if !machineOK || !fileOK || machine == "" || source == "" || name == "" || c.FileIdentity == "" ||
 		(req.Filter.MachineID != "" && req.Filter.MachineID != machine) ||
 		(req.Filter.SourceName != "" && req.Filter.SourceName != source) ||
 		(req.Filter.Name != "" && req.Filter.Name != name) || !strings.Contains(name, req.Filter.Contains) {
@@ -128,13 +133,9 @@ func (r *Router) resumeLocalFile(ctx context.Context, req SearchRequest, c curso
 	if err := strata.PrincipalFrom(ctx).CheckSource(source); err != nil {
 		return nil, err
 	}
+	// Continuation pages carry identity fields only; Scan does not re-stat size or mtime.
 	file := strata.FileInfo{Location: strata.LocationLocal, MachineID: machine, Source: source, Name: name}
-	if c.FileIdentity != "" {
-		return r.runPage(ctx, []*scanJob{r.localScanJob(req, file, c)}, page, result)
-	}
-	err := errors.New("cannot resume online file without its identity; restart the search for this file")
-	page.append(result, searched(file, strata.ScanResult{}, err), c)
-	return nil, nil
+	return r.runPage(ctx, []*scanJob{r.localScanJob(req, file, c)}, page, result)
 }
 
 const maxResumedFiles = 16
@@ -290,6 +291,7 @@ func (r *Router) localScan(req SearchRequest, f strata.FileInfo, start strata.Sc
 		TimeoutMS:       r.cfg.ScanChunkTimeout.Milliseconds(),
 		Start:           start,
 		Redact:          r.redactor(req.Raw).Rules(),
+		Fields:          req.Fields,
 	}
 }
 
@@ -318,6 +320,7 @@ func (r *Router) scanArchived(
 		MaxMatches:      req.MaxMatches,
 		MaxBytes:        r.cfg.ScanChunkBytes,
 		Deadline:        time.Now().Add(r.cfg.ScanChunkTimeout),
+		Fields:          req.Fields,
 	})
 }
 

@@ -17,7 +17,7 @@ COPY . .
 # Build the application with optimizations
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH:-amd64} \
-    go build -a -installsuffix cgo -ldflags="-w -s" -trimpath -o strata .
+    go build -ldflags="-w -s" -trimpath -o strata .
 
 # Final stage - use alpine for balance of size and functionality
 FROM alpine:3.23
@@ -38,7 +38,7 @@ COPY --from=builder /build/strata /app/strata
 
 # Set working directory and runtime user
 WORKDIR /app
-USER root
+USER 65532:65532
 
 # Default command
 ENTRYPOINT ["/app/strata"]

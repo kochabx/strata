@@ -167,7 +167,7 @@ func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req st
 			}
 			dir, err = root.Open(filepath.FromSlash(next))
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) && req.Name != "" {
+				if errors.Is(err, os.ErrNotExist) {
 					return true
 				}
 				return yield(strata.FileInfo{}, err)
@@ -177,7 +177,7 @@ func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req st
 		var stat unix.Statx_t
 		err := unix.Statx(int(dir.Fd()), path.Base(name), unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && req.Name != "" {
+			if errors.Is(err, os.ErrNotExist) {
 				return true
 			}
 			return yield(strata.FileInfo{}, err)
@@ -208,6 +208,9 @@ func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req st
 	}
 	err = walk(root.FS(), ".", func(name string, entry iofs.DirEntry, err error) error {
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			if !yield(strata.FileInfo{}, err) {
 				return errStop
 			}

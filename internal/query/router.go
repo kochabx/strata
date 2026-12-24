@@ -182,7 +182,6 @@ func FileInfoOf(f *strata.File) strata.FileInfo {
 		ObjectKey:    f.Object.Key,
 		ObjectSize:   f.Object.Size,
 		Compressed:   f.Object.Compressed,
-		Seekable:     f.Object.Seekable,
 	}
 	if f.Metadata.ModifyTime > 0 {
 		info.ModifyTime = time.Unix(f.Metadata.ModifyTime, 0).UTC()

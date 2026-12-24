@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
+	"strings"
 
 	"github.com/kochabx/strata/internal/content"
 	"github.com/kochabx/strata/internal/strata"
@@ -18,6 +19,7 @@ type SearchRequest struct {
 	Filter     strata.Filter
 	Text       string
 	Regex      string
+	Fields     []string
 	Before     int
 	After      int
 	MaxMatches int // matches returned per call across files, 1 to MaxMatchesLimit, default DefaultMaxMatches
@@ -36,6 +38,7 @@ type SearchResult struct {
 	StopReason PageStopReason `json:"-"`
 	// Window is the time window searched; a cursor keeps the first page's.
 	Window     SearchWindow         `json:"window"`
+	Stats      strata.QueryStats    `json:"stats"`
 	Files      []SearchedFile       `json:"files"`
 	NextCursor string               `json:"next_cursor,omitzero"`
 	Warnings   []strata.NodeWarning `json:"warnings,omitzero"`
@@ -135,6 +138,14 @@ func (r *Router) Search(ctx context.Context, req SearchRequest) (SearchResult, e
 	if req.Before < 0 || req.Before > MaxContextLines || req.After < 0 || req.After > MaxContextLines {
 		return SearchResult{}, fmt.Errorf("%w: before_lines and after_lines must be between 0 and %d", strata.ErrInvalidInput, MaxContextLines)
 	}
+	if len(req.Fields) > strata.MaxProjectFields {
+		return SearchResult{}, fmt.Errorf("%w: fields supports at most %d entries", strata.ErrInvalidInput, strata.MaxProjectFields)
+	}
+	for _, field := range req.Fields {
+		if strings.TrimSpace(field) == "" {
+			return SearchResult{}, fmt.Errorf("%w: fields entries must be non-empty", strata.ErrInvalidInput)
+		}
+	}
 	req.MaxMatches = cmp.Or(req.MaxMatches, DefaultMaxMatches)
 	if req.MaxMatches < 1 || req.MaxMatches > MaxMatchesLimit {
 		return SearchResult{}, fmt.Errorf("%w: max_matches must be between 1 and %d", strata.ErrInvalidInput, MaxMatchesLimit)
@@ -171,9 +182,10 @@ func searchHash(req SearchRequest) string {
 		Filter      strata.Filter
 		Text        string
 		Regex       string
+		Fields      []string `json:",omitzero"`
 		Raw         bool
 		SummaryOnly bool `json:",omitzero"`
-	}{req.Scope, filter, req.Text, req.Regex, req.Raw, req.SummaryOnly})
+	}{req.Scope, filter, req.Text, req.Regex, req.Fields, req.Raw, req.SummaryOnly})
 	sum := sha256.Sum256(data)
 	return base64.RawURLEncoding.EncodeToString(sum[:12])
 }

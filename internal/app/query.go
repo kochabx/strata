@@ -66,10 +66,6 @@ func (o objectOpener) ReaderAt(ctx context.Context, key string, size int64) io.R
 
 func (o objectOpener) RangeReads() int64 { return o.store.RangeReads() }
 
-func (o objectOpener) Open(ctx context.Context, key string) (io.ReadCloser, error) {
-	return o.store.Open(ctx, key)
-}
-
 // hotStore adapts the os.Root sandbox to the query port.
 type hotStore struct{ *fs.HotFiles }
 

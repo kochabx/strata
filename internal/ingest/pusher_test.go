@@ -297,7 +297,7 @@ func TestProcessorAndPusherUseConfiguredCompressionLevel(t *testing.T) {
 		}
 		file.Close()
 		reader, err := content.OpenReaderAt(bytes.NewReader(store.body), object.Size, true)
-		if err != nil || !object.Seekable || reader.Kind() != content.KindSeekable {
+		if err != nil || reader.Kind() != content.KindSeekable {
 			t.Fatalf("object=%+v err=%v", object, err)
 		}
 		sizes[level] = len(store.body)

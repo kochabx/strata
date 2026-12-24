@@ -106,9 +106,15 @@ agent:
     prometheus.io/path: /metrics
   podSecurityContext: {}
   securityContext:
-    privileged: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
     runAsUser: 0
     runAsGroup: 0
+    capabilities:
+      drop:
+      - ALL
+      add:
+      - DAC_OVERRIDE
   priorityClassName: ''
   hostPath: /data/log
   mountPath: /data/files
@@ -196,3 +202,4 @@ server:
       drop:
       - ALL
   replicaCount: 2
+  terminationGracePeriodSeconds: 75

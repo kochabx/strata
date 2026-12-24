@@ -119,7 +119,9 @@ func (c *Config) ValidateFor(ctx context.Context, scope Scope) error {
 			if c.Mode == strata.ModeOnline && len(c.Sources) == 0 {
 				return fmt.Errorf("%w: online mode without a cluster requires sources", strata.ErrInvalidInput)
 			}
-			return validateSourceList(ctx, validator, c.Sources)
+			if len(c.Sources) > 0 {
+				return validateSourceList(ctx, validator, c.Sources)
+			}
 		}
 		return nil
 	case ScopeServer:

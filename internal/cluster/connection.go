@@ -70,3 +70,28 @@ func (c *Client) conn(node strata.NodeLease) (*grpc.ClientConn, error) {
 	c.conns[node.MachineID] = agentConnection{instance: node.InstanceID, client: conn}
 	return conn, nil
 }
+
+// pruneConns closes cached connections for machines no longer present in active.
+func (c *Client) pruneConns(active []strata.NodeLease) {
+	if _, ok := c.nodes.(endpointProvider); ok {
+		return
+	}
+	live := make(map[string]struct{}, len(active))
+	for _, n := range active {
+		live[n.MachineID] = struct{}{}
+	}
+	var stale []*grpc.ClientConn
+	c.mu.Lock()
+	if !c.closed {
+		for machineID, entry := range c.conns {
+			if _, ok := live[machineID]; !ok {
+				stale = append(stale, entry.client)
+				delete(c.conns, machineID)
+			}
+		}
+	}
+	c.mu.Unlock()
+	for _, conn := range stale {
+		_ = conn.Close()
+	}
+}

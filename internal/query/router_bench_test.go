@@ -76,7 +76,7 @@ func benchmarkArchivedSearchRemote(b *testing.B, clients int) {
 		archives.files = append(archives.files, &strata.File{
 			ID: int64(i + 1), SourceName: "api", Name: fmt.Sprintf("app-%d.log", i),
 			Metadata: strata.FileMetadata{Size: int64(text.Len()), BirthTime: int64(100 + i)},
-			Object:   strata.ArchivedObject{Key: key, Size: int64(buf.Len()), Compressed: true, Seekable: true},
+			Object:   strata.ArchivedObject{Key: key, Size: int64(buf.Len()), Compressed: true},
 		})
 	}
 	b.SetBytes(raw * int64(clients))

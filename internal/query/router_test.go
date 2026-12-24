@@ -197,7 +197,7 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 	}}
 	archives := &memArchives{files: []*strata.File{
 		{ID: 1, MachineID: "m1", SourceName: "api", Name: "old.log", Metadata: strata.FileMetadata{Size: int64(len(old)), BirthTime: 100},
-			Object: strata.ArchivedObject{Key: "k/old", Size: int64(len(objects.data["k/old"])), Compressed: true, Seekable: true}},
+			Object: strata.ArchivedObject{Key: "k/old", Size: int64(len(objects.data["k/old"])), Compressed: true}},
 		{ID: 2, MachineID: "m1", SourceName: "api", Name: "same.log", Metadata: strata.FileMetadata{Size: 23, BirthTime: 200},
 			Object: strata.ArchivedObject{Key: "k/same", Size: 23}},
 		{ID: 3, MachineID: "m1", SourceName: "api", Name: "app.log", Metadata: strata.FileMetadata{Size: 5, BirthTime: 50},
@@ -539,7 +539,7 @@ func BenchmarkCachedSeekableTail(b *testing.B) {
 	w.Close()
 	objects := &memObjects{data: map[string][]byte{"k": buf.Bytes()}}
 	router := NewRouter(Config{CacheBytes: 64 << 20, CacheTTL: time.Minute}, Deps{
-		Archives: &memArchives{files: []*strata.File{{ID: 1, SourceName: "s", Name: "n", Object: strata.ArchivedObject{Key: "k", Size: int64(buf.Len()), Compressed: true, Seekable: true}}}},
+		Archives: &memArchives{files: []*strata.File{{ID: 1, SourceName: "s", Name: "n", Object: strata.ArchivedObject{Key: "k", Size: int64(buf.Len()), Compressed: true}}}},
 		Objects:  objects,
 	})
 	for b.Loop() {
@@ -1007,38 +1007,103 @@ func TestCompactSearchAcrossScanChunks(t *testing.T) {
 	}
 }
 
-func TestArchivedSummaryResumesAtMatchLimit(t *testing.T) {
+func TestArchivedSummaryIgnoresMatchLimitAndReportsStats(t *testing.T) {
 	f := newFixture(t, Config{ScanChunkBytes: 300})
 	req := SearchRequest{
 		Scope: strata.ScopeArchived, Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}},
 		Text: "ERROR", MaxMatches: 7, SummaryOnly: true, CompactPage: true,
 	}
-	var line int64
-	for page := 1; page <= 8; page++ {
-		result, err := f.router.Search(t.Context(), req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var count int
-		for _, file := range result.Files {
-			s := file.Summary
-			if len(file.Matches) != 0 || s == nil || s.Count == 0 ||
-				s.FirstLine != line+1 || s.LastLine != line+int64(s.Count) {
-				t.Fatalf("summary after line %d: %+v, matches=%v", line, s, file.Matches)
-			}
-			line = s.LastLine
-			count += s.Count
-		}
-		if count != min(7, 50-(page-1)*7) {
-			t.Fatalf("page %d count=%d", page, count)
-		}
-		req.Cursor = result.NextCursor
-		if (req.Cursor == "") != (page == 8) {
-			t.Fatalf("page %d unexpected cursor %q", page, req.Cursor)
+	result, err := f.router.Search(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NextCursor != "" || result.StopReason != PageStopComplete {
+		t.Fatalf("expected 1-page completion, got cursor=%q reason=%q", result.NextCursor, result.StopReason)
+	}
+	var total int
+	for _, file := range result.Files {
+		if file.Summary != nil {
+			total += file.Summary.Count
 		}
 	}
-	files, bytes := f.router.ScanStats()
-	if files != 8 || bytes <= 0 {
-		t.Fatalf("scan counters: files=%d bytes=%d", files, bytes)
+	if total != 50 {
+		t.Fatalf("expected 50 total matches in 1 page, got %d (%+v)", total, result.Files)
+	}
+	if result.Stats.ScannedFiles != 1 || result.Stats.MatchedFiles != 3 || result.Stats.ReturnedMatches != 50 || result.Stats.StopReason != string(PageStopComplete) {
+		t.Fatalf("unexpected stats: %+v", result.Stats)
+	}
+}
+
+func TestSearchFieldsAndRouterAggregate(t *testing.T) {
+	dir := t.TempDir()
+	localBody := strings.Join([]string{
+		`{"ts":"2026-12-24T10:01:00Z","url":"/api/order","errno":500,"method":"POST","secret":"drop"}`,
+		`{"ts":"2026-12-24T10:02:00Z","url":"/api/order","errno":500,"method":"POST","secret":"drop"}`,
+		`{"ts":"2026-12-24T10:06:00Z","url":"/api/pay","errno":429,"method":"GET","secret":"drop"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "live.log"), []byte(localBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	archivedBody := strings.Join([]string{
+		`{"ts":"2026-12-24T09:01:00Z","url":"/api/order","errno":500,"method":"POST"}`,
+		`{"ts":"2026-12-24T09:02:00Z","url":"/api/user","errno":404,"method":"GET"}`,
+	}, "\n") + "\n"
+	arch := &memArchives{files: []*strata.File{
+		{
+			ID: 1, MachineID: "m1", SourceName: "logs", Name: "arch.log",
+			Fingerprint: "fp-arch",
+			Metadata:    strata.FileMetadata{Size: int64(len(archivedBody)), BirthTime: 100},
+			Object:      strata.ArchivedObject{Key: "k-arch", Size: int64(len(archivedBody))},
+		},
+	}}
+	objs := &memObjects{data: map[string][]byte{"k-arch": []byte(archivedBody)}}
+	local := NewLocal("m1", dirStore{"logs": dir})
+	router := NewRouter(Config{Mode: strata.ModeHybrid}, Deps{
+		Archives: arch,
+		Objects:  objs,
+		Nodes:    NewLocalNodes(local),
+	})
+
+	// 1. Search with Fields projection.
+	searchRes, err := router.Search(t.Context(), SearchRequest{
+		Scope:  strata.ScopeLocal,
+		Filter: strata.Filter{SourceName: "logs"},
+		Text:   "500",
+		Fields: []string{"url", "errno"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(searchRes.Files) != 1 || len(searchRes.Files[0].Matches) != 2 {
+		t.Fatalf("unexpected searchRes: %+v", searchRes)
+	}
+	m := searchRes.Files[0].Matches[0]
+	if m.Text != "" || m.Fields["url"] != "/api/order" || m.Fields["errno"] != float64(500) {
+		t.Fatalf("expected projected fields without raw text, got %+v", m)
+	}
+	if _, leaked := m.Fields["secret"]; leaked {
+		t.Fatalf("unselected field leaked: %+v", m.Fields)
+	}
+
+	// 2. Aggregate across local + archived with group_by and time_bucket.
+	aggRes, err := router.Aggregate(t.Context(), AggregateRequest{
+		Scope:  strata.ScopeAll,
+		Filter: strata.Filter{SourceName: "logs", TimeRange: strata.TimeRange{Start: 1}},
+		Spec: strata.AggregateSpec{
+			GroupBy:    []string{"url", "errno"},
+			TimeBucket: "1h",
+			TimeField:  "ts",
+			TopN:       10,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aggRes.TotalMatched != 5 || aggRes.Stats.ScannedFiles != 2 || aggRes.Stats.MatchedFiles != 2 {
+		t.Fatalf("unexpected aggregate stats/total: %+v", aggRes)
+	}
+	if len(aggRes.Buckets) != 4 || aggRes.Buckets[0].Count != 2 || aggRes.Buckets[0].Key["url"] != "/api/order" {
+		t.Fatalf("unexpected aggregate buckets: %+v", aggRes.Buckets)
 	}
 }

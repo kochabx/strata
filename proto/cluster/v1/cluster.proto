@@ -17,6 +17,8 @@ service AgentService {
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
   // Scan searches one bounded slice of one live file; resume from `next`.
   rpc Scan(ScanRequest) returns (ScanResponse);
+  // Aggregate runs a node-level Map+Combine aggregation over matching live files.
+  rpc Aggregate(AggregateRequest) returns (AggregateResponse);
   // Read returns a line range or the tail of one live file.
   rpc Read(ReadRequest) returns (ReadResponse);
   // Follow streams lines appended to a live file (tail -f). Reserved for a
@@ -34,15 +36,11 @@ message FileInfo {
   // Creation time in Unix seconds (mtime when the filesystem has none).
   int64 birth_time = 5;
   string fingerprint = 6;
-  reserved 7;
-  reserved "snapshot";
 }
 
 // RedactRule is a redaction rule decided by the server and applied on the
 // agent, so clear text never leaves the agent.
 message RedactRule {
-  reserved 2;
-  reserved "stage";
   string name = 1;
   // RE2 pattern.
   string pattern = 3;
@@ -72,13 +70,14 @@ message TextLine {
   bool truncated = 3;
 }
 
-// Match is a matching line with its context lines.
+// Match is a matching line with its context lines or projected fields.
 message Match {
   int64 line = 1;
   string text = 2;
   bool truncated = 3;
   repeated TextLine before = 4;
   repeated TextLine after = 5;
+  bytes fields_json = 6;
 }
 
 message ListFilesRequest {
@@ -92,15 +91,11 @@ message ListFilesRequest {
   bytes after = 6;
   uint32 page_size = 7;
   bool include_fingerprint = 8;
-  reserved 9, 10;
-  reserved "snapshot", "track_snapshot";
 }
 
 message ListFilesResponse {
   repeated FileInfo files = 1;
   bytes next = 2;
-  reserved 3;
-  reserved "source_snapshots";
 }
 
 message ScanRequest {
@@ -120,6 +115,7 @@ message ScanRequest {
   bool summary_only = 12;
   int64 skip_through_line = 13;
   string file_identity = 14;
+  repeated string fields = 15;
 }
 
 message ScanResponse {
@@ -173,4 +169,51 @@ message InfoResponse {
   string instance_id = 2;
   repeated string sources = 3;
   string version = 4;
+}
+
+message AggregateRequest {
+  string source = 1;
+  string name = 2;
+  string contains = 3;
+  int64 start_unix = 4;
+  int64 end_unix = 5;
+  string text = 6;
+  string regex = 7;
+  repeated RedactRule redact = 8;
+  repeated string group_by = 9;
+  string extract_regex = 10;
+  string time_bucket = 11;
+  string time_field = 12;
+  int32 max_groups = 13;
+  bool include_sample = 14;
+  bool include_fingerprints = 15;
+  int64 max_bytes = 16;
+  int64 timeout_ms = 17;
+  string after = 18;
+}
+
+message AggregateBucket {
+  repeated string values = 1;
+  int64 count = 2;
+  int32 files = 3;
+  string sample = 4;
+}
+
+message AggregateIdentity {
+  string source = 1;
+  string name = 2;
+  string fingerprint = 3;
+}
+
+message AggregateResponse {
+  repeated string keys = 1;
+  repeated AggregateBucket buckets = 2;
+  int64 total_matched = 3;
+  int64 other_count = 4;
+  bool groups_truncated = 5;
+  int32 scanned_files = 6;
+  int32 matched_files = 7;
+  int64 scanned_bytes = 8;
+  repeated AggregateIdentity fingerprints = 9;
+  string next = 10;
 }

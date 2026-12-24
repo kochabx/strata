@@ -76,7 +76,6 @@ func (pusher *Pusher) Push(
 		Key:        procFile.ObjectKey,
 		Size:       size,
 		Compressed: procFile.Compressed,
-		Seekable:   procFile.Compressed,
 	}
 
 	metadata := strata.ObjectMetadata{

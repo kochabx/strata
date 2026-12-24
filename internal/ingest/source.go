@@ -62,11 +62,6 @@ func (s *Planner) Plan(file *strata.SourceFile) (strata.ArchivePlan, error) {
 	}, nil
 }
 
-func (s *Planner) shouldUpload(file *strata.SourceFile) bool {
-	plan, err := s.Plan(file)
-	return err == nil && plan.Upload
-}
-
 func (s *Planner) shouldReclaimExcluded(file *strata.SourceFile) bool {
 	plan, err := s.Plan(file)
 	if err != nil || plan.Upload || plan.ExcludedRetention <= 0 {

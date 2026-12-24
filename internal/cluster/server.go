@@ -28,6 +28,7 @@ type Local interface {
 	Files(context.Context, strata.LocalFilesRequest) (strata.LocalFileListing, error)
 	Scan(context.Context, strata.LocalScanRequest) (strata.ScanResult, error)
 	Read(context.Context, strata.LocalReadRequest) (strata.ReadResult, error)
+	Aggregate(context.Context, strata.NodeAggregateRequest) (strata.NodeAggregateResult, error)
 }
 
 // ServerConfig configures the agent's internal gRPC listener, isolated from
@@ -183,8 +184,9 @@ func (s agentService) Info(context.Context, *pb.InfoRequest) (*pb.InfoResponse, 
 }
 
 const (
-	fileListWarningTrailer = "strata-file-list-warning"
-	fileListPageSize       = 512
+	aggregateWarningTrailer = "strata-aggregate-warning-bin"
+	fileListWarningTrailer  = "strata-file-list-warning"
+	fileListPageSize        = 512
 )
 
 func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (*pb.ListFilesResponse, error) {
@@ -246,6 +248,21 @@ func (s agentService) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadRe
 		return nil, toFault(err)
 	}
 	return &pb.ReadResponse{File: fileToPB(result.File), Lines: linesToPB(result.Lines)}, nil
+}
+
+func (s agentService) Aggregate(ctx context.Context, req *pb.AggregateRequest) (*pb.AggregateResponse, error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer s.release()
+	result, err := s.local.Aggregate(ctx, aggregateRequestFromPB(req))
+	if err != nil {
+		return nil, toFault(err)
+	}
+	if len(result.Warnings) > 0 {
+		_ = grpc.SetTrailer(ctx, metadata.Pairs(aggregateWarningTrailer, result.Warnings[0].Error))
+	}
+	return aggregateResponseToPB(result), nil
 }
 
 // toFault maps domain errors to faults, which kit's interceptor turns into

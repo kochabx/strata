@@ -137,6 +137,11 @@ func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
 	s.activeMu.Lock()
+	if req.Mode == strata.ArchiveModeScheduled && s.diskPressureWaiting.Load() > 0 {
+		s.activeMu.Unlock()
+		cancelRun()
+		return nil, context.Canceled
+	}
 	s.activeMode = req.Mode
 	s.activeCancel = cancelRun
 	s.activeMu.Unlock()

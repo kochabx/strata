@@ -92,6 +92,31 @@ func closeFiles(files []*os.File) {
 	}
 }
 
+func (l *hotLeases) evictOldestLocked() []*os.File {
+	var oldestIdle, oldestAny *hotLeaseEntry
+	for _, candidate := range l.entries {
+		if candidate.refs == 0 && (oldestIdle == nil || candidate.lastUsed.Before(oldestIdle.lastUsed)) {
+			oldestIdle = candidate
+		}
+		if oldestAny == nil || candidate.lastUsed.Before(oldestAny.lastUsed) {
+			oldestAny = candidate
+		}
+	}
+	oldest := oldestIdle
+	if oldest == nil {
+		oldest = oldestAny
+	}
+	if oldest == nil {
+		return nil
+	}
+	delete(l.entries, oldest.key)
+	oldest.evicted = true
+	if oldest.refs == 0 {
+		return []*os.File{oldest.file}
+	}
+	return nil
+}
+
 // retain registers file under fullIdentity with an initial caller ref.
 // If an entry for the same key is already leased, retain refreshes it and
 // returns nil so the caller closes its own descriptor.
@@ -116,19 +141,7 @@ func (l *hotLeases) retain(source, name, fullIdentity string, file *os.File, ino
 		return nil
 	}
 	if l.maxOpen > 0 && len(l.entries) >= l.maxOpen {
-		var oldest *hotLeaseEntry
-		for _, candidate := range l.entries {
-			if oldest == nil || candidate.lastUsed.Before(oldest.lastUsed) {
-				oldest = candidate
-			}
-		}
-		if oldest != nil {
-			delete(l.entries, oldest.key)
-			oldest.evicted = true
-			if oldest.refs == 0 {
-				toClose = append(toClose, oldest.file)
-			}
-		}
+		toClose = append(toClose, l.evictOldestLocked()...)
 	}
 	entry := &hotLeaseEntry{
 		key:      key,
@@ -150,15 +163,31 @@ func (l *hotLeases) touch(entry *hotLeaseEntry) {
 		return
 	}
 	l.mu.Lock()
-	if l.closed || entry.evicted {
+	if l.closed {
 		l.mu.Unlock()
 		return
 	}
 	now := l.now()
+	var toClose []*os.File
+	if entry.evicted {
+		if existing, ok := l.entries[entry.key]; ok {
+			existing.expires = now.Add(l.ttl)
+			existing.lastUsed = now
+			l.resetTimerLocked(now)
+			l.mu.Unlock()
+			return
+		}
+		if l.maxOpen > 0 && len(l.entries) >= l.maxOpen {
+			toClose = l.evictOldestLocked()
+		}
+		entry.evicted = false
+		l.entries[entry.key] = entry
+	}
 	entry.expires = now.Add(l.ttl)
 	entry.lastUsed = now
 	l.resetTimerLocked(now)
 	l.mu.Unlock()
+	closeFiles(toClose)
 }
 
 func (l *hotLeases) borrow(ctx context.Context, source, name, fullIdentity string, limiter *ByteLimiter) (*HotFile, bool) {

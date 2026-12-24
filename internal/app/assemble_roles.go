@@ -56,9 +56,9 @@ func finishWorkerApplication(mode strata.Mode, archive config.Archive, sources [
 			cleanup()
 			return nil, nil, scheduleErr
 		}
-		application, err = newArchiveWorkerApplication(archive, deps.backend.db, metrics, deps.service, tasks, deps.agent, http)
+		application, err = newArchiveWorkerApplication(archive, deps.backend.db, metrics, deps.localClose, deps.service, tasks, deps.agent, http)
 	} else {
-		application, err = newOnlineWorkerApplication(metrics, deps.agent, http)
+		application, err = newOnlineWorkerApplication(metrics, deps.localClose, deps.agent, http)
 	}
 	if err != nil {
 		cleanup()
@@ -69,10 +69,11 @@ func finishWorkerApplication(mode strata.Mode, archive config.Archive, sources [
 
 // agentDependencies are shared by the standalone and dedicated ingest roles.
 type agentDependencies struct {
-	backend archiveBackend
-	service *ingest.Service
-	local   *query.Local
-	agent   *clusterAgent
+	backend    archiveBackend
+	service    *ingest.Service
+	local      *query.Local
+	localClose *localCloser
+	agent      *clusterAgent
 }
 
 func assembleAgent(ctx context.Context, mode strata.Mode, db config.Database, storage config.Storage, archive config.Archive, sources []config.Source, clusterCfg config.Cluster, limit hotReadLimit) (agentDependencies, func(), error) {
@@ -92,14 +93,15 @@ func assembleAgent(ctx context.Context, mode strata.Mode, db config.Database, st
 		nodes = backend.repository
 	}
 	local, closeLocal := provideLocal(mode, id, sources, limit)
+	lc := &localCloser{close: closeLocal}
 	agent, err := provideClusterAgent(mode, clusterCfg, id, local, sources, nodes)
 	if err != nil {
-		closeLocal()
+		_ = lc.Stop(context.Background())
 		cleanup()
 		return agentDependencies{}, nil, err
 	}
-	return agentDependencies{backend: backend, service: service, local: local, agent: agent}, func() {
-		closeLocal()
+	return agentDependencies{backend: backend, service: service, local: local, localClose: lc, agent: agent}, func() {
+		_ = lc.Stop(context.Background())
 		cleanup()
 	}, nil
 }
@@ -134,9 +136,9 @@ func initializeServer(ctx context.Context, path string) (*app.Application, func(
 	http := api.NewHTTPServer(provideServerHTTPConfig(cfg, backend.db, metrics, q), provideFileHandler(q.router))
 	var application *app.Application
 	if cfg.Mode.HasArchive() {
-		application, err = newServerApplication(backend.db, q, metrics, http)
+		application, err = newServerApplication(cfg.Server.HTTP.QueryTimeout, backend.db, q, metrics, http)
 	} else {
-		application, err = newOnlineServerApplication(metrics, q, http)
+		application, err = newOnlineServerApplication(cfg.Server.HTTP.QueryTimeout, metrics, q, http)
 	}
 	if err != nil {
 		cleanup()

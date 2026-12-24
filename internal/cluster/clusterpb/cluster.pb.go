@@ -328,7 +328,7 @@ func (x *TextLine) GetTruncated() bool {
 	return false
 }
 
-// Match is a matching line with its context lines.
+// Match is a matching line with its context lines or projected fields.
 type Match struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Line          int64                  `protobuf:"varint,1,opt,name=line,proto3" json:"line,omitempty"`
@@ -336,6 +336,7 @@ type Match struct {
 	Truncated     bool                   `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
 	Before        []*TextLine            `protobuf:"bytes,4,rep,name=before,proto3" json:"before,omitempty"`
 	After         []*TextLine            `protobuf:"bytes,5,rep,name=after,proto3" json:"after,omitempty"`
+	FieldsJson    []byte                 `protobuf:"bytes,6,opt,name=fields_json,json=fieldsJson,proto3" json:"fields_json,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -401,6 +402,13 @@ func (x *Match) GetBefore() []*TextLine {
 func (x *Match) GetAfter() []*TextLine {
 	if x != nil {
 		return x.After
+	}
+	return nil
+}
+
+func (x *Match) GetFieldsJson() []byte {
+	if x != nil {
+		return x.FieldsJson
 	}
 	return nil
 }
@@ -577,6 +585,7 @@ type ScanRequest struct {
 	SummaryOnly     bool          `protobuf:"varint,12,opt,name=summary_only,json=summaryOnly,proto3" json:"summary_only,omitempty"`
 	SkipThroughLine int64         `protobuf:"varint,13,opt,name=skip_through_line,json=skipThroughLine,proto3" json:"skip_through_line,omitempty"`
 	FileIdentity    string        `protobuf:"bytes,14,opt,name=file_identity,json=fileIdentity,proto3" json:"file_identity,omitempty"`
+	Fields          []string      `protobuf:"bytes,15,rep,name=fields,proto3" json:"fields,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -707,6 +716,13 @@ func (x *ScanRequest) GetFileIdentity() string {
 		return x.FileIdentity
 	}
 	return ""
+}
+
+func (x *ScanRequest) GetFields() []string {
+	if x != nil {
+		return x.Fields
+	}
+	return nil
 }
 
 type ScanResponse struct {
@@ -1216,12 +1232,436 @@ func (x *InfoResponse) GetVersion() string {
 	return ""
 }
 
+type AggregateRequest struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Source              string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
+	Name                string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Contains            string                 `protobuf:"bytes,3,opt,name=contains,proto3" json:"contains,omitempty"`
+	StartUnix           int64                  `protobuf:"varint,4,opt,name=start_unix,json=startUnix,proto3" json:"start_unix,omitempty"`
+	EndUnix             int64                  `protobuf:"varint,5,opt,name=end_unix,json=endUnix,proto3" json:"end_unix,omitempty"`
+	Text                string                 `protobuf:"bytes,6,opt,name=text,proto3" json:"text,omitempty"`
+	Regex               string                 `protobuf:"bytes,7,opt,name=regex,proto3" json:"regex,omitempty"`
+	Redact              []*RedactRule          `protobuf:"bytes,8,rep,name=redact,proto3" json:"redact,omitempty"`
+	GroupBy             []string               `protobuf:"bytes,9,rep,name=group_by,json=groupBy,proto3" json:"group_by,omitempty"`
+	ExtractRegex        string                 `protobuf:"bytes,10,opt,name=extract_regex,json=extractRegex,proto3" json:"extract_regex,omitempty"`
+	TimeBucket          string                 `protobuf:"bytes,11,opt,name=time_bucket,json=timeBucket,proto3" json:"time_bucket,omitempty"`
+	TimeField           string                 `protobuf:"bytes,12,opt,name=time_field,json=timeField,proto3" json:"time_field,omitempty"`
+	MaxGroups           int32                  `protobuf:"varint,13,opt,name=max_groups,json=maxGroups,proto3" json:"max_groups,omitempty"`
+	IncludeSample       bool                   `protobuf:"varint,14,opt,name=include_sample,json=includeSample,proto3" json:"include_sample,omitempty"`
+	IncludeFingerprints bool                   `protobuf:"varint,15,opt,name=include_fingerprints,json=includeFingerprints,proto3" json:"include_fingerprints,omitempty"`
+	MaxBytes            int64                  `protobuf:"varint,16,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
+	TimeoutMs           int64                  `protobuf:"varint,17,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
+	After               string                 `protobuf:"bytes,18,opt,name=after,proto3" json:"after,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *AggregateRequest) Reset() {
+	*x = AggregateRequest{}
+	mi := &file_cluster_v1_cluster_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AggregateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AggregateRequest) ProtoMessage() {}
+
+func (x *AggregateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cluster_v1_cluster_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AggregateRequest.ProtoReflect.Descriptor instead.
+func (*AggregateRequest) Descriptor() ([]byte, []int) {
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *AggregateRequest) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetContains() string {
+	if x != nil {
+		return x.Contains
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetStartUnix() int64 {
+	if x != nil {
+		return x.StartUnix
+	}
+	return 0
+}
+
+func (x *AggregateRequest) GetEndUnix() int64 {
+	if x != nil {
+		return x.EndUnix
+	}
+	return 0
+}
+
+func (x *AggregateRequest) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetRegex() string {
+	if x != nil {
+		return x.Regex
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetRedact() []*RedactRule {
+	if x != nil {
+		return x.Redact
+	}
+	return nil
+}
+
+func (x *AggregateRequest) GetGroupBy() []string {
+	if x != nil {
+		return x.GroupBy
+	}
+	return nil
+}
+
+func (x *AggregateRequest) GetExtractRegex() string {
+	if x != nil {
+		return x.ExtractRegex
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetTimeBucket() string {
+	if x != nil {
+		return x.TimeBucket
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetTimeField() string {
+	if x != nil {
+		return x.TimeField
+	}
+	return ""
+}
+
+func (x *AggregateRequest) GetMaxGroups() int32 {
+	if x != nil {
+		return x.MaxGroups
+	}
+	return 0
+}
+
+func (x *AggregateRequest) GetIncludeSample() bool {
+	if x != nil {
+		return x.IncludeSample
+	}
+	return false
+}
+
+func (x *AggregateRequest) GetIncludeFingerprints() bool {
+	if x != nil {
+		return x.IncludeFingerprints
+	}
+	return false
+}
+
+func (x *AggregateRequest) GetMaxBytes() int64 {
+	if x != nil {
+		return x.MaxBytes
+	}
+	return 0
+}
+
+func (x *AggregateRequest) GetTimeoutMs() int64 {
+	if x != nil {
+		return x.TimeoutMs
+	}
+	return 0
+}
+
+func (x *AggregateRequest) GetAfter() string {
+	if x != nil {
+		return x.After
+	}
+	return ""
+}
+
+type AggregateBucket struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Values        []string               `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
+	Count         int64                  `protobuf:"varint,2,opt,name=count,proto3" json:"count,omitempty"`
+	Files         int32                  `protobuf:"varint,3,opt,name=files,proto3" json:"files,omitempty"`
+	Sample        string                 `protobuf:"bytes,4,opt,name=sample,proto3" json:"sample,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AggregateBucket) Reset() {
+	*x = AggregateBucket{}
+	mi := &file_cluster_v1_cluster_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AggregateBucket) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AggregateBucket) ProtoMessage() {}
+
+func (x *AggregateBucket) ProtoReflect() protoreflect.Message {
+	mi := &file_cluster_v1_cluster_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AggregateBucket.ProtoReflect.Descriptor instead.
+func (*AggregateBucket) Descriptor() ([]byte, []int) {
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *AggregateBucket) GetValues() []string {
+	if x != nil {
+		return x.Values
+	}
+	return nil
+}
+
+func (x *AggregateBucket) GetCount() int64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+func (x *AggregateBucket) GetFiles() int32 {
+	if x != nil {
+		return x.Files
+	}
+	return 0
+}
+
+func (x *AggregateBucket) GetSample() string {
+	if x != nil {
+		return x.Sample
+	}
+	return ""
+}
+
+type AggregateIdentity struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Source        string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Fingerprint   string                 `protobuf:"bytes,3,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AggregateIdentity) Reset() {
+	*x = AggregateIdentity{}
+	mi := &file_cluster_v1_cluster_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AggregateIdentity) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AggregateIdentity) ProtoMessage() {}
+
+func (x *AggregateIdentity) ProtoReflect() protoreflect.Message {
+	mi := &file_cluster_v1_cluster_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AggregateIdentity.ProtoReflect.Descriptor instead.
+func (*AggregateIdentity) Descriptor() ([]byte, []int) {
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *AggregateIdentity) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+func (x *AggregateIdentity) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *AggregateIdentity) GetFingerprint() string {
+	if x != nil {
+		return x.Fingerprint
+	}
+	return ""
+}
+
+type AggregateResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Keys            []string               `protobuf:"bytes,1,rep,name=keys,proto3" json:"keys,omitempty"`
+	Buckets         []*AggregateBucket     `protobuf:"bytes,2,rep,name=buckets,proto3" json:"buckets,omitempty"`
+	TotalMatched    int64                  `protobuf:"varint,3,opt,name=total_matched,json=totalMatched,proto3" json:"total_matched,omitempty"`
+	OtherCount      int64                  `protobuf:"varint,4,opt,name=other_count,json=otherCount,proto3" json:"other_count,omitempty"`
+	GroupsTruncated bool                   `protobuf:"varint,5,opt,name=groups_truncated,json=groupsTruncated,proto3" json:"groups_truncated,omitempty"`
+	ScannedFiles    int32                  `protobuf:"varint,6,opt,name=scanned_files,json=scannedFiles,proto3" json:"scanned_files,omitempty"`
+	MatchedFiles    int32                  `protobuf:"varint,7,opt,name=matched_files,json=matchedFiles,proto3" json:"matched_files,omitempty"`
+	ScannedBytes    int64                  `protobuf:"varint,8,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
+	Fingerprints    []*AggregateIdentity   `protobuf:"bytes,9,rep,name=fingerprints,proto3" json:"fingerprints,omitempty"`
+	Next            string                 `protobuf:"bytes,10,opt,name=next,proto3" json:"next,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *AggregateResponse) Reset() {
+	*x = AggregateResponse{}
+	mi := &file_cluster_v1_cluster_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AggregateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AggregateResponse) ProtoMessage() {}
+
+func (x *AggregateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cluster_v1_cluster_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AggregateResponse.ProtoReflect.Descriptor instead.
+func (*AggregateResponse) Descriptor() ([]byte, []int) {
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *AggregateResponse) GetKeys() []string {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+func (x *AggregateResponse) GetBuckets() []*AggregateBucket {
+	if x != nil {
+		return x.Buckets
+	}
+	return nil
+}
+
+func (x *AggregateResponse) GetTotalMatched() int64 {
+	if x != nil {
+		return x.TotalMatched
+	}
+	return 0
+}
+
+func (x *AggregateResponse) GetOtherCount() int64 {
+	if x != nil {
+		return x.OtherCount
+	}
+	return 0
+}
+
+func (x *AggregateResponse) GetGroupsTruncated() bool {
+	if x != nil {
+		return x.GroupsTruncated
+	}
+	return false
+}
+
+func (x *AggregateResponse) GetScannedFiles() int32 {
+	if x != nil {
+		return x.ScannedFiles
+	}
+	return 0
+}
+
+func (x *AggregateResponse) GetMatchedFiles() int32 {
+	if x != nil {
+		return x.MatchedFiles
+	}
+	return 0
+}
+
+func (x *AggregateResponse) GetScannedBytes() int64 {
+	if x != nil {
+		return x.ScannedBytes
+	}
+	return 0
+}
+
+func (x *AggregateResponse) GetFingerprints() []*AggregateIdentity {
+	if x != nil {
+		return x.Fingerprints
+	}
+	return nil
+}
+
+func (x *AggregateResponse) GetNext() string {
+	if x != nil {
+		return x.Next
+	}
+	return ""
+}
+
 var File_cluster_v1_cluster_proto protoreflect.FileDescriptor
 
 const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\n" +
 	"\x18cluster/v1/cluster.proto\x12\n" +
-	"cluster.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xd8\x01\n" +
+	"cluster.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc8\x01\n" +
 	"\bFileInfo\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1230,7 +1670,7 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"modifyTime\x12\x1d\n" +
 	"\n" +
 	"birth_time\x18\x05 \x01(\x03R\tbirthTime\x12 \n" +
-	"\vfingerprint\x18\x06 \x01(\tR\vfingerprintJ\x04\b\a\x10\bR\bsnapshot\"\xe5\x01\n" +
+	"\vfingerprint\x18\x06 \x01(\tR\vfingerprint\"\xd8\x01\n" +
 	"\n" +
 	"RedactRule\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
@@ -1243,20 +1683,22 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"keepSuffix\x12\x1e\n" +
 	"\n" +
 	"searchable\x18\b \x01(\bR\n" +
-	"searchableJ\x04\b\x02\x10\x03R\x05stage\":\n" +
+	"searchable\":\n" +
 	"\fScanPosition\x12\x16\n" +
 	"\x06offset\x18\x01 \x01(\x03R\x06offset\x12\x12\n" +
 	"\x04line\x18\x02 \x01(\x03R\x04line\"P\n" +
 	"\bTextLine\x12\x12\n" +
 	"\x04line\x18\x01 \x01(\x03R\x04line\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x1c\n" +
-	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"\xa7\x01\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"\xc8\x01\n" +
 	"\x05Match\x12\x12\n" +
 	"\x04line\x18\x01 \x01(\x03R\x04line\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x1c\n" +
 	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x12,\n" +
 	"\x06before\x18\x04 \x03(\v2\x14.cluster.v1.TextLineR\x06before\x12*\n" +
-	"\x05after\x18\x05 \x03(\v2\x14.cluster.v1.TextLineR\x05after\"\x9e\x02\n" +
+	"\x05after\x18\x05 \x03(\v2\x14.cluster.v1.TextLineR\x05after\x12\x1f\n" +
+	"\vfields_json\x18\x06 \x01(\fR\n" +
+	"fieldsJson\"\xf8\x01\n" +
 	"\x10ListFilesRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1266,12 +1708,10 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\bend_unix\x18\x05 \x01(\x03R\aendUnix\x12\x14\n" +
 	"\x05after\x18\x06 \x01(\fR\x05after\x12\x1b\n" +
 	"\tpage_size\x18\a \x01(\rR\bpageSize\x12/\n" +
-	"\x13include_fingerprint\x18\b \x01(\bR\x12includeFingerprintJ\x04\b\t\x10\n" +
-	"J\x04\b\n" +
-	"\x10\vR\bsnapshotR\x0etrack_snapshot\"k\n" +
+	"\x13include_fingerprint\x18\b \x01(\bR\x12includeFingerprint\"S\n" +
 	"\x11ListFilesResponse\x12*\n" +
 	"\x05files\x18\x01 \x03(\v2\x14.cluster.v1.FileInfoR\x05files\x12\x12\n" +
-	"\x04next\x18\x02 \x01(\fR\x04nextJ\x04\b\x03\x10\x04R\x10source_snapshots\"\xd8\x03\n" +
+	"\x04next\x18\x02 \x01(\fR\x04next\"\xf0\x03\n" +
 	"\vScanRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1290,7 +1730,8 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\x06redact\x18\v \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\x12!\n" +
 	"\fsummary_only\x18\f \x01(\bR\vsummaryOnly\x12*\n" +
 	"\x11skip_through_line\x18\r \x01(\x03R\x0fskipThroughLine\x12#\n" +
-	"\rfile_identity\x18\x0e \x01(\tR\ffileIdentity\"\xf4\x01\n" +
+	"\rfile_identity\x18\x0e \x01(\tR\ffileIdentity\x12\x16\n" +
+	"\x06fields\x18\x0f \x03(\tR\x06fields\"\xf4\x01\n" +
 	"\fScanResponse\x12%\n" +
 	"\x04hits\x18\x01 \x03(\v2\x11.cluster.v1.MatchR\x04hits\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04more\x12,\n" +
@@ -1328,11 +1769,59 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
 	"instanceId\x12\x18\n" +
 	"\asources\x18\x03 \x03(\tR\asources\x12\x18\n" +
-	"\aversion\x18\x04 \x01(\tR\aversion2\xc9\x02\n" +
+	"\aversion\x18\x04 \x01(\tR\aversion\"\xb9\x04\n" +
+	"\x10AggregateRequest\x12\x16\n" +
+	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
+	"\bcontains\x18\x03 \x01(\tR\bcontains\x12\x1d\n" +
+	"\n" +
+	"start_unix\x18\x04 \x01(\x03R\tstartUnix\x12\x19\n" +
+	"\bend_unix\x18\x05 \x01(\x03R\aendUnix\x12\x12\n" +
+	"\x04text\x18\x06 \x01(\tR\x04text\x12\x14\n" +
+	"\x05regex\x18\a \x01(\tR\x05regex\x12.\n" +
+	"\x06redact\x18\b \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\x12\x19\n" +
+	"\bgroup_by\x18\t \x03(\tR\agroupBy\x12#\n" +
+	"\rextract_regex\x18\n" +
+	" \x01(\tR\fextractRegex\x12\x1f\n" +
+	"\vtime_bucket\x18\v \x01(\tR\n" +
+	"timeBucket\x12\x1d\n" +
+	"\n" +
+	"time_field\x18\f \x01(\tR\ttimeField\x12\x1d\n" +
+	"\n" +
+	"max_groups\x18\r \x01(\x05R\tmaxGroups\x12%\n" +
+	"\x0einclude_sample\x18\x0e \x01(\bR\rincludeSample\x121\n" +
+	"\x14include_fingerprints\x18\x0f \x01(\bR\x13includeFingerprints\x12\x1b\n" +
+	"\tmax_bytes\x18\x10 \x01(\x03R\bmaxBytes\x12\x1d\n" +
+	"\n" +
+	"timeout_ms\x18\x11 \x01(\x03R\ttimeoutMs\x12\x14\n" +
+	"\x05after\x18\x12 \x01(\tR\x05after\"m\n" +
+	"\x0fAggregateBucket\x12\x16\n" +
+	"\x06values\x18\x01 \x03(\tR\x06values\x12\x14\n" +
+	"\x05count\x18\x02 \x01(\x03R\x05count\x12\x14\n" +
+	"\x05files\x18\x03 \x01(\x05R\x05files\x12\x16\n" +
+	"\x06sample\x18\x04 \x01(\tR\x06sample\"a\n" +
+	"\x11AggregateIdentity\x12\x16\n" +
+	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
+	"\vfingerprint\x18\x03 \x01(\tR\vfingerprint\"\x95\x03\n" +
+	"\x11AggregateResponse\x12\x12\n" +
+	"\x04keys\x18\x01 \x03(\tR\x04keys\x125\n" +
+	"\abuckets\x18\x02 \x03(\v2\x1b.cluster.v1.AggregateBucketR\abuckets\x12#\n" +
+	"\rtotal_matched\x18\x03 \x01(\x03R\ftotalMatched\x12\x1f\n" +
+	"\vother_count\x18\x04 \x01(\x03R\n" +
+	"otherCount\x12)\n" +
+	"\x10groups_truncated\x18\x05 \x01(\bR\x0fgroupsTruncated\x12#\n" +
+	"\rscanned_files\x18\x06 \x01(\x05R\fscannedFiles\x12#\n" +
+	"\rmatched_files\x18\a \x01(\x05R\fmatchedFiles\x12#\n" +
+	"\rscanned_bytes\x18\b \x01(\x03R\fscannedBytes\x12A\n" +
+	"\ffingerprints\x18\t \x03(\v2\x1d.cluster.v1.AggregateIdentityR\ffingerprints\x12\x12\n" +
+	"\x04next\x18\n" +
+	" \x01(\tR\x04next2\x93\x03\n" +
 	"\fAgentService\x129\n" +
 	"\x04Info\x12\x17.cluster.v1.InfoRequest\x1a\x18.cluster.v1.InfoResponse\x12H\n" +
 	"\tListFiles\x12\x1c.cluster.v1.ListFilesRequest\x1a\x1d.cluster.v1.ListFilesResponse\x129\n" +
-	"\x04Scan\x12\x17.cluster.v1.ScanRequest\x1a\x18.cluster.v1.ScanResponse\x129\n" +
+	"\x04Scan\x12\x17.cluster.v1.ScanRequest\x1a\x18.cluster.v1.ScanResponse\x12H\n" +
+	"\tAggregate\x12\x1c.cluster.v1.AggregateRequest\x1a\x1d.cluster.v1.AggregateResponse\x129\n" +
 	"\x04Read\x12\x17.cluster.v1.ReadRequest\x1a\x18.cluster.v1.ReadResponse\x12>\n" +
 	"\x06Follow\x12\x19.cluster.v1.FollowRequest\x1a\x17.cluster.v1.FollowChunk0\x01B6Z4github.com/kochabx/strata/internal/cluster/clusterpbb\x06proto3"
 
@@ -1348,7 +1837,7 @@ func file_cluster_v1_cluster_proto_rawDescGZIP() []byte {
 	return file_cluster_v1_cluster_proto_rawDescData
 }
 
-var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_cluster_v1_cluster_proto_goTypes = []any{
 	(*FileInfo)(nil),              // 0: cluster.v1.FileInfo
 	(*RedactRule)(nil),            // 1: cluster.v1.RedactRule
@@ -1366,10 +1855,14 @@ var file_cluster_v1_cluster_proto_goTypes = []any{
 	(*FollowChunk)(nil),           // 13: cluster.v1.FollowChunk
 	(*InfoRequest)(nil),           // 14: cluster.v1.InfoRequest
 	(*InfoResponse)(nil),          // 15: cluster.v1.InfoResponse
-	(*timestamppb.Timestamp)(nil), // 16: google.protobuf.Timestamp
+	(*AggregateRequest)(nil),      // 16: cluster.v1.AggregateRequest
+	(*AggregateBucket)(nil),       // 17: cluster.v1.AggregateBucket
+	(*AggregateIdentity)(nil),     // 18: cluster.v1.AggregateIdentity
+	(*AggregateResponse)(nil),     // 19: cluster.v1.AggregateResponse
+	(*timestamppb.Timestamp)(nil), // 20: google.protobuf.Timestamp
 }
 var file_cluster_v1_cluster_proto_depIdxs = []int32{
-	16, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
+	20, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
 	3,  // 1: cluster.v1.Match.before:type_name -> cluster.v1.TextLine
 	3,  // 2: cluster.v1.Match.after:type_name -> cluster.v1.TextLine
 	0,  // 3: cluster.v1.ListFilesResponse.files:type_name -> cluster.v1.FileInfo
@@ -1385,21 +1878,26 @@ var file_cluster_v1_cluster_proto_depIdxs = []int32{
 	1,  // 13: cluster.v1.FollowRequest.redact:type_name -> cluster.v1.RedactRule
 	3,  // 14: cluster.v1.FollowChunk.lines:type_name -> cluster.v1.TextLine
 	2,  // 15: cluster.v1.FollowChunk.next:type_name -> cluster.v1.ScanPosition
-	14, // 16: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
-	5,  // 17: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
-	7,  // 18: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
-	10, // 19: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
-	12, // 20: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
-	15, // 21: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
-	6,  // 22: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
-	8,  // 23: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
-	11, // 24: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
-	13, // 25: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
-	21, // [21:26] is the sub-list for method output_type
-	16, // [16:21] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	1,  // 16: cluster.v1.AggregateRequest.redact:type_name -> cluster.v1.RedactRule
+	17, // 17: cluster.v1.AggregateResponse.buckets:type_name -> cluster.v1.AggregateBucket
+	18, // 18: cluster.v1.AggregateResponse.fingerprints:type_name -> cluster.v1.AggregateIdentity
+	14, // 19: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
+	5,  // 20: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
+	7,  // 21: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
+	16, // 22: cluster.v1.AgentService.Aggregate:input_type -> cluster.v1.AggregateRequest
+	10, // 23: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
+	12, // 24: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
+	15, // 25: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
+	6,  // 26: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
+	8,  // 27: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
+	19, // 28: cluster.v1.AgentService.Aggregate:output_type -> cluster.v1.AggregateResponse
+	11, // 29: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
+	13, // 30: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
+	25, // [25:31] is the sub-list for method output_type
+	19, // [19:25] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_cluster_v1_cluster_proto_init() }
@@ -1413,7 +1911,7 @@ func file_cluster_v1_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cluster_v1_cluster_proto_rawDesc), len(file_cluster_v1_cluster_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   16,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

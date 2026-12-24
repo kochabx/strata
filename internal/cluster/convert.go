@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"encoding/json/v2"
+
 	pb "github.com/kochabx/strata/internal/cluster/clusterpb"
 	"github.com/kochabx/strata/internal/strata"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -110,6 +112,7 @@ func scanRequestToPB(req strata.LocalScanRequest) *pb.ScanRequest {
 		SummaryOnly:     req.SummaryOnly,
 		SkipThroughLine: req.SkipThroughLine,
 		FileIdentity:    req.FileIdentity,
+		Fields:          req.Fields,
 	}
 }
 
@@ -129,18 +132,24 @@ func scanRequestFromPB(req *pb.ScanRequest) strata.LocalScanRequest {
 		SummaryOnly:     req.GetSummaryOnly(),
 		SkipThroughLine: req.GetSkipThroughLine(),
 		FileIdentity:    req.GetFileIdentity(),
+		Fields:          req.GetFields(),
 	}
 }
 
 func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 	out := &pb.ScanResponse{FileIdentity: r.FileIdentity, More: r.More, ScannedBytes: r.Scanned, Hits: make([]*pb.Match, len(r.Hits))}
 	for i, m := range r.Hits {
+		var fieldsJSON []byte
+		if len(m.Fields) > 0 {
+			fieldsJSON, _ = json.Marshal(m.Fields)
+		}
 		out.Hits[i] = &pb.Match{
-			Line:      m.Line,
-			Text:      m.Text,
-			Truncated: m.Truncated,
-			Before:    linesToPB(m.Before),
-			After:     linesToPB(m.After),
+			Line:       m.Line,
+			Text:       m.Text,
+			Truncated:  m.Truncated,
+			Before:     linesToPB(m.Before),
+			After:      linesToPB(m.After),
+			FieldsJson: fieldsJSON,
 		}
 	}
 	if r.Summary != nil {
@@ -155,9 +164,14 @@ func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 func scanResultFromPB(r *pb.ScanResponse) strata.ScanResult {
 	out := strata.ScanResult{FileIdentity: r.GetFileIdentity(), More: r.GetMore(), Scanned: r.GetScannedBytes(), Hits: make([]strata.Match, len(r.GetHits()))}
 	for i, m := range r.GetHits() {
+		var fields map[string]any
+		if raw := m.GetFieldsJson(); len(raw) > 0 {
+			_ = json.Unmarshal(raw, &fields)
+		}
 		out.Hits[i] = strata.Match{
 			Line:      m.GetLine(),
 			Text:      m.GetText(),
+			Fields:    fields,
 			Truncated: m.GetTruncated(),
 			Before:    linesFromPB(m.GetBefore()),
 			After:     linesFromPB(m.GetAfter()),
@@ -193,4 +207,116 @@ func readRequestFromPB(req *pb.ReadRequest) strata.LocalReadRequest {
 		Tail:   int(req.GetTail()),
 		Redact: rulesFromPB(req.GetRedact()),
 	}
+}
+
+func aggregateRequestToPB(req strata.NodeAggregateRequest) *pb.AggregateRequest {
+	return &pb.AggregateRequest{
+		Source:              req.Source,
+		Name:                req.Name,
+		Contains:            req.Contains,
+		StartUnix:           req.TimeRange.Start,
+		EndUnix:             req.TimeRange.End,
+		Text:                req.Text,
+		Regex:               req.Regex,
+		Redact:              rulesToPB(req.Redact),
+		GroupBy:             req.Spec.GroupBy,
+		ExtractRegex:        req.Spec.ExtractRegex,
+		TimeBucket:          req.Spec.TimeBucket,
+		TimeField:           req.Spec.TimeField,
+		MaxGroups:           int32(req.Spec.MaxGroups),
+		IncludeSample:       req.Spec.IncludeSample,
+		IncludeFingerprints: req.IncludeFingerprints,
+		MaxBytes:            req.MaxBytes,
+		TimeoutMs:           req.TimeoutMS,
+		After:               req.After,
+	}
+}
+
+func aggregateRequestFromPB(req *pb.AggregateRequest) strata.NodeAggregateRequest {
+	return strata.NodeAggregateRequest{
+		Source:    req.GetSource(),
+		Name:      req.GetName(),
+		Contains:  req.GetContains(),
+		TimeRange: strata.TimeRange{Start: req.GetStartUnix(), End: req.GetEndUnix()},
+		Text:      req.GetText(),
+		Regex:     req.GetRegex(),
+		Redact:    rulesFromPB(req.GetRedact()),
+		Spec: strata.AggregateSpec{
+			GroupBy:       req.GetGroupBy(),
+			ExtractRegex:  req.GetExtractRegex(),
+			TimeBucket:    req.GetTimeBucket(),
+			TimeField:     req.GetTimeField(),
+			MaxGroups:     int(req.GetMaxGroups()),
+			IncludeSample: req.GetIncludeSample(),
+		},
+		IncludeFingerprints: req.GetIncludeFingerprints(),
+		MaxBytes:            req.GetMaxBytes(),
+		TimeoutMS:           req.GetTimeoutMs(),
+		After:               req.GetAfter(),
+	}
+}
+
+func aggregateResponseToPB(r strata.NodeAggregateResult) *pb.AggregateResponse {
+	out := &pb.AggregateResponse{
+		Keys:            r.Aggregate.Keys,
+		Buckets:         make([]*pb.AggregateBucket, len(r.Aggregate.Buckets)),
+		TotalMatched:    r.Aggregate.TotalMatched,
+		OtherCount:      r.Aggregate.OtherCount,
+		GroupsTruncated: r.Aggregate.GroupsTruncated,
+		ScannedFiles:    int32(r.ScannedFiles),
+		MatchedFiles:    int32(r.MatchedFiles),
+		ScannedBytes:    r.ScannedBytes,
+		Fingerprints:    make([]*pb.AggregateIdentity, len(r.Fingerprints)),
+		Next:            r.Next,
+	}
+	for i, b := range r.Aggregate.Buckets {
+		out.Buckets[i] = &pb.AggregateBucket{
+			Values: b.Values,
+			Count:  b.Count,
+			Files:  int32(b.Files),
+			Sample: b.Sample,
+		}
+	}
+	for i, fp := range r.Fingerprints {
+		out.Fingerprints[i] = &pb.AggregateIdentity{
+			Source:      fp.SourceName,
+			Name:        fp.Name,
+			Fingerprint: fp.Fingerprint,
+		}
+	}
+	return out
+}
+
+func aggregateResponseFromPB(r *pb.AggregateResponse, machineID string) strata.NodeAggregateResult {
+	out := strata.NodeAggregateResult{
+		Aggregate: strata.ScanAggregate{
+			Keys:            r.GetKeys(),
+			Buckets:         make([]strata.AggregateBucket, len(r.GetBuckets())),
+			TotalMatched:    r.GetTotalMatched(),
+			OtherCount:      r.GetOtherCount(),
+			GroupsTruncated: r.GetGroupsTruncated(),
+		},
+		ScannedFiles: int(r.GetScannedFiles()),
+		MatchedFiles: int(r.GetMatchedFiles()),
+		ScannedBytes: r.GetScannedBytes(),
+		Fingerprints: make([]strata.ArchiveIdentity, len(r.GetFingerprints())),
+		Next:         r.GetNext(),
+	}
+	for i, b := range r.GetBuckets() {
+		out.Aggregate.Buckets[i] = strata.AggregateBucket{
+			Values: b.GetValues(),
+			Count:  b.GetCount(),
+			Files:  int(b.GetFiles()),
+			Sample: b.GetSample(),
+		}
+	}
+	for i, fp := range r.GetFingerprints() {
+		out.Fingerprints[i] = strata.ArchiveIdentity{
+			MachineID:   machineID,
+			SourceName:  fp.GetSource(),
+			Name:        fp.GetName(),
+			Fingerprint: fp.GetFingerprint(),
+		}
+	}
+	return out
 }

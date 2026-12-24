@@ -21,6 +21,7 @@ type Reader interface {
 	Files(context.Context, query.FilesRequest) (query.FilesResult, error)
 	Read(context.Context, query.ReadRequest) (strata.ReadResult, error)
 	Search(context.Context, query.SearchRequest) (query.SearchResult, error)
+	Aggregate(context.Context, query.AggregateRequest) (query.AggregateResult, error)
 	ListNodes(context.Context) ([]strata.NodeLease, error)
 }
 
@@ -63,12 +64,14 @@ const serverInstructions = `Strata provides read-only access to live and archive
 Tool selection:
 - list_sources (or strata://sources): discover allowed sources and live nodes first when source names are unknown.
 - list_files: locate files by name, path fragment, source, or time window.
+- aggregate_content: compute distributions, Top-N rankings, error counts, and time-bucketed trends server-side. ALWAYS use aggregate_content instead of paging raw lines when the user asks for counts, breakdowns, or statistics.
+- search_content: inspect matching lines across files. Use output_mode="files_only" on broad searches to gauge file spread and match volume first; pass fields=[...] on JSON logs to drop irrelevant fields and reduce payload size.
 - read_file: read a known file by range (from/count) or end (tail). Responses are byte-budgeted; follow next_from to continue reading forward, and note tail returns the newest lines that fit the budget.
-- search_content: search line contents across files by literal text or RE2 regex. Use output_mode="files_only" on broad searches to inspect per-file match counts and line ranges first before fetching line content.
 
 Rules:
 - Respect source permissions; restricted credentials must pass an allowed source.
 - Pick time windows (since/until) from the request or filenames; cover both live and archived files for broad searches.
+- Avoid long serial pagination loops: check stats.stop_reason; if a detail search exceeds ~5 pages, narrow the time window (since/until), filter by machine_id/filename_contains, or switch to aggregate_content.
 - Follow any non-null cursor with identical arguments. coverage="complete" means no gaps through the current page; coverage="partial" means a gap occurred (check issues). Report no matches only when cursor is null, matches are empty, and coverage is complete. Cold archives may require operator thawing.
 - Server policy may redact file contents.`
 
@@ -87,6 +90,7 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	}
 	t.registerSourceTools(server)
 	t.registerFileTools(server)
+	t.registerAggregateTool(server, opts.OnlineOnly)
 	searchTool := &mcpsdk.Tool{
 		Name: toolSearchContent,
 		Description: searchUseCases +
@@ -150,7 +154,7 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		var page query.SearchResult
 		err = t.run(ctx, func(ctx context.Context) error {
 			page, err = reader.Search(strata.WithPrincipal(ctx, principal), query.SearchRequest{
-				Scope: scope, Filter: filter, Text: args.Text, Regex: args.Regex,
+				Scope: scope, Filter: filter, Text: args.Text, Regex: args.Regex, Fields: args.Fields,
 				Before: before, After: after,
 				MaxMatches: args.MaxMatches, Cursor: token.Position,
 				MaxBytes: maxBytes, SummaryOnly: filesOnly, CompactPage: true, OnProgress: progressReporter(ctx, req),

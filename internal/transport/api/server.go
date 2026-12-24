@@ -42,7 +42,7 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 	}
 	sem := make(chan struct{}, maxConcurrent)
 	v1Wrap := func(next http.Handler) http.Handler {
-		h := concurrencyLimitHandler(sem, timeoutHandler(timeout, next))
+		h := timeoutHandler(timeout, concurrencyLimitHandler(sem, next))
 		if cfg.Auth.Enabled {
 			h = keys.requireAuth("strata")(h)
 		}
@@ -55,6 +55,7 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 		defer cancel()
 		if cfg.Ready != nil {
 			if err := cfg.Ready(ctx); err != nil {
+				logger.Warn("readiness check failed", "error", err)
 				kithttp.JSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not-ready"})
 				return
 			}

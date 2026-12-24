@@ -30,6 +30,16 @@ func (f *fakeReader) Read(_ context.Context, req query.ReadRequest) (strata.Read
 	return strata.ReadResult{File: strata.FileInfo{Source: req.Source, Name: req.Name, ID: req.ArchiveID}}, nil
 }
 
+func (f *fakeReader) Aggregate(_ context.Context, req query.AggregateRequest) (query.AggregateResult, error) {
+	return query.AggregateResult{
+		Window:       query.SearchWindow{Start: req.Filter.TimeRange.Start, End: req.Filter.TimeRange.End},
+		Keys:         req.Spec.GroupBy,
+		Buckets:      []strata.AggregateBucket{{Key: map[string]string{"errno": "500"}, Count: 3, Files: 1, Share: 1}},
+		TotalMatched: 3,
+		Stats:        strata.QueryStats{ScannedFiles: 1, MatchedFiles: 1, ReturnedMatches: 3, StopReason: string(query.PageStopComplete)},
+	}, nil
+}
+
 func (f *fakeReader) Search(_ context.Context, req query.SearchRequest) (query.SearchResult, error) {
 	f.search = req
 	if _, err := (strataMatcher{req}).check(); err != nil {
@@ -136,7 +146,7 @@ func TestToolSetIsReadOnlyByDefault(t *testing.T) {
 		}
 	}
 	// Status and thaw are CLI operations, never agent tools.
-	if got := strings.Join(names, ","); got != "list_files,list_sources,read_file,search_content" {
+	if got := strings.Join(names, ","); got != "aggregate_content,list_files,list_sources,read_file,search_content" {
 		t.Fatalf("tools=%s", got)
 	}
 }
@@ -655,7 +665,6 @@ func TestReadFileReturnsLeanMetadata(t *testing.T) {
 				Fingerprint: "fp-secret",
 				ObjectKey:   "s3://bucket/internal/key",
 				ObjectSize:  999,
-				Seekable:    true,
 			},
 			Lines: []strata.TextLine{{Number: 1, Text: "hello"}},
 		},

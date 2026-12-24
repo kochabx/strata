@@ -22,6 +22,7 @@ const (
 type hotIndex struct {
 	mu         sync.Mutex
 	now        func() time.Time
+	closed     bool
 	files      []hotIndexEntry
 	disk       *hotDiskIndex
 	expires    time.Time
@@ -46,6 +47,7 @@ func (i *hotIndex) clock() time.Time {
 func (i *hotIndex) close() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.closed = true
 	if i.diskTimer != nil {
 		i.diskTimer.Stop()
 		i.diskTimer = nil
@@ -124,6 +126,9 @@ func (i *hotIndex) retainDisk() {
 func (i *hotIndex) expireDisk() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.closed {
+		return
+	}
 	if wait := i.diskUntil.Sub(i.clock()); wait > 0 {
 		if i.diskTimer != nil {
 			i.diskTimer.Reset(wait)
@@ -141,6 +146,10 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 	index := h.indexes[source]
 	for ctx.Err() == nil {
 		index.mu.Lock()
+		if index.closed {
+			index.mu.Unlock()
+			return nil, nil
+		}
 		now := h.now()
 		fresh := now.Before(index.expires)
 		diskFresh := index.disk != nil && now.Before(index.diskUntil)
@@ -184,6 +193,15 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		cancelBuild()
 
 		index.mu.Lock()
+		if index.closed {
+			if disk != nil {
+				_ = disk.file.Close()
+			}
+			index.refreshing = nil
+			close(done)
+			index.mu.Unlock()
+			return nil, nil
+		}
 		var reader *hotDiskIndex
 		if valid && disk != nil {
 			var borrowErr error

@@ -4,7 +4,7 @@
 
 ## 输出格式
 
-使用 `-o, --output` 指定 `text` 或 `json`，不支持其他格式：
+使用 `-o, --output` 指定 `text`、`json` 或 `ndjson`：
 
 ```bash
 strata admin jobs list -o text

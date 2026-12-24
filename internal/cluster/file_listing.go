@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -21,16 +23,21 @@ func (c *Client) Files(
 	if err != nil {
 		return strata.NodeFileListing{}, err
 	}
+	slices.SortFunc(nodes, func(a, b strata.NodeLease) int {
+		return strings.Compare(a.MachineID, b.MachineID)
+	})
+	if req.AfterMachine != "" {
+		nodes = slices.DeleteFunc(nodes, func(n strata.NodeLease) bool {
+			return n.MachineID < req.AfterMachine
+		})
+	}
 	type answer struct {
 		files []strata.FileInfo
 		warn  *strata.NodeWarning
 	}
 	answers := make([]answer, len(nodes))
-	var wg sync.WaitGroup
-	var nextNode atomic.Int64
-	fetch := func(i int, node strata.NodeLease) {
+	fetch := func(i int, node strata.NodeLease, limit int) {
 		if err := ctx.Err(); err != nil {
-			answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error()}
 			return
 		}
 		request := &pb.ListFilesRequest{
@@ -43,8 +50,8 @@ func (c *Client) Files(
 			after = req.After
 		}
 		for {
-			if req.Limit > 0 {
-				request.PageSize = uint32(min(fileListPageSize, req.Limit-len(answers[i].files)))
+			if limit > 0 {
+				request.PageSize = uint32(min(fileListPageSize, limit-len(answers[i].files)))
 			}
 			var resp *pb.ListFilesResponse
 			var trailer metadata.MD
@@ -54,6 +61,9 @@ func (c *Client) Files(
 				return err
 			})
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error(), IncompleteFileList: after != ""}
 				return
 			}
@@ -65,7 +75,7 @@ func (c *Client) Files(
 					continue
 				}
 				answers[i].files = append(answers[i].files, fileFromPB(f, node.MachineID))
-				if req.Limit > 0 && len(answers[i].files) == req.Limit {
+				if limit > 0 && len(answers[i].files) == limit {
 					return
 				}
 			}
@@ -80,21 +90,37 @@ func (c *Client) Files(
 			after = next
 		}
 	}
-	for range min(c.cfg.Concurrency, len(nodes)) {
-		wg.Go(func() {
-			for {
-				i := int(nextNode.Add(1) - 1)
-				if i >= len(nodes) {
-					return
-				}
-				node := nodes[i]
-				if node.MachineID >= req.AfterMachine {
-					fetch(i, node)
-				}
+	if req.Limit > 0 {
+		remaining := req.Limit
+		for i, node := range nodes {
+			if ctx.Err() != nil || remaining <= 0 {
+				break
 			}
-		})
+			fetch(i, node, remaining)
+			remaining -= len(answers[i].files)
+		}
+	} else {
+		var wg sync.WaitGroup
+		var nextNode atomic.Int64
+		for range min(c.cfg.Concurrency, len(nodes)) {
+			wg.Go(func() {
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					i := int(nextNode.Add(1) - 1)
+					if i >= len(nodes) {
+						return
+					}
+					fetch(i, nodes[i], 0)
+				}
+			})
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return strata.NodeFileListing{}, err
+	}
 	total := 0
 	for _, a := range answers {
 		total += len(a.files)

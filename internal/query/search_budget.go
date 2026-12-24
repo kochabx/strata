@@ -6,12 +6,15 @@ import "time"
 // for one search call.
 type pageBudget struct {
 	compact      bool
+	summaryOnly  bool
 	stamp        func(cursor) string
 	matches      int
 	bytesLeft    int
 	byteBudgeted bool
 	softDeadline time.Time
 	scannedFiles int
+	matchedFiles int
+	scannedBytes int64
 	totalMatches int
 	onProgress   func(scannedFiles, matches int)
 }
@@ -21,12 +24,18 @@ func (b *pageBudget) expired() bool {
 }
 
 func (b *pageBudget) exhausted() bool {
+	if b.summaryOnly {
+		return (b.byteBudgeted && b.bytesLeft <= 0) || b.expired()
+	}
 	return b.matches <= 0 || (b.byteBudgeted && b.bytesLeft <= 0) || b.expired()
 }
 
 const approxFileHeaderBytes = 160
 
 func (b *pageBudget) parallelism(maximum int) int {
+	if b.summaryOnly {
+		return maximum
+	}
 	parallel := min(maximum, b.matches)
 	if b.byteBudgeted {
 		parallel = min(parallel, max(1, b.bytesLeft/approxFileHeaderBytes))
@@ -37,7 +46,7 @@ func (b *pageBudget) parallelism(maximum int) int {
 func approxFileBytes(f SearchedFile) int {
 	n := approxFileHeaderBytes
 	for _, m := range f.Matches {
-		n += 80 + len(m.Text)
+		n += 80 + len(m.Text) + len(m.Fields)*48
 		for _, c := range m.Before {
 			n += 16 + len(c.Text)
 		}
@@ -53,8 +62,13 @@ func (b *pageBudget) append(result *SearchResult, file SearchedFile, at cursor) 
 	if file.Summary != nil {
 		count = file.Summary.Count
 	}
-	b.matches -= count
+	if !b.summaryOnly {
+		b.matches -= count
+	}
 	b.totalMatches += count
+	if count > 0 {
+		b.matchedFiles++
+	}
 	if !b.compact || count > 0 || file.Error != "" {
 		if !b.compact || count > 0 {
 			file.Resume = b.stamp(at)

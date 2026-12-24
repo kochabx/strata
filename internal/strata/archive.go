@@ -54,8 +54,6 @@ type ArchivedObject struct {
 	Key          string
 	Size         int64
 	Compressed   bool
-	// Seekable objects are framed zstd with a trailing seek table and line index.
-	Seekable bool
 }
 
 // SourceFile describes a local candidate; it is never persisted as an archive.

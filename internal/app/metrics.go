@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/config"
 	"github.com/kochabx/strata/internal/storage/fs"
 	"github.com/kochabx/strata/internal/storage/postgres"
@@ -91,6 +92,8 @@ func (m *metricSampler) refresh(ctx context.Context) {
 		maps.Copy(m.values, values)
 		m.values["collection_success"] = 1
 		m.values["last_success_timestamp_seconds"] = float64(time.Now().Unix())
+	} else {
+		log.Default().Slog().Warn("runtime metric collection failed", "error", err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	kitlog "github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/query"
@@ -35,6 +36,15 @@ func (s *stubFiles) Files(_ context.Context, req query.FilesRequest) (query.File
 func (s *stubFiles) Search(_ context.Context, req query.SearchRequest) (query.SearchResult, error) {
 	s.search = req
 	return query.SearchResult{Files: []query.SearchedFile{{Source: req.Filter.SourceName, Matches: []strata.Match{{Line: 4, Text: "ERROR"}}}}, NextCursor: "n"}, nil
+}
+
+func (s *stubFiles) Aggregate(_ context.Context, req query.AggregateRequest) (query.AggregateResult, error) {
+	return query.AggregateResult{
+		Keys:         req.Spec.GroupBy,
+		Buckets:      []strata.AggregateBucket{{Key: map[string]string{"errno": "500"}, Count: 4, Files: 1, Share: 1}},
+		TotalMatched: 4,
+		Stats:        strata.QueryStats{ScannedFiles: 1, MatchedFiles: 1, ReturnedMatches: 4, StopReason: "complete"},
+	}, nil
 }
 
 func (s *stubFiles) Read(_ context.Context, req query.ReadRequest) (strata.ReadResult, error) {
@@ -237,5 +247,63 @@ func TestAccessLogSkipsProbeAndMetricsPaths(t *testing.T) {
 	got := buf.String()
 	if !strings.Contains(got, "http request") || !strings.Contains(got, "path=/v1/nodes") {
 		t.Fatalf("expected access log for /v1/nodes, got: %s", got)
+	}
+}
+
+type blockingFiles struct {
+	stubFiles
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingFiles) Search(ctx context.Context, req query.SearchRequest) (query.SearchResult, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return b.stubFiles.Search(ctx, req)
+	case <-ctx.Done():
+		return query.SearchResult{}, ctx.Err()
+	}
+}
+
+func TestV1ConcurrencyWaitRespectsQueryTimeout(t *testing.T) {
+	files := &blockingFiles{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	defer close(files.release)
+
+	handler := NewHTTPServer(Config{
+		QueryTimeout:          80 * time.Millisecond,
+		MaxConcurrentRequests: 1,
+	}, NewFileHandler(files)).Handler()
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- do(handler, http.MethodPost, "/v1/files/search", "", `{"text":"x","source":"api"}`)
+	}()
+
+	<-files.started
+	second := do(handler, http.MethodPost, "/v1/files/search", "", `{"text":"x","source":"api"}`)
+	if second.Code != http.StatusGatewayTimeout {
+		t.Fatalf("queued request status = %d, want 504 (body=%s)", second.Code, second.Body)
+	}
+	<-firstDone
+}
+
+func TestAggregateAndSearchFieldsEndpoints(t *testing.T) {
+	handler, files := newTestServer(AuthConfig{}, false)
+
+	resp := do(handler, http.MethodPost, "/v1/files/search", "", `{"text":"x","source":"api","fields":["url","errno"]}`)
+	if resp.Code != http.StatusOK || len(files.search.Fields) != 2 || files.search.Fields[0] != "url" {
+		t.Fatalf("search fields: code=%d fields=%v body=%s", resp.Code, files.search.Fields, resp.Body)
+	}
+
+	aggResp := do(handler, http.MethodPost, "/v1/files/aggregate", "", `{"source":"api","group_by":["errno"],"top_n":10}`)
+	if aggResp.Code != http.StatusOK || !strings.Contains(aggResp.Body.String(), `"total_matched":4`) {
+		t.Fatalf("aggregate: code=%d body=%s", aggResp.Code, aggResp.Body)
 	}
 }

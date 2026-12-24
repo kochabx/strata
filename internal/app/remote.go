@@ -156,7 +156,7 @@ func (r *Remote) Search(ctx context.Context, req query.SearchRequest) (query.Sea
 		return query.SearchResult{}, fmt.Errorf("%w: --raw is only available with local configuration, not --server", strata.ErrInvalidInput)
 	}
 	body := api.SearchBody{
-		Text: req.Text, Regex: req.Regex, Scope: string(req.Scope),
+		Text: req.Text, Regex: req.Regex, Fields: req.Fields, Scope: string(req.Scope),
 		MachineID: req.Filter.MachineID, Source: req.Filter.SourceName, Group: req.Filter.DisplayGroup,
 		Name: req.Filter.Name, Fingerprint: req.Filter.Fingerprint,
 		Contains: req.Filter.Contains, Pattern: req.Filter.Pattern,
@@ -166,6 +166,28 @@ func (r *Remote) Search(ctx context.Context, req query.SearchRequest) (query.Sea
 	}
 	var result query.SearchResult
 	err := r.do(ctx, http.MethodPost, api.SearchPath, nil, body, &result)
+	return result, err
+}
+
+func (r *Remote) Aggregate(ctx context.Context, req query.AggregateRequest) (query.AggregateResult, error) {
+	if req.Raw {
+		return query.AggregateResult{}, fmt.Errorf("%w: --raw is only available with local configuration, not --server", strata.ErrInvalidInput)
+	}
+	body := api.AggregateBody{
+		Text: req.Text, Regex: req.Regex,
+		GroupBy: req.Spec.GroupBy, ExtractRegex: req.Spec.ExtractRegex,
+		TimeBucket: req.Spec.TimeBucket, TimeField: req.Spec.TimeField,
+		MaxGroups: req.Spec.MaxGroups, TopN: req.Spec.TopN,
+		IncludeSample: req.Spec.IncludeSample,
+		Scope:         string(req.Scope),
+		MachineID:     req.Filter.MachineID, Source: req.Filter.SourceName, Group: req.Filter.DisplayGroup,
+		Name: req.Filter.Name, Fingerprint: req.Filter.Fingerprint,
+		Contains: req.Filter.Contains, Pattern: req.Filter.Pattern,
+		StartUnix: new(req.Filter.TimeRange.Start), EndUnix: new(req.Filter.TimeRange.End),
+		Cursor: req.Cursor,
+	}
+	var result query.AggregateResult
+	err := r.do(ctx, http.MethodPost, api.AggregatePath, nil, body, &result)
 	return result, err
 }
 

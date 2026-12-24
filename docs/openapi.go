@@ -302,6 +302,56 @@ var OpenAPIJSON = []byte(`{
         "description": "Search live files or archives. Archive searches require a time window start or filename pattern. Online searches can run without a time window."
       }
     },
+    "/v1/files/aggregate": {
+      "post": {
+        "summary": "Aggregate file contents (Map-Reduce)",
+        "operationId": "aggregateFiles",
+        "tags": [
+          "files"
+        ],
+        "security": [
+          {
+            "bearer": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Top-N grouped counts and stats; redacted before extraction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "504": {
+            "description": "Query execution deadline exceeded"
+          }
+        },
+        "description": "Aggregate matching lines across live files and archives using group_by or extract_regex with optional time_bucket."
+      }
+    },
     "/v1/files/read": {
       "get": {
         "summary": "Read lines or the tail of one file",
@@ -901,10 +951,8 @@ var OpenAPIJSON = []byte(`{
             "type": "string"
           },
           "compressed": {
-            "type": "boolean"
-          },
-          "seekable": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Archive uses Strata indexed seekable zstd"
           }
         }
       },

@@ -126,18 +126,18 @@ func (d *Repository) WalkObjectKeys(ctx context.Context, prefix string, visit fu
 		)
 		if prefix != "" {
 			if !hasCursor {
-				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND object_key LIKE $1 ESCAPE '\' AND id <= $2 ORDER BY object_key, id LIMIT $3`
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND object_key COLLATE "C" LIKE $1 ESCAPE '\' AND id <= $2 ORDER BY object_key COLLATE "C", id LIMIT $3`
 				args = []any{likePattern, upper, batchSize}
 			} else {
-				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND object_key LIKE $1 ESCAPE '\' AND id <= $2 AND (object_key, id) > ($3, $4) ORDER BY object_key, id LIMIT $5`
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND object_key COLLATE "C" LIKE $1 ESCAPE '\' AND id <= $2 AND (object_key COLLATE "C", id) > ($3::text COLLATE "C", $4) ORDER BY object_key COLLATE "C", id LIMIT $5`
 				args = []any{likePattern, upper, lastKey, lastID, batchSize}
 			}
 		} else {
 			if !hasCursor {
-				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND id <= $1 ORDER BY object_key, id LIMIT $2`
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND id <= $1 ORDER BY object_key COLLATE "C", id LIMIT $2`
 				args = []any{upper, batchSize}
 			} else {
-				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND id <= $1 AND (object_key, id) > ($2, $3) ORDER BY object_key, id LIMIT $4`
+				sql = `SELECT id, object_key FROM archives WHERE object_key <> '' AND id <= $1 AND (object_key COLLATE "C", id) > ($2::text COLLATE "C", $3) ORDER BY object_key COLLATE "C", id LIMIT $4`
 				args = []any{upper, lastKey, lastID, batchSize}
 			}
 		}

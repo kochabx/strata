@@ -21,6 +21,7 @@ spec:
 {{ toYaml .Values.server.podAnnotations | indent 8 }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds | default 75 }}
       imagePullSecrets: {{ toJson .Values.imagePullSecrets }}
       nodeSelector: {{ toJson .Values.server.nodeSelector }}
       tolerations: {{ toJson .Values.server.tolerations }}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/kochabx/strata/internal/strata"
 )
 
 func sampleLog(lines int) []byte {
@@ -102,14 +103,9 @@ func TestSeekableReadLinesAcrossFrames(t *testing.T) {
 
 func TestReadersAgreeForAllKinds(t *testing.T) {
 	data := append(sampleLog(3000), []byte("last line without newline")...)
-	var legacy bytes.Buffer
-	enc, _ := zstd.NewWriter(&legacy)
-	enc.Write(data)
-	enc.Close()
 	object := seekable(t, data, 777)
 	for name, r := range map[string]*Reader{
 		"plain":    must(OpenReaderAt(bytes.NewReader(data), int64(len(data)), false)),
-		"legacy":   must(OpenReaderAt(bytes.NewReader(legacy.Bytes()), int64(legacy.Len()), true)),
 		"seekable": must(OpenReaderAt(bytes.NewReader(object), int64(len(object)), true)),
 	} {
 		total, err := r.TotalLines(t.Context())
@@ -128,6 +124,39 @@ func TestReadersAgreeForAllKinds(t *testing.T) {
 		if err != nil || lines[0].Text != "001500 INFO handled request in 0ms" {
 			t.Fatalf("%s line=%+v err=%v", name, lines, err)
 		}
+	}
+}
+
+func TestOpenReaderRequiresStrataArchiveIndexes(t *testing.T) {
+	data := sampleLog(10)
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	stream := encoder.EncodeAll(data, nil)
+
+	var indexed bytes.Buffer
+	writer, err := NewSeekableWriter(&indexed, 1, len(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tableSize := skippableHeader + 8 + footerSize
+	frameSize := int(writer.Frames()[0].CompressedSize)
+	unindexed := bytes.Join([][]byte{indexed.Bytes()[:frameSize], indexed.Bytes()[indexed.Len()-tableSize:]}, nil)
+
+	for name, object := range map[string][]byte{"unindexed": unindexed, "stream": stream} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := OpenReaderAt(bytes.NewReader(object), int64(len(object)), true); err == nil {
+				t.Fatal("opened archive without required indexes")
+			}
+		})
 	}
 }
 
@@ -381,5 +410,156 @@ func TestScanSummaryPreservesRedactedMatchSemantics(t *testing.T) {
 		if n := len(content.Hits); n > 0 && (summary.Summary.FirstLine != content.Hits[0].Line || summary.Summary.LastLine != content.Hits[n-1].Line) {
 			t.Fatalf("matcher=%+v summary=%+v content=%+v", matcher, summary.Summary, content.Hits)
 		}
+	}
+}
+
+func TestDecodeCloserDoubleCloseIsIdempotent(t *testing.T) {
+	data := sampleLog(100)
+	var compressed bytes.Buffer
+	enc, err := zstd.NewWriter(&compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := newDecodeCloser(io.NopCloser(bytes.NewReader(compressed.Bytes())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectJSONAndScanFields(t *testing.T) {
+	line := `{"ts":"2026-12-24T10:00:00Z","url":"/api/order","errno":500,"err":{"code":"E_TIMEOUT","detail":"big stack"},"secret":"dropme"}`
+	got, ok := ProjectJSON(line, []string{"url", "errno", "err.code"})
+	if !ok {
+		t.Fatal("expected ProjectJSON ok=true")
+	}
+	if got["url"] != "/api/order" || got["errno"] != float64(500) {
+		t.Fatalf("unexpected projected fields: %+v", got)
+	}
+	errObj, _ := got["err"].(map[string]any)
+	if errObj["code"] != "E_TIMEOUT" {
+		t.Fatalf("expected nested err.code=E_TIMEOUT, got %+v", got["err"])
+	}
+	if _, exists := got["secret"]; exists {
+		t.Fatalf("unselected field leaked: %+v", got)
+	}
+	if _, ok := ProjectJSON("plain text line", []string{"url"}); ok {
+		t.Fatal("expected non-JSON line to return ok=false")
+	}
+
+	q, err := Matcher{Text: "E_TIMEOUT"}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(t.Context(), strings.NewReader(line+"\nplain E_TIMEOUT\n"), Position{}, ScanOptions{
+		Query:  q,
+		Fields: []string{"url", "err.code"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 2 {
+		t.Fatalf("expected 2 hits, got %+v", res.Hits)
+	}
+	if res.Hits[0].Text != "" || res.Hits[0].Fields["url"] != "/api/order" {
+		t.Fatalf("expected structured fields on JSON hit: %+v", res.Hits[0])
+	}
+	if res.Hits[1].Text != "plain E_TIMEOUT" || len(res.Hits[1].Fields) != 0 {
+		t.Fatalf("expected plain fallback on non-JSON hit: %+v", res.Hits[1])
+	}
+}
+
+func TestExtractorAndAggregatorMonoid(t *testing.T) {
+	ext, err := CompileExtractor(strata.AggregateSpec{
+		GroupBy:    []string{"$file", "url", "errno"},
+		TimeBucket: "5m",
+		TimeField:  "ts",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, ok := ext.Extract(`{"ts":"2026-12-24T10:03:45Z","url":"/a","errno":500}`, ExtractMeta{File: "app.log"})
+	if !ok || !reflect.DeepEqual(vals, []string{"app.log", "/a", "500", "2026-12-24T10:00:00Z"}) {
+		t.Fatalf("unexpected extracted values: ok=%v vals=%v", ok, vals)
+	}
+
+	reExt, err := CompileExtractor(strata.AggregateSpec{
+		ExtractRegex: `(?P<method>GET|POST) (?P<url>\S+) errno=(?P<errno>\d+)`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reVals, ok := reExt.Extract(`POST /api/pay errno=429`, ExtractMeta{})
+	if !ok || !reflect.DeepEqual(reVals, []string{"POST", "/api/pay", "429"}) {
+		t.Fatalf("unexpected regex extracted values: ok=%v vals=%v", ok, reVals)
+	}
+
+	// Test maxGroups cap and Monoid Merge.
+	a1 := NewAggregator([]string{"k"}, 2, true)
+	a1.Add([]string{"a"}, "s-a1")
+	a1.Add([]string{"a"}, "s-a2")
+	a1.Add([]string{"b"}, "s-b")
+	a1.Add([]string{"c"}, "s-c") // overflows maxGroups=2
+
+	a2 := NewAggregator([]string{"k"}, 2, true)
+	a2.Add([]string{"b"}, "s-b2")
+	a2.Add([]string{"d"}, "s-d")
+
+	merged := NewAggregator([]string{"k"}, 2, true)
+	merged.Merge(a1.Snapshot(0))
+	merged.Merge(a2.Snapshot(0))
+	snap := merged.Snapshot(2)
+	if snap.TotalMatched != 6 || !snap.GroupsTruncated || snap.OtherCount != 2 {
+		t.Fatalf("unexpected merged snapshot: %+v", snap)
+	}
+	if len(snap.Buckets) != 2 || snap.Buckets[0].Count != 2 || snap.Buckets[1].Count != 2 {
+		t.Fatalf("unexpected top buckets: %+v", snap.Buckets)
+	}
+}
+
+func TestScanSummaryOnlyAndAggregateUnboundedByMaxMatches(t *testing.T) {
+	var buf strings.Builder
+	for i := range 1500 {
+		fmt.Fprintf(&buf, `{"url":"/u/%d","errno":500}`+"\n", i%3)
+	}
+	q, err := Matcher{Text: "500"}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumRes, err := Scan(t.Context(), strings.NewReader(buf.String()), Position{}, ScanOptions{
+		Query:       q,
+		SummaryOnly: true,
+		MaxMatches:  10, // must not cap SummaryOnly
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumRes.Summary == nil || sumRes.Summary.Count != 1500 || sumRes.Next != nil {
+		t.Fatalf("SummaryOnly should scan all 1500 matches, got %+v", sumRes)
+	}
+
+	ext, err := CompileExtractor(strata.AggregateSpec{GroupBy: []string{"url"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aggRes, err := Scan(t.Context(), strings.NewReader(buf.String()), Position{}, ScanOptions{
+		Aggregate: ext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aggRes.Aggregate == nil || aggRes.Aggregate.TotalMatched != 1500 || len(aggRes.Aggregate.Buckets) != 3 {
+		t.Fatalf("Aggregate with nil Query should scan all 1500 lines, got %+v", aggRes.Aggregate)
 	}
 }

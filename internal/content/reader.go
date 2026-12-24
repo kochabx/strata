@@ -60,20 +60,18 @@ type Kind int
 const (
 	KindPlain    Kind = iota // uncompressed: random access by byte offset
 	KindSeekable             // seekable zstd: random access by frame
-	KindStream               // single-stream zstd (seekable: false): sequential only
 )
 
-// Reader gives line-oriented random access to plain, seekable or stream objects.
+// Reader gives line-oriented random access to plain and indexed seekable objects.
 type Reader struct {
 	ra     io.ReaderAt
 	size   int64
 	kind   Kind
 	frames []Frame
-	stream func() (io.ReadCloser, error)
 }
 
-// OpenReaderAt inspects ra. Compressed objects without a seek table fall back
-// to sequential decoding.
+// OpenReaderAt opens a plain object or a Strata archive with a seek table
+// and line index.
 func OpenReaderAt(ra io.ReaderAt, size int64, compressed bool) (*Reader, error) {
 	r := &Reader{ra: ra, size: size, kind: KindPlain}
 	if !compressed {
@@ -83,31 +81,20 @@ func OpenReaderAt(ra io.ReaderAt, size int64, compressed bool) (*Reader, error) 
 	if err != nil {
 		return nil, err
 	}
-	r.kind = KindStream
-	if len(frames) > 0 {
-		r.kind, r.frames = KindSeekable, frames
-	}
+	r.kind, r.frames = KindSeekable, frames
 	return r, nil
-}
-
-// OpenStream opens a sequential zstd object on demand.
-func OpenStream(open func() (io.ReadCloser, error)) *Reader {
-	return &Reader{kind: KindStream, stream: open}
 }
 
 func (r *Reader) Kind() Kind      { return r.kind }
 func (r *Reader) Frames() []Frame { return r.frames }
 
-// Size is the decompressed size when known, otherwise -1.
+// Size is the decompressed size.
 func (r *Reader) Size() int64 {
-	switch r.kind {
-	case KindPlain:
+	if r.kind == KindPlain {
 		return r.size
-	case KindSeekable:
-		last := r.frames[len(r.frames)-1]
-		return last.Start + last.DecompressedSize
 	}
-	return -1
+	last := r.frames[len(r.frames)-1]
+	return last.Start + last.DecompressedSize
 }
 
 // OpenAt returns the decompressed stream starting at byte offset.
@@ -115,58 +102,55 @@ func (r *Reader) OpenAt(offset int64) (io.ReadCloser, error) {
 	return r.openAt(context.Background(), offset)
 }
 
+type contextReaderAt struct {
+	ctx context.Context
+	io.ReaderAt
+}
+
+func (r contextReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return strata.ReadAtContext(r.ctx, r.ReaderAt, p, off)
+}
+
 func (r *Reader) openAt(ctx context.Context, offset int64) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, errors.New("negative offset")
 	}
-	switch r.kind {
-	case KindPlain:
-		return io.NopCloser(io.NewSectionReader(r.ra, min(offset, r.size), max(r.size-offset, 0))), nil
-	case KindSeekable:
-		i := sort.Search(len(r.frames), func(i int) bool {
-			return r.frames[i].Start+r.frames[i].DecompressedSize > offset
-		})
-		if i == len(r.frames) {
-			return io.NopCloser(bytes.NewReader(nil)), nil
-		}
-		frames := r.frames[i:]
-		if !fitsInMemory(frames) {
-			frame := frames[0]
-			last := r.frames[len(r.frames)-1]
-			stream, err := newDecodeCloser(io.NopCloser(io.NewSectionReader(r.ra, frame.Offset, last.Offset+last.CompressedSize-frame.Offset)))
-			if err != nil {
-				return nil, err
-			}
-			return discard(stream, offset-frame.Start)
-		}
-		return newFrameStream(ctx, r.ra, frames, offset-frames[0].Start), nil
-	default:
-		var src io.ReadCloser
-		if r.stream != nil {
-			var err error
-			src, err = r.stream()
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			src = io.NopCloser(io.NewSectionReader(r.ra, 0, r.size))
-		}
-		stream, err := newDecodeCloser(src)
+	if r.kind == KindPlain {
+		return io.NopCloser(io.NewSectionReader(contextReaderAt{ctx, r.ra}, min(offset, r.size), max(r.size-offset, 0))), nil
+	}
+	i := sort.Search(len(r.frames), func(i int) bool {
+		return r.frames[i].Start+r.frames[i].DecompressedSize > offset
+	})
+	if i == len(r.frames) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	frames := r.frames[i:]
+	if !fitsInMemory(frames) {
+		frame := frames[0]
+		last := r.frames[len(r.frames)-1]
+		stream, err := newDecodeCloser(io.NopCloser(io.NewSectionReader(contextReaderAt{ctx, r.ra}, frame.Offset, last.Offset+last.CompressedSize-frame.Offset)))
 		if err != nil {
 			return nil, err
 		}
-		return discard(stream, offset)
+		return discard(stream, offset-frame.Start)
 	}
+	return newFrameStream(ctx, r.ra, frames, offset-frames[0].Start), nil
 }
 
 type decodeCloser struct {
 	*zstd.Decoder
-	src io.Closer
+	src       io.Closer
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func (d decodeCloser) Close() error {
-	ReturnDecoder(d.Decoder)
-	return d.src.Close()
+func (d *decodeCloser) Close() error {
+	d.closeOnce.Do(func() {
+		ReturnDecoder(d.Decoder)
+		d.Decoder = nil
+		d.closeErr = d.src.Close()
+	})
+	return d.closeErr
 }
 
 func newDecodeCloser(src io.ReadCloser) (io.ReadCloser, error) {
@@ -175,7 +159,7 @@ func newDecodeCloser(src io.ReadCloser) (io.ReadCloser, error) {
 		_ = src.Close()
 		return nil, fmt.Errorf("open zstd stream: %w", err)
 	}
-	return decodeCloser{decoder, src}, nil
+	return &decodeCloser{Decoder: decoder, src: src}, nil
 }
 
 func discard(rc io.ReadCloser, n int64) (io.ReadCloser, error) {
@@ -229,7 +213,7 @@ func (r *Reader) ReadLines(ctx context.Context, from int64, count int) ([]Line, 
 // lineStart positions a buffered stream at line `from` using zero-alloc skipping.
 func (r *Reader) lineStart(ctx context.Context, from int64) (*bufio.Reader, io.ReadCloser, int64, error) {
 	offset, line, target := int64(0), int64(1), from-1
-	if target > 0 && r.kind == KindSeekable && r.frames[0].Lines >= 0 {
+	if target > 0 && r.kind == KindSeekable {
 		i := sort.Search(len(r.frames), func(i int) bool {
 			return r.frames[i].LinesBefore+r.frames[i].Lines >= target
 		})
@@ -261,9 +245,9 @@ func (r *Reader) lineStart(ctx context.Context, from int64) (*bufio.Reader, io.R
 	return br, rc, line, nil
 }
 
-// TotalLines counts lines; seekable objects with a line index answer without decoding.
+// TotalLines counts lines using the archive index when compressed.
 func (r *Reader) TotalLines(ctx context.Context) (int64, error) {
-	if r.kind == KindSeekable && r.frames[0].Lines >= 0 {
+	if r.kind == KindSeekable {
 		last := r.frames[len(r.frames)-1]
 		total := last.LinesBefore + last.Lines
 		// A final line without a trailing newline still counts.
@@ -274,30 +258,38 @@ func (r *Reader) TotalLines(ctx context.Context) (int64, error) {
 			}
 			defer rc.Close()
 			var b [1]byte
-			if n, _ := io.ReadFull(rc, b[:]); n == 1 && b[0] != '\n' {
+			n, err := io.ReadFull(rc, b[:])
+			if err != nil {
+				return 0, err
+			}
+			if n == 1 && b[0] != '\n' {
 				total++
 			}
 		}
 		return total, nil
 	}
-	if r.kind == KindPlain {
-		return countPlainLines(ctx, r.ra, r.size)
-	}
-	rc, err := r.openAt(ctx, 0)
-	if err != nil {
-		return 0, err
-	}
-	defer rc.Close()
-	return countLines(strata.ContextReader(ctx, rc))
+	return countPlainLines(ctx, r.ra, r.size)
 }
 
 // readLine returns one line without its terminator, truncated to MaxLineBytes.
 // It returns io.EOF with the final unterminated line, if any.
 func readLine(br *bufio.Reader) (string, bool, error) {
-	var buf []byte
-	total := 0
+	chunk, err := br.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		body := chunk
+		if err == nil {
+			body = chunk[:len(chunk)-1]
+		}
+		truncated := len(body) > MaxLineBytes
+		if truncated {
+			body = body[:MaxLineBytes]
+		}
+		return string(bytes.TrimSuffix(body, []byte{'\r'})), truncated, err
+	}
+	buf := append([]byte(nil), chunk[:min(len(chunk), MaxLineBytes)]...)
+	total := len(chunk)
 	for {
-		chunk, err := br.ReadSlice('\n')
+		chunk, err = br.ReadSlice('\n')
 		body := chunk
 		if err == nil {
 			body = chunk[:len(chunk)-1]

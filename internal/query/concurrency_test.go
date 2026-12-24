@@ -69,7 +69,7 @@ func TestConcurrentSearchPagesMatchSerial(t *testing.T) {
 		archives.files = append(archives.files, &strata.File{
 			ID: int64(i + 1), MachineID: "m1", SourceName: "api", Name: fmt.Sprintf("cold-%d.log", i),
 			Metadata: strata.FileMetadata{Size: int64(len(text)), BirthTime: int64(1000 - i)},
-			Object:   strata.ArchivedObject{Key: key, Size: int64(len(objects.data[key])), Compressed: true, Seekable: true},
+			Object:   strata.ArchivedObject{Key: key, Size: int64(len(objects.data[key])), Compressed: true},
 		})
 	}
 	nodes := NewLocalNodes(NewLocal("m1", dirStore{"api": dir}))

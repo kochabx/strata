@@ -14,6 +14,7 @@ func newSearchCommand() *cobra.Command {
 	var regex, raw, once bool
 	var before, after, context, maxMatches int
 	var scope, cursor string
+	var fields []string
 	command := &cobra.Command{
 		GroupID: fileGroup,
 		Use:     "search TEXT",
@@ -38,7 +39,7 @@ func newSearchCommand() *cobra.Command {
 				}
 			}
 			req := app.SearchRequest{
-				Scope: parsed, Filter: filter.Filter,
+				Scope: parsed, Filter: filter.Filter, Fields: fields,
 				Before: before, After: after, MaxMatches: maxMatches,
 				Cursor: cursor, Raw: raw,
 			}
@@ -111,6 +112,7 @@ func newSearchCommand() *cobra.Command {
 	maxMatchesUsage := fmt.Sprintf("每次请求返回的匹配总数（1–%d，不传时由服务端决定，默认 %d）",
 		app.MaxMatchesLimit, app.DefaultMaxMatches)
 	command.Flags().IntVar(&maxMatches, "max-matches", 0, maxMatchesUsage)
+	command.Flags().StringSliceVar(&fields, "fields", nil, "仅保留 JSON 匹配行中的指定字段（逗号分隔或重复传入）")
 	command.Flags().StringVar(&cursor, "cursor", "", "从上次输出的游标继续")
 	command.Flags().BoolVar(&once, "once", false, "只执行一次请求，输出续扫游标")
 	command.Flags().BoolVar(&raw, "raw", false, "跳过脱敏（仅本地配置模式）")
@@ -212,5 +214,5 @@ func newCatCommand() *cobra.Command {
 }
 
 func init() {
-	rootCmd.AddCommand(newSearchCommand(), newCatCommand())
+	rootCmd.AddCommand(newSearchCommand(), newAggregateCommand(), newCatCommand())
 }

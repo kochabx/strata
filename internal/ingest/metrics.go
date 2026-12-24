@@ -41,6 +41,10 @@ func (m *fileUploadMetrics) log(taskID string, file *strata.PreparedArchive) {
 	case m.outcome == uploadSkipped:
 		level = slog.LevelDebug
 	}
+	logger := log.Default().Slog()
+	if !logger.Enabled(context.Background(), level) {
+		return
+	}
 	bytes := file.UploadStats
 	attrs := []any{
 		"task_id", taskID,
@@ -84,7 +88,7 @@ func (m *fileUploadMetrics) log(taskID string, file *strata.PreparedArchive) {
 	if m.failure != nil {
 		attrs = append(attrs, "error", m.failure)
 	}
-	log.Default().Slog().Log(context.Background(), level, "Archive file transfer statistics", attrs...)
+	logger.Log(context.Background(), level, "Archive file transfer statistics", attrs...)
 }
 
 func bytesPerSecond(size int64, elapsed time.Duration) float64 {
