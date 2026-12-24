@@ -64,3 +64,37 @@ func BenchmarkArchivePipeline(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkDiskPressureArchive(b *testing.B) {
+	previous := log.Default()
+	log.SetDefault(log.New(log.WithWriter(io.Discard)))
+	b.Cleanup(func() { log.SetDefault(previous) })
+	dir := b.TempDir()
+	const files = 64
+	const fileBytes = 8 << 10
+	for i := range files {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("disk-%03d.log", i)), bytes.Repeat([]byte("x"), fileBytes), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	locker := fs.NewFileLocker()
+	store := benchmarkObjectStore{}
+	service, err := NewService(Config{Sources: []strata.SourceConfig{{Name: "logs", Path: dir}}}, noopFileRepository{}, store,
+		fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), NewPusher(store, nil, nil),
+		WithDiskUsage(func(string) (*strata.DiskUsage, error) {
+			return &strata.DiskUsage{UsedPercent: 90, Available: 100 << 20}, nil
+		}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(service.Close)
+	b.SetBytes(files * fileBytes)
+	b.ReportAllocs()
+	for b.Loop() {
+		result, err := service.Run(b.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "logs", DiskLowWatermark: 70})
+		if err != nil || result.Stats.Pushed != files {
+			b.Fatalf("archive result=%+v err=%v", result, err)
+		}
+	}
+	b.ReportMetric(float64(service.DiskChecks())/float64(b.N), "disk-checks/op")
+}

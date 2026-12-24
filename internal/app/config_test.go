@@ -5,14 +5,18 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	kitapp "github.com/kochabx/kit/app"
 	"github.com/kochabx/strata/internal/config"
+	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestSourceMappingSeparatesReclaimPolicies(t *testing.T) {
@@ -175,6 +179,81 @@ func TestOnlineRolesAssembleWithoutArchiveDependencies(t *testing.T) {
 			}
 			if err != nil || application == nil || cleanup == nil {
 				t.Fatalf("online role did not assemble: %v", err)
+			}
+		})
+	}
+}
+
+func TestStdioQueryProtocol(t *testing.T) {
+	if path := os.Getenv("STRATA_TEST_STDIO_CONFIG"); path != "" {
+		if err := RunMCP(t.Context(), path, nil); err != nil {
+			_, _ = os.Stderr.WriteString(err.Error())
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "strata.yaml")
+	if err := os.WriteFile(path, []byte("mode: online\nsources:\n  - name: logs\n    path: "+dir+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStdioQueryProtocol$")
+	command.Env = append(os.Environ(), "STRATA_TEST_STDIO_CONFIG="+path)
+	command.Stderr = os.Stderr
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "stdio-test"}, nil)
+	session, err := client.Connect(t.Context(), &mcpsdk.CommandTransport{Command: command}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := session.ListTools(t.Context(), nil)
+	if err != nil || len(result.Tools) != 4 {
+		t.Errorf("stdio tools=%+v err=%v", result, err)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	router, _, cleanup, err := initializeQueryRuntime(t.Context(), path)
+	if err != nil || router == nil {
+		t.Fatalf("query runtime: %v", err)
+	}
+	cleanup()
+	cleanup()
+}
+
+func TestQueryResourcesUnwindInOrder(t *testing.T) {
+	failure := errors.New("startup failure")
+	for _, scenario := range []struct {
+		name                  string
+		backendErr, routerErr error
+		want                  []string
+	}{
+		{name: "backend failure", backendErr: failure},
+		{name: "router failure", routerErr: failure, want: []string{"backend"}},
+		{name: "shutdown", want: []string{"router", "backend"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var events []string
+			router, closeResources, err := openQueryResources(func() (archiveBackend, func(), error) {
+				return archiveBackend{}, func() { events = append(events, "backend") }, scenario.backendErr
+			}, func(archiveBackend) (*query.Router, func(), error) {
+				if scenario.backendErr != nil {
+					t.Fatal("router opened after backend failure")
+				}
+				return &query.Router{}, func() { events = append(events, "router") }, scenario.routerErr
+			})
+			if scenario.backendErr != nil || scenario.routerErr != nil {
+				if !errors.Is(err, failure) || router != nil || closeResources != nil {
+					t.Fatalf("unexpected assembly result: %v", err)
+				}
+			} else {
+				if err != nil || router == nil || closeResources == nil {
+					t.Fatalf("assembly failed: %v", err)
+				}
+				closeResources()
+				closeResources()
+			}
+			if !slices.Equal(events, scenario.want) {
+				t.Fatalf("close order=%v want=%v", events, scenario.want)
 			}
 		})
 	}

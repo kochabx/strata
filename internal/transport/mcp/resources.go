@@ -35,7 +35,7 @@ func (t *tools) sources(ctx context.Context, principal *strata.Principal) (Sourc
 	}
 	for _, node := range nodes {
 		sources := principal.Sources(node.Sources)
-		if len(sources) == 0 && len(node.Sources) > 0 {
+		if len(sources) == 0 {
 			continue
 		}
 		overview.Nodes = append(overview.Nodes, NodeOverview{
@@ -62,7 +62,7 @@ func investigatePrompt(symptom, source, since string) string {
 	}
 	return fmt.Sprintf(`Investigate this target across Strata-managed files: %s
 
-1. %s %s Call search_content with text or regex. Include before_lines/after_lines when surrounding context helps; omit them for exact lookups.
+1. %s %s Call search_content with text or regex (use output_mode="files_only" first on broad searches to locate high-hit files). Include before_lines/after_lines when surrounding context helps; omit them for exact lookups.
 2. While cursor is non-null, repeat the call with identical arguments. Report any coverage gaps from issues.
 3. Use read_file with the returned source, name, machine_id, or archive_id (and from/count or tail) to inspect surrounding lines.
 4. Summarize findings with file paths, line numbers, and relevant excerpts.`, symptom, scope, window)

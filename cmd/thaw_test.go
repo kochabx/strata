@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"testing"
+	"time"
 
 	"github.com/kochabx/strata/internal/app"
 	"github.com/kochabx/strata/internal/strata"
+	"github.com/spf13/cobra"
 )
 
 func TestThawCommand(t *testing.T) {
@@ -41,11 +43,14 @@ func TestThawCommand(t *testing.T) {
 				}
 				return emit(app.ThawResult{Source: "global", Status: strata.ThawStatus{State: strata.ThawInProgress}})
 			})
+			parent := &cobra.Command{Use: "storage"}
+			parent.PersistentFlags().Duration("timeout", 2*time.Minute, "")
+			parent.AddCommand(command)
 			var out bytes.Buffer
-			command.SetOut(&out)
-			command.SetErr(&out)
-			command.SetArgs(tc.args)
-			err := command.Execute()
+			parent.SetOut(&out)
+			parent.SetErr(&out)
+			parent.SetArgs(append([]string{"thaw"}, tc.args...))
+			err := parent.Execute()
 			if (err == nil) != tc.valid || called != tc.valid {
 				t.Fatalf("called=%v err=%v output=%s", called, err, out.String())
 			}

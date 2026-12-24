@@ -57,6 +57,9 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped != nil {
+		return fmt.Errorf("scheduler is stopping")
+	}
 	if s.cancel != nil {
 		return nil
 	}

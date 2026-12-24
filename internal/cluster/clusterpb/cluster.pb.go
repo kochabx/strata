@@ -595,12 +595,14 @@ type ScanRequest struct {
 	AfterLines  int32  `protobuf:"varint,6,opt,name=after_lines,json=afterLines,proto3" json:"after_lines,omitempty"`
 	MaxMatches  int32  `protobuf:"varint,7,opt,name=max_matches,json=maxMatches,proto3" json:"max_matches,omitempty"`
 	// Budget for this slice; the scan stops early and returns `next`.
-	MaxBytes      int64         `protobuf:"varint,8,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
-	TimeoutMs     int64         `protobuf:"varint,9,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
-	Start         *ScanPosition `protobuf:"bytes,10,opt,name=start,proto3" json:"start,omitempty"`
-	Redact        []*RedactRule `protobuf:"bytes,11,rep,name=redact,proto3" json:"redact,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MaxBytes        int64         `protobuf:"varint,8,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
+	TimeoutMs       int64         `protobuf:"varint,9,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
+	Start           *ScanPosition `protobuf:"bytes,10,opt,name=start,proto3" json:"start,omitempty"`
+	Redact          []*RedactRule `protobuf:"bytes,11,rep,name=redact,proto3" json:"redact,omitempty"`
+	SummaryOnly     bool          `protobuf:"varint,12,opt,name=summary_only,json=summaryOnly,proto3" json:"summary_only,omitempty"`
+	SkipThroughLine int64         `protobuf:"varint,13,opt,name=skip_through_line,json=skipThroughLine,proto3" json:"skip_through_line,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ScanRequest) Reset() {
@@ -710,6 +712,20 @@ func (x *ScanRequest) GetRedact() []*RedactRule {
 	return nil
 }
 
+func (x *ScanRequest) GetSummaryOnly() bool {
+	if x != nil {
+		return x.SummaryOnly
+	}
+	return false
+}
+
+func (x *ScanRequest) GetSkipThroughLine() int64 {
+	if x != nil {
+		return x.SkipThroughLine
+	}
+	return 0
+}
+
 type ScanResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Hits  []*Match               `protobuf:"bytes,1,rep,name=hits,proto3" json:"hits,omitempty"`
@@ -718,6 +734,7 @@ type ScanResponse struct {
 	// Set when the slice stopped early; scanning from it leaves no gap.
 	Next          *ScanPosition `protobuf:"bytes,3,opt,name=next,proto3" json:"next,omitempty"`
 	ScannedBytes  int64         `protobuf:"varint,4,opt,name=scanned_bytes,json=scannedBytes,proto3" json:"scanned_bytes,omitempty"`
+	Summary       *ScanSummary  `protobuf:"bytes,5,opt,name=summary,proto3" json:"summary,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -780,6 +797,73 @@ func (x *ScanResponse) GetScannedBytes() int64 {
 	return 0
 }
 
+func (x *ScanResponse) GetSummary() *ScanSummary {
+	if x != nil {
+		return x.Summary
+	}
+	return nil
+}
+
+type ScanSummary struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Count         int32                  `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"`
+	FirstLine     int64                  `protobuf:"varint,2,opt,name=first_line,json=firstLine,proto3" json:"first_line,omitempty"`
+	LastLine      int64                  `protobuf:"varint,3,opt,name=last_line,json=lastLine,proto3" json:"last_line,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ScanSummary) Reset() {
+	*x = ScanSummary{}
+	mi := &file_cluster_v1_cluster_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ScanSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ScanSummary) ProtoMessage() {}
+
+func (x *ScanSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_cluster_v1_cluster_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ScanSummary.ProtoReflect.Descriptor instead.
+func (*ScanSummary) Descriptor() ([]byte, []int) {
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ScanSummary) GetCount() int32 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+func (x *ScanSummary) GetFirstLine() int64 {
+	if x != nil {
+		return x.FirstLine
+	}
+	return 0
+}
+
+func (x *ScanSummary) GetLastLine() int64 {
+	if x != nil {
+		return x.LastLine
+	}
+	return 0
+}
+
 type ReadRequest struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Source string                 `protobuf:"bytes,1,opt,name=source,proto3" json:"source,omitempty"`
@@ -795,7 +879,7 @@ type ReadRequest struct {
 
 func (x *ReadRequest) Reset() {
 	*x = ReadRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[9]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -807,7 +891,7 @@ func (x *ReadRequest) String() string {
 func (*ReadRequest) ProtoMessage() {}
 
 func (x *ReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[9]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -820,7 +904,7 @@ func (x *ReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadRequest.ProtoReflect.Descriptor instead.
 func (*ReadRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{9}
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ReadRequest) GetSource() string {
@@ -875,7 +959,7 @@ type ReadResponse struct {
 
 func (x *ReadResponse) Reset() {
 	*x = ReadResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[10]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -887,7 +971,7 @@ func (x *ReadResponse) String() string {
 func (*ReadResponse) ProtoMessage() {}
 
 func (x *ReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[10]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -900,7 +984,7 @@ func (x *ReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadResponse.ProtoReflect.Descriptor instead.
 func (*ReadResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{10}
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ReadResponse) GetFile() *FileInfo {
@@ -929,7 +1013,7 @@ type FollowRequest struct {
 
 func (x *FollowRequest) Reset() {
 	*x = FollowRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[11]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -941,7 +1025,7 @@ func (x *FollowRequest) String() string {
 func (*FollowRequest) ProtoMessage() {}
 
 func (x *FollowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[11]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -954,7 +1038,7 @@ func (x *FollowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowRequest.ProtoReflect.Descriptor instead.
 func (*FollowRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{11}
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *FollowRequest) GetSource() string {
@@ -995,7 +1079,7 @@ type FollowChunk struct {
 
 func (x *FollowChunk) Reset() {
 	*x = FollowChunk{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[12]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1007,7 +1091,7 @@ func (x *FollowChunk) String() string {
 func (*FollowChunk) ProtoMessage() {}
 
 func (x *FollowChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[12]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1020,7 +1104,7 @@ func (x *FollowChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowChunk.ProtoReflect.Descriptor instead.
 func (*FollowChunk) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{12}
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *FollowChunk) GetLines() []*TextLine {
@@ -1045,7 +1129,7 @@ type InfoRequest struct {
 
 func (x *InfoRequest) Reset() {
 	*x = InfoRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[13]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1057,7 +1141,7 @@ func (x *InfoRequest) String() string {
 func (*InfoRequest) ProtoMessage() {}
 
 func (x *InfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[13]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1070,7 +1154,7 @@ func (x *InfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InfoRequest.ProtoReflect.Descriptor instead.
 func (*InfoRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{13}
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{14}
 }
 
 type InfoResponse struct {
@@ -1085,7 +1169,7 @@ type InfoResponse struct {
 
 func (x *InfoResponse) Reset() {
 	*x = InfoResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[14]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1097,7 +1181,7 @@ func (x *InfoResponse) String() string {
 func (*InfoResponse) ProtoMessage() {}
 
 func (x *InfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[14]
+	mi := &file_cluster_v1_cluster_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1110,7 +1194,7 @@ func (x *InfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InfoResponse.ProtoReflect.Descriptor instead.
 func (*InfoResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{14}
+	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *InfoResponse) GetMachineId() string {
@@ -1201,7 +1285,7 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\x10source_snapshots\x18\x03 \x03(\v22.cluster.v1.ListFilesResponse.SourceSnapshotsEntryR\x0fsourceSnapshots\x1aB\n" +
 	"\x14SourceSnapshotsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe4\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb3\x03\n" +
 	"\vScanRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1217,12 +1301,20 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"timeout_ms\x18\t \x01(\x03R\ttimeoutMs\x12.\n" +
 	"\x05start\x18\n" +
 	" \x01(\v2\x18.cluster.v1.ScanPositionR\x05start\x12.\n" +
-	"\x06redact\x18\v \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\"\x9c\x01\n" +
+	"\x06redact\x18\v \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\x12!\n" +
+	"\fsummary_only\x18\f \x01(\bR\vsummaryOnly\x12*\n" +
+	"\x11skip_through_line\x18\r \x01(\x03R\x0fskipThroughLine\"\xcf\x01\n" +
 	"\fScanResponse\x12%\n" +
 	"\x04hits\x18\x01 \x03(\v2\x11.cluster.v1.MatchR\x04hits\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04more\x12,\n" +
 	"\x04next\x18\x03 \x01(\v2\x18.cluster.v1.ScanPositionR\x04next\x12#\n" +
-	"\rscanned_bytes\x18\x04 \x01(\x03R\fscannedBytes\"\xa7\x01\n" +
+	"\rscanned_bytes\x18\x04 \x01(\x03R\fscannedBytes\x121\n" +
+	"\asummary\x18\x05 \x01(\v2\x17.cluster.v1.ScanSummaryR\asummary\"_\n" +
+	"\vScanSummary\x12\x14\n" +
+	"\x05count\x18\x01 \x01(\x05R\x05count\x12\x1d\n" +
+	"\n" +
+	"first_line\x18\x02 \x01(\x03R\tfirstLine\x12\x1b\n" +
+	"\tlast_line\x18\x03 \x01(\x03R\blastLine\"\xa7\x01\n" +
 	"\vReadRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1268,7 +1360,7 @@ func file_cluster_v1_cluster_proto_rawDescGZIP() []byte {
 	return file_cluster_v1_cluster_proto_rawDescData
 }
 
-var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_cluster_v1_cluster_proto_goTypes = []any{
 	(*FileInfo)(nil),              // 0: cluster.v1.FileInfo
 	(*RedactRule)(nil),            // 1: cluster.v1.RedactRule
@@ -1279,47 +1371,49 @@ var file_cluster_v1_cluster_proto_goTypes = []any{
 	(*ListFilesResponse)(nil),     // 6: cluster.v1.ListFilesResponse
 	(*ScanRequest)(nil),           // 7: cluster.v1.ScanRequest
 	(*ScanResponse)(nil),          // 8: cluster.v1.ScanResponse
-	(*ReadRequest)(nil),           // 9: cluster.v1.ReadRequest
-	(*ReadResponse)(nil),          // 10: cluster.v1.ReadResponse
-	(*FollowRequest)(nil),         // 11: cluster.v1.FollowRequest
-	(*FollowChunk)(nil),           // 12: cluster.v1.FollowChunk
-	(*InfoRequest)(nil),           // 13: cluster.v1.InfoRequest
-	(*InfoResponse)(nil),          // 14: cluster.v1.InfoResponse
-	nil,                           // 15: cluster.v1.ListFilesResponse.SourceSnapshotsEntry
-	(*timestamppb.Timestamp)(nil), // 16: google.protobuf.Timestamp
+	(*ScanSummary)(nil),           // 9: cluster.v1.ScanSummary
+	(*ReadRequest)(nil),           // 10: cluster.v1.ReadRequest
+	(*ReadResponse)(nil),          // 11: cluster.v1.ReadResponse
+	(*FollowRequest)(nil),         // 12: cluster.v1.FollowRequest
+	(*FollowChunk)(nil),           // 13: cluster.v1.FollowChunk
+	(*InfoRequest)(nil),           // 14: cluster.v1.InfoRequest
+	(*InfoResponse)(nil),          // 15: cluster.v1.InfoResponse
+	nil,                           // 16: cluster.v1.ListFilesResponse.SourceSnapshotsEntry
+	(*timestamppb.Timestamp)(nil), // 17: google.protobuf.Timestamp
 }
 var file_cluster_v1_cluster_proto_depIdxs = []int32{
-	16, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
+	17, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
 	3,  // 1: cluster.v1.Match.before:type_name -> cluster.v1.TextLine
 	3,  // 2: cluster.v1.Match.after:type_name -> cluster.v1.TextLine
 	0,  // 3: cluster.v1.ListFilesResponse.files:type_name -> cluster.v1.FileInfo
-	15, // 4: cluster.v1.ListFilesResponse.source_snapshots:type_name -> cluster.v1.ListFilesResponse.SourceSnapshotsEntry
+	16, // 4: cluster.v1.ListFilesResponse.source_snapshots:type_name -> cluster.v1.ListFilesResponse.SourceSnapshotsEntry
 	2,  // 5: cluster.v1.ScanRequest.start:type_name -> cluster.v1.ScanPosition
 	1,  // 6: cluster.v1.ScanRequest.redact:type_name -> cluster.v1.RedactRule
 	4,  // 7: cluster.v1.ScanResponse.hits:type_name -> cluster.v1.Match
 	2,  // 8: cluster.v1.ScanResponse.next:type_name -> cluster.v1.ScanPosition
-	1,  // 9: cluster.v1.ReadRequest.redact:type_name -> cluster.v1.RedactRule
-	0,  // 10: cluster.v1.ReadResponse.file:type_name -> cluster.v1.FileInfo
-	3,  // 11: cluster.v1.ReadResponse.lines:type_name -> cluster.v1.TextLine
-	2,  // 12: cluster.v1.FollowRequest.start:type_name -> cluster.v1.ScanPosition
-	1,  // 13: cluster.v1.FollowRequest.redact:type_name -> cluster.v1.RedactRule
-	3,  // 14: cluster.v1.FollowChunk.lines:type_name -> cluster.v1.TextLine
-	2,  // 15: cluster.v1.FollowChunk.next:type_name -> cluster.v1.ScanPosition
-	13, // 16: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
-	5,  // 17: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
-	7,  // 18: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
-	9,  // 19: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
-	11, // 20: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
-	14, // 21: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
-	6,  // 22: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
-	8,  // 23: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
-	10, // 24: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
-	12, // 25: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
-	21, // [21:26] is the sub-list for method output_type
-	16, // [16:21] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	9,  // 9: cluster.v1.ScanResponse.summary:type_name -> cluster.v1.ScanSummary
+	1,  // 10: cluster.v1.ReadRequest.redact:type_name -> cluster.v1.RedactRule
+	0,  // 11: cluster.v1.ReadResponse.file:type_name -> cluster.v1.FileInfo
+	3,  // 12: cluster.v1.ReadResponse.lines:type_name -> cluster.v1.TextLine
+	2,  // 13: cluster.v1.FollowRequest.start:type_name -> cluster.v1.ScanPosition
+	1,  // 14: cluster.v1.FollowRequest.redact:type_name -> cluster.v1.RedactRule
+	3,  // 15: cluster.v1.FollowChunk.lines:type_name -> cluster.v1.TextLine
+	2,  // 16: cluster.v1.FollowChunk.next:type_name -> cluster.v1.ScanPosition
+	14, // 17: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
+	5,  // 18: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
+	7,  // 19: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
+	10, // 20: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
+	12, // 21: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
+	15, // 22: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
+	6,  // 23: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
+	8,  // 24: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
+	11, // 25: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
+	13, // 26: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
+	22, // [22:27] is the sub-list for method output_type
+	17, // [17:22] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_cluster_v1_cluster_proto_init() }
@@ -1333,7 +1427,7 @@ func file_cluster_v1_cluster_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cluster_v1_cluster_proto_rawDesc), len(file_cluster_v1_cluster_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   16,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

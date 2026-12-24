@@ -36,15 +36,21 @@ const inventorySpaceCheckInterval = 256 << 10
 
 func (w *inventoryWriter) Write(p []byte) (int, error) {
 	b := w.budget
+	reserved := false
 	if b != nil {
 		if err := b.checkAndPrepare(w.file, int64(len(p)), &w.sinceCheck); err != nil {
 			return 0, err
 		}
+		reserved = true
 	}
 	n, err := w.file.Write(p)
-	if b != nil && n > 0 {
-		b.addUsed(int64(n))
-		w.sinceCheck += int64(n)
+	if b != nil {
+		if reserved {
+			b.releaseReserved(int64(len(p)) - int64(n))
+		}
+		if n > 0 {
+			w.sinceCheck += int64(n)
+		}
 	}
 	return n, err
 }
@@ -56,15 +62,19 @@ func (b *inventoryBudget) checkAndPrepare(file *os.File, next int64, sinceCheck 
 		b.mu.Unlock()
 		return fmt.Errorf("reconcile temporary storage limit exceeded: used=%d next=%d limit=%d", used, next, limit)
 	}
+	b.used += next
+	b.peak = max(b.peak, b.used)
 	minFree, diskSpace := b.options.MinFreeBytes, b.options.DiskSpace
 	b.mu.Unlock()
 
 	if minFree > 0 && (*sinceCheck == 0 || *sinceCheck >= inventorySpaceCheckInterval) {
 		available, err := diskSpace(file)
 		if err != nil {
+			b.releaseReserved(next)
 			return fmt.Errorf("inspect reconcile temporary space: %w", err)
 		}
 		if available < uint64(minFree)+uint64(next) {
+			b.releaseReserved(next)
 			return fmt.Errorf("reconcile temporary space below reserve: available=%d reserve=%d", available, minFree)
 		}
 		*sinceCheck = 0
@@ -72,10 +82,12 @@ func (b *inventoryBudget) checkAndPrepare(file *os.File, next int64, sinceCheck 
 	return nil
 }
 
-func (b *inventoryBudget) addUsed(n int64) {
+func (b *inventoryBudget) releaseReserved(n int64) {
+	if n <= 0 {
+		return
+	}
 	b.mu.Lock()
-	b.used += n
-	b.peak = max(b.peak, b.used)
+	b.used = max(0, b.used-n)
 	b.mu.Unlock()
 }
 

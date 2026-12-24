@@ -117,6 +117,8 @@ message ScanRequest {
   int64 timeout_ms = 9;
   ScanPosition start = 10;
   repeated RedactRule redact = 11;
+  bool summary_only = 12;
+  int64 skip_through_line = 13;
 }
 
 message ScanResponse {
@@ -126,6 +128,13 @@ message ScanResponse {
   // Set when the slice stopped early; scanning from it leaves no gap.
   ScanPosition next = 3;
   int64 scanned_bytes = 4;
+  ScanSummary summary = 5;
+}
+
+message ScanSummary {
+  int32 count = 1;
+  int64 first_line = 2;
+  int64 last_line = 3;
 }
 
 message ReadRequest {

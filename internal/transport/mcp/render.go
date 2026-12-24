@@ -1,10 +1,8 @@
 package mcp
 
 import (
-	"encoding/json/v2"
 	"fmt"
 	"time"
-	"unicode/utf8"
 
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
@@ -32,15 +30,17 @@ type SearchMatch struct {
 	After  []SearchLine `json:"after,omitzero"`
 }
 
-// SearchedFile groups matching lines under their source file.
+// SearchedFile groups matching lines (or summary counts) under their source file.
 type SearchedFile struct {
-	Source      string          `json:"source"`
-	MachineID   string          `json:"machine_id"`
-	Name        string          `json:"name"`
-	Location    strata.Location `json:"location"`
-	ArchiveID   int64           `json:"archive_id,omitzero"`
-	MoreMatches bool            `json:"more_matches,omitzero"`
-	Matches     []SearchMatch   `json:"matches"`
+	Source     string          `json:"source"`
+	MachineID  string          `json:"machine_id"`
+	Name       string          `json:"name"`
+	Location   strata.Location `json:"location"`
+	ArchiveID  int64           `json:"archive_id,omitzero"`
+	MatchCount int             `json:"match_count,omitzero"`
+	FirstLine  int64           `json:"first_line,omitzero"`
+	LastLine   int64           `json:"last_line,omitzero"`
+	Matches    []SearchMatch   `json:"matches,omitzero"`
 }
 
 // SearchIssue reports a gap in coverage: an unreachable node, an incomplete
@@ -106,10 +106,7 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 	build := func(count int) (SearchContentResult, error) {
 		result := full
 		if count == len(refs) {
-			if page.NextCursor != "" {
-				cursor := toolCursor{Position: page.NextCursor, Partial: result.Coverage == coveragePartial}
-				result.Cursor = new(cursor.encode())
-			}
+			result.Cursor = pageCursor(page.NextCursor, result.Coverage)
 			return result, nil
 		}
 		if count == 0 {
@@ -121,47 +118,19 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 		lastFile := &files[lastRef.fileIdx]
 		if lastRef.matchIdx+1 < len(lastFile.Matches) {
 			lastFile.Matches = lastFile.Matches[:lastRef.matchIdx+1]
-			lastFile.MoreMatches = true
 		}
 		result.Files = files
 		next, err := query.ResumeAfter(lastRef.resume, lastRef.line)
 		if err != nil {
 			return result, err
 		}
-		cursor := toolCursor{Position: next, Partial: result.Coverage == coveragePartial}
-		result.Cursor = new(cursor.encode())
+		result.Cursor = pageCursor(next, result.Coverage)
 		return result, nil
 	}
 
-	result, err := build(len(refs))
-	if err != nil {
+	result, fits, err := fitPage(t, len(refs), build)
+	if err != nil || fits {
 		return result, err
-	}
-	encoded, err := json.Marshal(result)
-	if err != nil || len(encoded) <= t.opts.MaxResultBytes {
-		return result, err
-	}
-
-	low, high, best := 1, len(refs)-1, 0
-	for low <= high {
-		mid := low + (high-low)/2
-		candidate, err := build(mid)
-		if err != nil {
-			return SearchContentResult{}, err
-		}
-		data, err := json.Marshal(candidate)
-		if err != nil {
-			return SearchContentResult{}, err
-		}
-		if len(data) <= t.opts.MaxResultBytes {
-			best = mid
-			low = mid + 1
-		} else {
-			high = mid - 1
-		}
-	}
-	if best > 0 {
-		return build(best)
 	}
 
 	// Even the first match exceeded MaxResultBytes; drop its context and truncate
@@ -174,29 +143,18 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 		return SearchContentResult{}, err
 	}
 	if len(candidate.Files) == 1 && len(candidate.Files[0].Matches) == 1 {
+		match := candidate.Files[0].Matches[0]
+		match.Before, match.After = nil, nil
+		candidate.Files[0].Matches = []SearchMatch{match}
+		if fits, err := t.fitsFileResult(candidate); err != nil || fits {
+			return candidate, err
+		}
 		m := &candidate.Files[0].Matches[0]
-		m.Before = nil
-		m.After = nil
-		data, err := json.Marshal(candidate)
-		if err != nil {
-			return SearchContentResult{}, err
-		}
-		if len(data) <= t.opts.MaxResultBytes {
-			return candidate, nil
-		}
 		m.Truncated = true
 		for len(m.Text) > 0 {
-			end := len(m.Text) / 2
-			for end > 0 && !utf8.RuneStart(m.Text[end]) {
-				end--
-			}
-			m.Text = m.Text[:end]
-			data, err := json.Marshal(candidate)
-			if err != nil {
-				return SearchContentResult{}, err
-			}
-			if len(data) <= t.opts.MaxResultBytes {
-				return candidate, nil
+			m.Text = halveText(m.Text)
+			if fits, err := t.fitsFileResult(candidate); err != nil || fits {
+				return candidate, err
 			}
 		}
 	}
@@ -215,31 +173,21 @@ func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResu
 	var refs []matchRef
 	result := SearchContentResult{
 		Files:  []SearchedFile{},
-		Issues: []SearchIssue{},
+		Issues: fileListIssues(page.Warnings),
 	}
 
-	result.Issues = append(result.Issues, fileListIssues(page.Warnings)...)
 	for _, file := range page.Files {
-		if file.Error != "" {
-			result.Issues = append(result.Issues, SearchIssue{
-				Code:      "file_unreadable",
-				Source:    file.Source,
-				MachineID: file.MachineID,
-				File:      file.Name,
-				Message:   file.Error,
-			})
-		}
+		result.Issues = appendFileIssue(result.Issues, file)
 		if len(file.Matches) == 0 {
 			continue
 		}
 		sf := SearchedFile{
-			Source:      file.Source,
-			MachineID:   file.MachineID,
-			Name:        file.Name,
-			Location:    file.Location,
-			ArchiveID:   file.ID,
-			MoreMatches: file.MoreMatches,
-			Matches:     make([]SearchMatch, 0, len(file.Matches)),
+			Source:    file.Source,
+			MachineID: file.MachineID,
+			Name:      file.Name,
+			Location:  file.Location,
+			ArchiveID: file.ID,
+			Matches:   make([]SearchMatch, 0, len(file.Matches)),
 		}
 		fileIdx := len(result.Files)
 		for matchIdx, hit := range file.Matches {
@@ -253,13 +201,27 @@ func formatSearchPage(page query.SearchResult, priorGap bool) (SearchContentResu
 		}
 		result.Files = append(result.Files, sf)
 	}
-	if priorGap {
-		result.Issues = append(result.Issues, SearchIssue{
-			Code:    "previous_page_incomplete",
-			Message: "An earlier page had incomplete coverage",
-		})
-	}
+	result.Issues = appendPriorGap(result.Issues, priorGap)
 	return result, refs
+}
+
+func appendPriorGap(issues []SearchIssue, priorGap bool) []SearchIssue {
+	if !priorGap {
+		return issues
+	}
+	return append(issues, SearchIssue{
+		Code: "previous_page_incomplete", Message: "An earlier page had incomplete coverage",
+	})
+}
+
+func appendFileIssue(issues []SearchIssue, file query.SearchedFile) []SearchIssue {
+	if file.Error == "" {
+		return issues
+	}
+	return append(issues, SearchIssue{
+		Code: "file_unreadable", Source: file.Source, MachineID: file.MachineID,
+		File: file.Name, Message: file.Error,
+	})
 }
 
 func fileListIssues(warnings []strata.NodeWarning) []SearchIssue {
@@ -276,4 +238,9 @@ func fileListIssues(warnings []strata.NodeWarning) []SearchIssue {
 		})
 	}
 	return issues
+}
+
+type fileSummaryRef struct {
+	resume   string
+	lastLine int64
 }

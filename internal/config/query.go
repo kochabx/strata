@@ -16,8 +16,14 @@ type Query struct {
 	ScanChunkBytes     ByteSize      `json:"scanChunkBytes" default:"256MiB" validate:"min=0"`
 	ScanChunkTimeout   time.Duration `json:"scanChunkTimeout" default:"30s" validate:"min=0"`
 	// SearchConcurrency bounds files (and agents) scanned at once per search page.
-	SearchConcurrency int    `json:"searchConcurrency" default:"4" validate:"min=0,max=10"`
+	SearchConcurrency int    `json:"searchConcurrency" default:"4" validate:"min=0,max=32"`
 	Redact            Redact `json:"redact"`
+	MCP               MCP    `json:"mcp"`
+}
+
+// MCP configures MCP response budgeting.
+type MCP struct {
+	MaxResultBytes ByteSize `json:"maxResultBytes" default:"128KiB" validate:"min=0"`
 }
 
 // QueryCache bounds the in-memory frame cache; zero bytes disables it.
@@ -51,9 +57,12 @@ type RedactRule struct {
 }
 
 // Builtin redaction rule names accepted by query.redact.builtins.
-var RedactBuiltins = []string{"bearer", "kv_secret", "aws_key", "private_key"}
+var RedactBuiltins = []string{strata.RedactBearer, strata.RedactKVSecret, strata.RedactAWSKey, strata.RedactPrivateKey}
 
 func (q Query) validate() error {
+	if q.MCP.MaxResultBytes > 0 && q.MCP.MaxResultBytes.Int64() < 4<<10 {
+		return fmt.Errorf("%w: query.mcp.maxResultBytes must be at least 4KiB", strata.ErrInvalidInput)
+	}
 	if q.Redact.Enabled && len(q.Redact.Builtins) == 0 && len(q.Redact.Rules) == 0 {
 		return fmt.Errorf("%w: query.redact requires at least one builtin or custom rule when enabled", strata.ErrInvalidInput)
 	}

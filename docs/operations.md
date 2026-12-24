@@ -12,7 +12,7 @@
 6. 若启用 archivedAction: delete 或 excludedMaxAge，需同时允许目录写入和可写挂载，并先用 push --dry-run 检查规则。
 7. 保持生产者机器标识稳定。DaemonSet 挂载节点 /etc/machine-id，来源名称仍是跨机器共享的逻辑命名空间。
 
-示例位于 examples/kubernetes，提供 ConfigMap、DaemonSet、ClusterIP Service、同命名空间访问的 NetworkPolicy、探针和资源限制。NetworkPolicy 需要网络插件支持；跨命名空间的监控需另加允许规则。HTTP 元数据、指标和 OpenAPI 无内置认证，应只在受控内网暴露；示例关闭 OpenAPI，不提供公网 Ingress。
+示例位于 examples/kubernetes，提供 ConfigMap、DaemonSet、ClusterIP Service、同命名空间访问的 NetworkPolicy、探针和资源限制。NetworkPolicy 需要网络插件支持；跨命名空间的监控需另加允许规则。`/v1/*` 可通过 `server.auth` 启用 Bearer 认证，`/mcp` 始终要求配置独立 MCP Bearer 令牌，`/health`、`/ready`、`/metrics` 与 OpenAPI 保持公开；示例关闭 OpenAPI，不提供公网 Ingress。
 
 Kubernetes 示例不自动执行数据库迁移。部署或升级前，请自行使用迁移账号执行 `strata admin migrate`，完成后再启动或更新 DaemonSet；应用可使用独立的低权限数据库账号。
 
@@ -277,6 +277,7 @@ Helm Chart 默认部署 hybrid 集群。Agent DaemonSet 用共享 PostgreSQL 注
 
 直接使用清单时，从 [Secret 模板](../examples/kubernetes/secret.example.yaml) 创建本地副本，填写凭证和令牌后应用。完成数据库迁移，按节点实际路径调整挂载，再应用 [Agent 清单](../examples/kubernetes/agent.yaml) 和 [Server 清单](../examples/kubernetes/server.yaml)。可用 `kubectl port-forward svc/strata 8080:8080` 验证查询。
 
+```bash
 # 在另一个终端执行，API_TOKEN 为 Secret 中的 API 令牌。
 export STRATA_SERVER=http://127.0.0.1:8080
 export STRATA_TOKEN="$API_TOKEN"

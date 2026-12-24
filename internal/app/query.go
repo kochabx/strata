@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"io"
+	"sync"
+	"time"
 
 	"github.com/kochabx/strata/internal/cluster"
 	"github.com/kochabx/strata/internal/config"
@@ -62,6 +64,8 @@ func (o objectOpener) ReaderAt(ctx context.Context, key string, size int64) io.R
 	return o.store.RangeReader(ctx, key, size)
 }
 
+func (o objectOpener) RangeReads() int64 { return o.store.RangeReads() }
+
 func (o objectOpener) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	return o.store.Open(ctx, key)
 }
@@ -100,9 +104,20 @@ func newRouter(cfg query.Config, archives query.ArchiveReader, objects query.Obj
 	return query.NewRouter(cfg, query.Deps{Archives: archives, Objects: objects, Thaw: thaw, Nodes: nodes, Jobs: jobs})
 }
 
+func clusterTLSConfig(cfg config.ClusterTLS) cluster.TLSConfig {
+	return cluster.TLSConfig{
+		Enabled:    cfg.Enabled,
+		CertFile:   cfg.CertFile,
+		KeyFile:    cfg.KeyFile,
+		CAFile:     cfg.CAFile,
+		ServerName: cfg.ServerName,
+	}
+}
+
 func clusterClientConfig(cfg config.Cluster) cluster.ClientConfig {
 	return cluster.ClientConfig{
 		Token:       cfg.Token,
+		TLS:         clusterTLSConfig(cfg.TLS),
 		DialTimeout: cfg.Server.DialTimeout,
 		NodeTimeout: cfg.Server.NodeTimeout,
 	}
@@ -135,30 +150,35 @@ func clusterNodesWithDiscovery(cfg config.Cluster) (*cluster.Client, func(), err
 	return client, func() { _ = client.Close(); _ = discovery.Close() }, nil
 }
 
+func newRoleRouter(cfg query.Config, repo *postgres.Repository, store *s3.Store, nodes query.Nodes) *query.Router {
+	if cfg.Mode == strata.ModeOnline {
+		return newRouter(cfg, nil, nil, nil, nodes, nil)
+	}
+	return newRouter(cfg, repo, objectOpener{store}, store, nodes, repoJobs{repo})
+}
+
 func provideServerRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Cluster, repo *postgres.Repository, store *s3.Store) (*serverQuery, func(), error) {
 	cfg.Mode = mode
+	var client *cluster.Client
+	var err error
+	cleanup := func() {}
 	if mode == strata.ModeOnline {
-		client, cleanup, err := clusterNodesWithDiscovery(clusterCfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		var nodes query.Nodes
+		client, cleanup, err = clusterNodesWithDiscovery(clusterCfg)
+	} else {
+		client, err = clusterNodes(mode, clusterCfg, repo)
 		if client != nil {
-			nodes = client
+			cleanup = func() { _ = client.Close() }
 		}
-		return &serverQuery{router: newRouter(cfg, nil, nil, nil, nodes, nil), client: client, cleanup: cleanup}, cleanup, nil
 	}
-	client, err := clusterNodes(mode, clusterCfg, repo)
 	if err != nil {
 		return nil, nil, err
 	}
 	var nodes query.Nodes
-	cleanup := func() {}
 	if client != nil {
 		nodes = client
-		cleanup = func() { _ = client.Close() }
 	}
-	return &serverQuery{router: newRouter(cfg, repo, objectOpener{store}, store, nodes, repoJobs{repo}), client: client, cleanup: cleanup}, cleanup, nil
+	cleanup = sync.OnceFunc(cleanup)
+	return &serverQuery{router: newRoleRouter(cfg, repo, store, nodes), client: client, cleanup: cleanup}, cleanup, nil
 }
 
 func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Cluster, sources []config.Source, limit hotReadLimit, repo *postgres.Repository, store *s3.Store) (*query.Router, func(), error) {
@@ -168,10 +188,7 @@ func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Clus
 			return nil, nil, err
 		}
 		cfg.Mode = mode
-		if mode == strata.ModeOnline {
-			return newRouter(cfg, nil, nil, nil, nodes, nil), closeNodes, nil
-		}
-		return newRouter(cfg, repo, objectOpener{store}, store, nodes, repoJobs{repo}), closeNodes, nil
+		return newRoleRouter(cfg, repo, store, nodes), closeNodes, nil
 	}
 	server, cleanup, err := provideServerRouter(cfg, mode, clusterCfg, repo, store)
 	if err != nil {
@@ -192,11 +209,20 @@ func localNodes(sources []config.Source, limit hotReadLimit) (query.Nodes, func(
 // queryCounters exposes frame cache and fan-out activity as counters.
 func queryCounters(router *query.Router, client *cluster.Client) func() map[string]float64 {
 	return func() map[string]float64 {
-		values := map[string]float64{}
+		files, bytes := router.ScanStats()
+		values := map[string]float64{
+			"strata_query_scanned_files_total": float64(files),
+			"strata_query_scanned_bytes_total": float64(bytes),
+			"strata_archive_range_reads_total": float64(router.ArchiveRangeReads()),
+		}
 		if cache := router.Cache(); cache != nil {
 			hits, misses, _ := cache.Stats()
 			values["strata_query_cache_hits_total"] = float64(hits)
 			values["strata_query_cache_misses_total"] = float64(misses)
+			loads, waiters, evictions, _ := cache.LoadStats()
+			values["strata_query_cache_loads_total"] = float64(loads)
+			values["strata_query_cache_waiters_total"] = float64(waiters)
+			values["strata_query_cache_evictions_total"] = float64(evictions)
 		}
 		if client != nil {
 			calls, failures, seconds := client.Stats()
@@ -211,15 +237,26 @@ func queryCounters(router *query.Router, client *cluster.Client) func() map[stri
 func queryGauges(router *query.Router) map[string]float64 {
 	if cache := router.Cache(); cache != nil {
 		_, _, bytes := cache.Stats()
-		return map[string]float64{"strata_query_cache_bytes": float64(bytes)}
+		_, _, _, inflight := cache.LoadStats()
+		return map[string]float64{
+			"strata_query_cache_bytes":          float64(bytes),
+			"strata_query_cache_inflight_bytes": float64(inflight),
+		}
 	}
 	return nil
 }
 
 // newMCPServer builds the read-only tool server. Thawing cold archives is
 // a CLI operation (strata storage thaw), never an agent tool.
-func newMCPServer(router *query.Router, principal *strata.Principal) *mcpsdk.Server {
-	return mcp.New(router, mcp.Options{Principal: principal, Version: Version, OnlineOnly: !router.ArchivesEnabled()})
+func newMCPServer(router *query.Router, principal *strata.Principal, cfg config.MCP, timeout time.Duration, metrics *mcp.Metrics) *mcpsdk.Server {
+	return mcp.New(router, mcp.Options{
+		Principal:      principal,
+		Metrics:        metrics,
+		Version:        Version,
+		OnlineOnly:     !router.ArchivesEnabled(),
+		MaxResultBytes: int(cfg.MaxResultBytes.Int64()),
+		ToolTimeout:    timeout,
+	})
 }
 
 // authPrincipals returns the server.auth.tokens entries accepted for scope.

@@ -74,7 +74,7 @@ func inspectThaw(
 	bucket,
 	key string,
 ) (strata.ThawStatus, *awss3.HeadObjectOutput, error) {
-	out, err := client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	out, err := client.HeadObject(ctx, headObjectInput(bucket, key))
 	if err != nil {
 		if isNotFoundError(err) {
 			return strata.ThawStatus{}, nil, fmt.Errorf("%w: object %q", strata.ErrNotFound, key)

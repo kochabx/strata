@@ -96,33 +96,37 @@ func linesFromPB(lines []*pb.TextLine) []strata.TextLine {
 
 func scanRequestToPB(req strata.LocalScanRequest) *pb.ScanRequest {
 	return &pb.ScanRequest{
-		Source:      req.Source,
-		Name:        req.Name,
-		Text:        req.Text,
-		Regex:       req.Regex,
-		BeforeLines: int32(req.Before),
-		AfterLines:  int32(req.After),
-		MaxMatches:  int32(req.MaxMatches),
-		MaxBytes:    req.MaxBytes,
-		TimeoutMs:   req.TimeoutMS,
-		Start:       positionToPB(req.Start),
-		Redact:      rulesToPB(req.Redact),
+		Source:          req.Source,
+		Name:            req.Name,
+		Text:            req.Text,
+		Regex:           req.Regex,
+		BeforeLines:     int32(req.Before),
+		AfterLines:      int32(req.After),
+		MaxMatches:      int32(req.MaxMatches),
+		MaxBytes:        req.MaxBytes,
+		TimeoutMs:       req.TimeoutMS,
+		Start:           positionToPB(req.Start),
+		Redact:          rulesToPB(req.Redact),
+		SummaryOnly:     req.SummaryOnly,
+		SkipThroughLine: req.SkipThroughLine,
 	}
 }
 
 func scanRequestFromPB(req *pb.ScanRequest) strata.LocalScanRequest {
 	return strata.LocalScanRequest{
-		Source:     req.GetSource(),
-		Name:       req.GetName(),
-		Text:       req.GetText(),
-		Regex:      req.GetRegex(),
-		Before:     int(req.GetBeforeLines()),
-		After:      int(req.GetAfterLines()),
-		MaxMatches: int(req.GetMaxMatches()),
-		MaxBytes:   req.GetMaxBytes(),
-		TimeoutMS:  req.GetTimeoutMs(),
-		Start:      positionFromPB(req.GetStart()),
-		Redact:     rulesFromPB(req.GetRedact()),
+		Source:          req.GetSource(),
+		Name:            req.GetName(),
+		Text:            req.GetText(),
+		Regex:           req.GetRegex(),
+		Before:          int(req.GetBeforeLines()),
+		After:           int(req.GetAfterLines()),
+		MaxMatches:      int(req.GetMaxMatches()),
+		MaxBytes:        req.GetMaxBytes(),
+		TimeoutMS:       req.GetTimeoutMs(),
+		Start:           positionFromPB(req.GetStart()),
+		Redact:          rulesFromPB(req.GetRedact()),
+		SummaryOnly:     req.GetSummaryOnly(),
+		SkipThroughLine: req.GetSkipThroughLine(),
 	}
 }
 
@@ -136,6 +140,9 @@ func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 			Before:    linesToPB(m.Before),
 			After:     linesToPB(m.After),
 		}
+	}
+	if r.Summary != nil {
+		out.Summary = &pb.ScanSummary{Count: int32(r.Summary.Count), FirstLine: r.Summary.FirstLine, LastLine: r.Summary.LastLine}
 	}
 	if r.Next != nil {
 		out.Next = positionToPB(*r.Next)
@@ -153,6 +160,9 @@ func scanResultFromPB(r *pb.ScanResponse) strata.ScanResult {
 			Before:    linesFromPB(m.GetBefore()),
 			After:     linesFromPB(m.GetAfter()),
 		}
+	}
+	if summary := r.GetSummary(); summary != nil {
+		out.Summary = &strata.ScanSummary{Count: int(summary.GetCount()), FirstLine: summary.GetFirstLine(), LastLine: summary.GetLastLine()}
 	}
 	if r.GetNext() != nil {
 		next := positionFromPB(r.GetNext())

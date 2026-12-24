@@ -3,6 +3,7 @@ package ingest
 import (
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -14,6 +15,7 @@ type Observations struct {
 	mu            sync.RWMutex
 	sources       map[string]strata.SourceObservation
 	auditFailures int64
+	diskChecks    atomic.Int64
 }
 
 func NewObservations(sources []strata.SourceConfig) *Observations {
@@ -63,4 +65,8 @@ func (s *Service) ObservationSnapshot() (map[string]strata.SourceObservation, in
 	result := make(map[string]strata.SourceObservation, len(o.sources))
 	maps.Copy(result, o.sources)
 	return result, o.auditFailures
+}
+
+func (s *Service) DiskChecks() int64 {
+	return s.observations.diskChecks.Load()
 }

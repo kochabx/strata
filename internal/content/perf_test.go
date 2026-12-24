@@ -2,13 +2,16 @@ package content
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // A hint must never skip a line its regex matches, or a secret would leak.
@@ -267,4 +270,127 @@ func TestRegexPrefilterMatchesFullScan(t *testing.T) {
 			}
 		}
 	}
+}
+
+type cancelableFrameSource struct {
+	started chan struct{}
+	stopped chan error
+}
+
+func (r cancelableFrameSource) ReadAt([]byte, int64) (int, error) {
+	return 0, errors.New("expected contextual read")
+}
+
+func (r cancelableFrameSource) ReadAtContext(ctx context.Context, _ []byte, _ int64) (int, error) {
+	close(r.started)
+	<-ctx.Done()
+	r.stopped <- ctx.Err()
+	return 0, ctx.Err()
+}
+
+func TestFrameStreamCancelsInflightRead(t *testing.T) {
+	for _, mode := range []string{"close", "request cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			source := cancelableFrameSource{make(chan struct{}), make(chan error, 1)}
+			stream := newFrameStream(ctx, source, []Frame{{CompressedSize: 1}}, 0)
+			defer stream.Close()
+			select {
+			case <-source.started:
+			case <-time.After(time.Second):
+				t.Fatal("frame read did not start")
+			}
+			if mode == "close" {
+				stream.Close()
+			} else {
+				cancel()
+			}
+			select {
+			case err := <-source.stopped:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("read error: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("frame read stayed active after cancellation")
+			}
+		})
+	}
+}
+
+func BenchmarkFrameDecodeScheduling(b *testing.B) {
+	raw := sampleLog(160_000)
+	object := seekable(b, raw, 128<<10)
+	backing := bytes.NewReader(object)
+	reader := must(OpenReaderAt(backing, int64(len(object)), true))
+	for _, policy := range []string{"per-frame", "workers-per-query", "shared-workers"} {
+		b.Run(policy, func(b *testing.B) {
+			const clients = 4
+			startWorkers := func() (func(func()), func()) {
+				queue := make(chan func(), prefetchFrames)
+				var wg sync.WaitGroup
+				for range 4 {
+					wg.Go(func() {
+						for work := range queue {
+							work()
+						}
+					})
+				}
+				return func(work func()) { queue <- work }, func() { close(queue); wg.Wait() }
+			}
+			var shared func(func())
+			if policy == "shared-workers" {
+				submit, stop := startWorkers()
+				shared = submit
+				defer stop()
+			}
+			b.SetBytes(int64(clients * len(raw)))
+			b.ReportAllocs()
+			for b.Loop() {
+				var wg sync.WaitGroup
+				for range clients {
+					wg.Go(func() {
+						submit := shared
+						if policy == "workers-per-query" {
+							local, stop := startWorkers()
+							submit = local
+							defer stop()
+						}
+						stream := newScheduledFrameStream(b.Context(), backing, reader.Frames(), 0, submit)
+						n, err := io.Copy(io.Discard, stream)
+						stream.Close()
+						if err != nil || n != int64(len(raw)) {
+							b.Errorf("read %d of %d: %v", n, len(raw), err)
+						}
+					})
+				}
+				wg.Wait()
+			}
+		})
+	}
+}
+
+func TestFrameStreamWithOutOfOrderDecode(t *testing.T) {
+	raw := sampleLog(6000)
+	object := seekable(t, raw, 4<<10)
+	backing := bytes.NewReader(object)
+	reader := must(OpenReaderAt(backing, int64(len(object)), true))
+	var sequence int
+	var wg sync.WaitGroup
+	scheduled := newScheduledFrameStream(t.Context(), backing, reader.Frames(), 0, func(job func()) {
+		sequence++
+		slow := sequence%2 == 0
+		wg.Go(func() {
+			if slow {
+				time.Sleep(time.Millisecond)
+			}
+			job()
+		})
+	})
+	data, err := io.ReadAll(scheduled)
+	scheduled.Close()
+	if err != nil || !bytes.Equal(data, raw) {
+		t.Fatalf("out-of-order decode: got %d bytes, want %d, err %v", len(data), len(raw), err)
+	}
+	wg.Wait()
 }

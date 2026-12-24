@@ -1,0 +1,70 @@
+package query
+
+import "time"
+
+// pageBudget tracks remaining matches, optional byte budget, and soft deadline
+// for one search call.
+type pageBudget struct {
+	compact      bool
+	stamp        func(cursor) string
+	matches      int
+	bytesLeft    int
+	byteBudgeted bool
+	softDeadline time.Time
+	scannedFiles int
+	totalMatches int
+	onProgress   func(scannedFiles, matches int)
+}
+
+func (b *pageBudget) expired() bool {
+	return !b.softDeadline.IsZero() && !time.Now().Before(b.softDeadline)
+}
+
+func (b *pageBudget) exhausted() bool {
+	return b.matches <= 0 || (b.byteBudgeted && b.bytesLeft <= 0) || b.expired()
+}
+
+const approxFileHeaderBytes = 160
+
+func (b *pageBudget) parallelism(maximum int) int {
+	parallel := min(maximum, b.matches)
+	if b.byteBudgeted {
+		parallel = min(parallel, max(1, b.bytesLeft/approxFileHeaderBytes))
+	}
+	return parallel
+}
+
+func approxFileBytes(f SearchedFile) int {
+	n := approxFileHeaderBytes
+	for _, m := range f.Matches {
+		n += 80 + len(m.Text)
+		for _, c := range m.Before {
+			n += 16 + len(c.Text)
+		}
+		for _, c := range m.After {
+			n += 16 + len(c.Text)
+		}
+	}
+	return n
+}
+
+func (b *pageBudget) append(result *SearchResult, file SearchedFile, at cursor) {
+	count := len(file.Matches)
+	if file.Summary != nil {
+		count = file.Summary.Count
+	}
+	b.matches -= count
+	b.totalMatches += count
+	if !b.compact || count > 0 || file.Error != "" {
+		if !b.compact || count > 0 {
+			file.Resume = b.stamp(at)
+		}
+		if b.byteBudgeted {
+			b.bytesLeft -= approxFileBytes(file) + len(file.Error)
+		}
+		result.Files = append(result.Files, file)
+	}
+	if b.onProgress != nil {
+		b.onProgress(b.scannedFiles, b.totalMatches)
+	}
+}

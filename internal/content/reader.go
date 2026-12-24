@@ -112,6 +112,10 @@ func (r *Reader) Size() int64 {
 
 // OpenAt returns the decompressed stream starting at byte offset.
 func (r *Reader) OpenAt(offset int64) (io.ReadCloser, error) {
+	return r.openAt(context.Background(), offset)
+}
+
+func (r *Reader) openAt(ctx context.Context, offset int64) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, errors.New("negative offset")
 	}
@@ -135,7 +139,7 @@ func (r *Reader) OpenAt(offset int64) (io.ReadCloser, error) {
 			}
 			return discard(stream, offset-frame.Start)
 		}
-		return newFrameStream(r.ra, frames, offset-frames[0].Start), nil
+		return newFrameStream(ctx, r.ra, frames, offset-frames[0].Start), nil
 	default:
 		var src io.ReadCloser
 		if r.stream != nil {
@@ -236,7 +240,7 @@ func (r *Reader) lineStart(ctx context.Context, from int64) (*bufio.Reader, io.R
 			offset, line = r.frames[i].Start, r.frames[i].LinesBefore+1
 		}
 	}
-	rc, err := r.OpenAt(offset)
+	rc, err := r.openAt(ctx, offset)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -264,7 +268,7 @@ func (r *Reader) TotalLines(ctx context.Context) (int64, error) {
 		total := last.LinesBefore + last.Lines
 		// A final line without a trailing newline still counts.
 		if end := last.Start + last.DecompressedSize; end > 0 {
-			rc, err := r.OpenAt(end - 1)
+			rc, err := r.openAt(ctx, end-1)
 			if err != nil {
 				return 0, err
 			}
@@ -279,7 +283,7 @@ func (r *Reader) TotalLines(ctx context.Context) (int64, error) {
 	if r.kind == KindPlain {
 		return countPlainLines(ctx, r.ra, r.size)
 	}
-	rc, err := r.OpenAt(0)
+	rc, err := r.openAt(ctx, 0)
 	if err != nil {
 		return 0, err
 	}

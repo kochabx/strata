@@ -102,9 +102,35 @@ type SearchBody struct {
 	Cursor      string `json:"cursor,omitzero"`
 }
 
-const maxSearchBody = 64 << 10
+const (
+	maxSearchBody        = 64 << 10
+	maxHTTPSearchBytes   = 16 << 20
+)
 
 func (b SearchBody) request() (query.SearchRequest, error) {
+	for _, field := range []struct {
+		name, value string
+		limit       int
+	}{
+		{"scope", b.Scope, 4096},
+		{"machine_id", b.MachineID, 4096},
+		{"source", b.Source, 4096},
+		{"group", b.Group, 4096},
+		{"name", b.Name, 4096},
+		{"fingerprint", b.Fingerprint, 4096},
+		{"contains", b.Contains, 4096},
+		{"pattern", b.Pattern, 1024},
+		{"range", b.Range, 4096},
+		{"start", b.Start, 4096},
+		{"end", b.End, 4096},
+		{"text", b.Text, 4096},
+		{"regex", b.Regex, 4096},
+		{"cursor", b.Cursor, 4096},
+	} {
+		if len(field.value) > field.limit {
+			return query.SearchRequest{}, fmt.Errorf("%w: %s exceeds %d bytes", strata.ErrInvalidInput, field.name, field.limit)
+		}
+	}
 	scope, err := strata.ParseScope(b.Scope)
 	if err != nil {
 		return query.SearchRequest{}, err
@@ -125,6 +151,7 @@ func (b SearchBody) request() (query.SearchRequest, error) {
 		Text: b.Text, Regex: b.Regex,
 		Before: b.BeforeLines, After: b.AfterLines,
 		MaxMatches: b.MaxMatches,
+		MaxBytes:   maxHTTPSearchBytes,
 		Cursor:     b.Cursor,
 	}, nil
 }

@@ -151,7 +151,23 @@ var OpenAPIJSON = []byte(`{
             "description": "Opaque next_cursor from the preceding page; keep the same filters.",
             "schema": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "start_unix",
+            "in": "query",
+            "description": "Start of time window in Unix seconds.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "end_unix",
+            "in": "query",
+            "description": "End of time window in Unix seconds.",
+            "schema": {
+              "type": "integer"
             }
           },
           {
@@ -528,7 +544,7 @@ var OpenAPIJSON = []byte(`{
     "/mcp": {
       "post": {
         "summary": "MCP Streamable HTTP endpoint",
-        "description": "Requires MCP 2026-07-28. Tools list_files, read_file, and search_content (read-only; thawing is CLI-only); resource strata://sources; prompt investigate-logs.",
+        "description": "Requires MCP 2026-07-28. Tools list_sources, list_files, read_file, and search_content (read-only; thawing is CLI-only); resource strata://sources; prompt investigate-logs.",
         "operationId": "mcp",
         "tags": [
           "mcp"
@@ -1090,7 +1106,7 @@ var OpenAPIJSON = []byte(`{
             "minimum": 1,
             "maximum": 1000,
             "default": 1000,
-            "description": "Matches returned per request across all files; the server scans up to 10 files per page and the cursor resumes where the matches ran out"
+            "description": "Matches returned per request across all files; scanning is bounded by match, byte, chunk, and deadline budgets, and the cursor resumes where the page stopped"
           },
           "cursor": {
             "type": "string"

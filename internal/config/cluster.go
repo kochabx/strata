@@ -14,8 +14,18 @@ import (
 type Cluster struct {
 	Enabled bool          `json:"enabled"`
 	Token   string        `json:"token"`
+	TLS     ClusterTLS    `json:"tls"`
 	Agent   ClusterAgent  `json:"agent"`
 	Server  ClusterServer `json:"server"`
+}
+
+// ClusterTLS configures optional TLS/mTLS for internal cluster gRPC traffic.
+type ClusterTLS struct {
+	Enabled    bool   `json:"enabled"`
+	CertFile   string `json:"certFile"`
+	KeyFile    string `json:"keyFile"`
+	CAFile     string `json:"caFile"`
+	ServerName string `json:"serverName"`
 }
 
 type ClusterAgent struct {
@@ -38,11 +48,11 @@ type ClusterDiscovery struct {
 
 func (c Cluster) validate(agent bool) error {
 	for _, endpoint := range c.Server.Discovery.Endpoints {
-		address := strings.TrimPrefix(endpoint, "dns:///")
+		address := strings.TrimPrefix(endpoint, strata.AgentDNSTargetPrefix)
 		host, port, err := net.SplitHostPort(address)
 		number, portErr := strconv.Atoi(port)
 		if err != nil || host == "" || strings.ContainsAny(host, "/?# \t\r\n") || portErr != nil || number < 1 || number > 65535 {
-			return fmt.Errorf("%w: invalid cluster.server.discovery.endpoints entry %q, expected host:port or dns:///host:port", strata.ErrInvalidInput, endpoint)
+			return fmt.Errorf("%w: invalid cluster.server.discovery.endpoints entry %q, expected host:port or %shost:port", strata.ErrInvalidInput, endpoint, strata.AgentDNSTargetPrefix)
 		}
 	}
 	if !c.Enabled {
@@ -51,7 +61,18 @@ func (c Cluster) validate(agent bool) error {
 	if c.Token == "" || !bearerTokenPattern.MatchString(c.Token) {
 		return fmt.Errorf("%w: cluster.token must be a Bearer token with at least 32 characters when cluster is enabled", strata.ErrInvalidInput)
 	}
+	if c.TLS.Enabled {
+		if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
+			return fmt.Errorf("%w: cluster.tls.certFile and cluster.tls.keyFile must both be set", strata.ErrInvalidInput)
+		}
+		if agent && (c.TLS.CertFile == "" || c.TLS.KeyFile == "") {
+			return fmt.Errorf("%w: cluster.tls requires certFile and keyFile on agents", strata.ErrInvalidInput)
+		}
+	}
 	heartbeat, ttl := c.Agent.HeartbeatInterval, c.Agent.LeaseTTL
+	if agent && (heartbeat <= 0 || ttl <= 0) {
+		return fmt.Errorf("%w: cluster.agent.heartbeatInterval and cluster.agent.leaseTTL must be positive when cluster is enabled", strata.ErrInvalidInput)
+	}
 	if agent && ttl/2 < heartbeat {
 		return fmt.Errorf("%w: cluster.agent.leaseTTL (%s) must be at least twice cluster.agent.heartbeatInterval (%s)", strata.ErrInvalidInput, ttl, heartbeat)
 	}

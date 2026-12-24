@@ -18,10 +18,10 @@ type RedactRule = strata.RedactRule
 
 // BuiltinRules are enabled by name through query.redact.builtins.
 var BuiltinRules = map[string]RedactRule{
-	"bearer":      {Name: "bearer", Pattern: `(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`, Replacement: "${1}[REDACTED]"},
-	"kv_secret":   {Name: "kv_secret", Pattern: `(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key)["']?\s*[=:]\s*["']?)[^\s"',;&]+`, Replacement: "${1}[REDACTED]"},
-	"aws_key":     {Name: "aws_key", Pattern: `\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Replacement: "[REDACTED]"},
-	"private_key": {Name: "private_key", Pattern: `-----BEGIN [A-Z ]*PRIVATE KEY-----.*`, Replacement: "[REDACTED PRIVATE KEY]"},
+	strata.RedactBearer:     {Name: strata.RedactBearer, Pattern: `(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`, Replacement: "${1}[REDACTED]"},
+	strata.RedactKVSecret:   {Name: strata.RedactKVSecret, Pattern: `(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|secret[_-]?key)["']?\s*[=:]\s*["']?)[^\s"',;&]+`, Replacement: "${1}[REDACTED]"},
+	strata.RedactAWSKey:     {Name: strata.RedactAWSKey, Pattern: `\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, Replacement: "[REDACTED]"},
+	strata.RedactPrivateKey: {Name: strata.RedactPrivateKey, Pattern: `-----BEGIN [A-Z ]*PRIVATE KEY-----.*`, Replacement: "[REDACTED PRIVATE KEY]"},
 }
 
 type compiledRule struct {

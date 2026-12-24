@@ -26,6 +26,7 @@ type Reader interface {
 
 // Options are the tool guardrails.
 type Options struct {
+	Metrics    *Metrics
 	OnlineOnly bool
 	// Principal applies when the transport did not authenticate the caller
 	// (stdio). HTTP callers carry their own principal.
@@ -33,14 +34,16 @@ type Options struct {
 	// Concurrency bounds simultaneous tool calls in this process; defaults to 4.
 	Concurrency int
 	Version     string
-	// MaxResultBytes bounds returned text per call; defaults to 64 KiB.
+	// MaxResultBytes bounds returned text per call; defaults to 128 KiB.
 	MaxResultBytes int
+	// ToolTimeout bounds a single tool call; defaults to 1m.
+	ToolTimeout time.Duration
 }
 
 const (
 	defaultConcurrency    = 4
-	defaultMaxResultBytes = 64 << 10
-	toolTimeout           = time.Minute
+	defaultMaxResultBytes = 128 << 10
+	defaultToolTimeout    = time.Minute
 )
 
 // ServeStdio runs the server over stdin/stdout until ctx ends or input closes.
@@ -61,7 +64,7 @@ Tool selection:
 - list_sources (or strata://sources): discover allowed sources and live nodes first when source names are unknown.
 - list_files: locate files by name, path fragment, source, or time window.
 - read_file: read a known file by range (from/count) or end (tail). Responses are byte-budgeted; follow next_from to continue reading forward, and note tail returns the newest lines that fit the budget.
-- search_content: search line contents across files by literal text or RE2 regex.
+- search_content: search line contents across files by literal text or RE2 regex. Use output_mode="files_only" on broad searches to inspect per-file match counts and line ranges first before fetching line content.
 
 Rules:
 - Respect source permissions; restricted credentials must pass an allowed source.
@@ -79,10 +82,13 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 			Instructions: serverInstructions,
 		},
 	)
+	if opts.Metrics != nil {
+		server.AddReceivingMiddleware(opts.Metrics.middleware)
+	}
 	t.registerSourceTools(server)
 	t.registerFileTools(server)
 	searchTool := &mcpsdk.Tool{
-		Name: "search_content",
+		Name: toolSearchContent,
 		Description: searchUseCases +
 			"Searches live and archived files (scope: all, local, or archived). " +
 			"Pass since as a lookback (e.g. 24h) or RFC 3339 timestamp with timezone; start with 24h when no time range is implied. " +
@@ -98,6 +104,9 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		panic(err)
 	}
 	setScopeSchema(schema, opts.OnlineOnly)
+	if prop, ok := schema.Properties["output_mode"]; ok {
+		prop.Enum = []any{outputContent, outputFilesOnly}
+	}
 	setIntBounds(schema, "before_lines", 0, query.MaxContextLines)
 	setIntBounds(schema, "after_lines", 0, query.MaxContextLines)
 	setIntBounds(schema, "max_matches", 1, query.MaxMatchesLimit)
@@ -116,6 +125,12 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	}
 	mcpsdk.AddTool(server, searchTool, func(ctx context.Context, req *mcpsdk.CallToolRequest, args searchArgs) (*mcpsdk.CallToolResult, SearchContentResult, error) {
 		var result SearchContentResult
+		switch args.OutputMode {
+		case "", outputContent, outputFilesOnly:
+		default:
+			return nil, result, fmt.Errorf("%w: output_mode must be content or files_only", strata.ErrInvalidInput)
+		}
+		filesOnly := args.OutputMode == outputFilesOnly
 		scope, filter, err := args.filter(!opts.OnlineOnly)
 		if err != nil {
 			return nil, result, sanitizeError(err)
@@ -128,19 +143,38 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		if err != nil {
 			return nil, result, sanitizeError(err)
 		}
+		before, after, maxBytes := args.BeforeLines, args.AfterLines, t.opts.MaxResultBytes
+		if filesOnly {
+			before, after, maxBytes = 0, 0, 0
+		}
 		var page query.SearchResult
 		err = t.run(ctx, func(ctx context.Context) error {
 			page, err = reader.Search(strata.WithPrincipal(ctx, principal), query.SearchRequest{
 				Scope: scope, Filter: filter, Text: args.Text, Regex: args.Regex,
-				Before: args.BeforeLines, After: args.AfterLines,
+				Before: before, After: after,
 				MaxMatches: args.MaxMatches, Cursor: token.Position,
+				MaxBytes: maxBytes, SummaryOnly: filesOnly, CompactPage: true, OnProgress: progressReporter(ctx, req),
 			})
 			return err
 		})
 		if err != nil {
 			return nil, result, sanitizeError(err)
 		}
-		result, err = t.renderSearchPage(page, token.Partial)
+		if filesOnly {
+			result, err = t.renderFilesOnlyPage(page, token.Partial)
+		} else {
+			result, err = t.renderSearchPage(page, token.Partial)
+		}
+		if err == nil && opts.Metrics != nil {
+			reason := page.StopReason
+			switch {
+			case result.Cursor == nil:
+				reason = query.PageStopComplete
+			case *result.Cursor != (toolCursor{Position: page.NextCursor, Partial: result.Coverage == coveragePartial}).encode():
+				reason = query.PageStopBytes
+			}
+			opts.Metrics.recordSearchStop(reason)
+		}
 		return nil, result, sanitizeError(err)
 	})
 

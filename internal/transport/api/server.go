@@ -14,16 +14,17 @@ import (
 )
 
 type Config struct {
-	Observations   ObservationReader
-	QueryTimeout   time.Duration
-	Ready          func(context.Context) error
-	Gauges         func() map[string]float64
-	Counters       func() map[string]float64
-	Address        string
-	Debug          bool
-	OpenAPIEnabled bool
-	MCPHandler     http.Handler
-	Auth           AuthConfig
+	Collectors            []prometheus.Collector
+	Observations          ObservationReader
+	QueryTimeout          time.Duration
+	MaxConcurrentRequests int
+	Ready                 func(context.Context) error
+	Gauges                func() map[string]float64
+	Counters              func() map[string]float64
+	Address               string
+	OpenAPIEnabled        bool
+	MCPHandler            http.Handler
+	Auth                  AuthConfig
 }
 
 func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
@@ -35,8 +36,13 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 
 	mux := http.NewServeMux()
 	keys := newKeyring(cfg.Auth.Credentials)
+	maxConcurrent := cfg.MaxConcurrentRequests
+	if maxConcurrent <= 0 {
+		maxConcurrent = 32
+	}
+	sem := make(chan struct{}, maxConcurrent)
 	v1Wrap := func(next http.Handler) http.Handler {
-		h := timeoutHandler(timeout, next)
+		h := concurrencyLimitHandler(sem, timeoutHandler(timeout, next))
 		if cfg.Auth.Enabled {
 			h = keys.requireAuth("strata")(h)
 		}
@@ -57,6 +63,7 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 	})
 
 	registry := prometheus.NewRegistry()
+	registry.MustRegister(cfg.Collectors...)
 	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	registry.MustRegister(&runtimeCollector{reader: cfg.Observations, gauges: cfg.Gauges, counters: cfg.Counters})
 
@@ -100,5 +107,17 @@ func timeoutHandler(timeout time.Duration, next http.Handler) http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func concurrencyLimitHandler(sem chan struct{}, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			next.ServeHTTP(w, r)
+		case <-r.Context().Done():
+			writeDetailed(w, r, r.Context().Err())
+		}
 	})
 }

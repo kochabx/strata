@@ -96,3 +96,28 @@ func TestDurableRestoreAcrossCommitPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestDurableRestoreMultiFileSameDirectory(t *testing.T) {
+	output := filepath.Join(t.TempDir(), "output")
+	entries := []*strata.File{
+		{ID: 1, Name: "nested/a.log", Object: strata.ArchivedObject{Key: "a"}},
+		{ID: 2, Name: "nested/b.log", Object: strata.ArchivedObject{Key: "b"}},
+	}
+	cfg := Config{Durable: true, Output: output, Mode: ModeLatest, Existing: "overwrite"}
+	storage := &memoryObjectStore{objects: map[string][]byte{"a": []byte("alpha\n"), "b": []byte("beta\n")}}
+	service, err := NewService(cfg, staticFileRepository{files: entries}, storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	result, err := service.RestoreWithResult(context.Background(), &Command{Criteria: strata.Filter{Pattern: "nested/*.log"}})
+	if err != nil || result.Restored != 2 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	for name, want := range map[string]string{"nested/a.log": "alpha\n", "nested/b.log": "beta\n"} {
+		body, err := os.ReadFile(filepath.Join(output, name))
+		if err != nil || string(body) != want {
+			t.Fatalf("%s = %q (%v), want %q", name, body, err, want)
+		}
+	}
+}

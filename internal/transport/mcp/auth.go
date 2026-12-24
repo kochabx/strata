@@ -15,7 +15,6 @@ func HTTPHandler(server *mcpsdk.Server) http.Handler {
 	getServer := func(*http.Request) *mcpsdk.Server { return server }
 	handler := mcpsdk.NewStreamableHTTPHandler(getServer, &mcpsdk.StreamableHTTPOptions{
 		Stateless:                    true,
-		JSONResponse:                 true,
 		PropagateRequestCancellation: true,
 	})
 	authGuard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

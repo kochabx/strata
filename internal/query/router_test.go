@@ -846,3 +846,195 @@ func TestRestrictedCheckStatusHidesArchiveAndForbidsJobs(t *testing.T) {
 		t.Fatalf("expected ErrForbidden for restricted job_id, got %v", err)
 	}
 }
+
+func TestSearchScansMoreThanTenFilesAndTracksProgress(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 25 {
+		name := fmt.Sprintf("f%02d.log", i)
+		body := "ok\n"
+		if i == 24 {
+			body = "needle\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := NewRouter(Config{Mode: strata.ModeOnline}, Deps{
+		Nodes: NewLocalNodes(NewLocal("m1", dirStore{"api": dir})),
+	})
+	var progressCalls int
+	var lastScanned, lastMatches int
+	result, err := router.Search(t.Context(), SearchRequest{
+		Scope:  strata.ScopeLocal,
+		Filter: strata.Filter{SourceName: "api"},
+		Text:   "needle",
+		OnProgress: func(scannedFiles, matches int) {
+			progressCalls++
+			lastScanned, lastMatches = scannedFiles, matches
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.NextCursor != "" {
+		t.Fatalf("expected all 25 files in one page, got NextCursor=%q", result.NextCursor)
+	}
+	if len(result.Files) != 25 || len(result.Files[24].Matches) != 1 {
+		t.Fatalf("unexpected files count=%d", len(result.Files))
+	}
+	if progressCalls != 25 || lastScanned != 25 || lastMatches != 1 {
+		t.Fatalf("progress=(%d, %d, %d)", progressCalls, lastScanned, lastMatches)
+	}
+}
+
+func TestSearchMaxBytesStopsAndResumes(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 5 {
+		name := fmt.Sprintf("m%02d.log", i)
+		body := fmt.Sprintf("hit-%d-%s\n", i, strings.Repeat("x", 180))
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := NewRouter(Config{Mode: strata.ModeOnline}, Deps{
+		Nodes: NewLocalNodes(NewLocal("m1", dirStore{"api": dir})),
+	})
+	var seen []string
+	cursor := ""
+	pages := 0
+	for {
+		pages++
+		if pages > 10 {
+			t.Fatal("cursor did not finish")
+		}
+		res, err := router.Search(t.Context(), SearchRequest{
+			Scope:    strata.ScopeLocal,
+			Filter:   strata.Filter{SourceName: "api"},
+			Text:     "hit-",
+			MaxBytes: 300,
+			Cursor:   cursor,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range res.Files {
+			if len(f.Matches) > 0 {
+				seen = append(seen, f.Name)
+			}
+		}
+		if res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	if pages < 2 || len(seen) != 5 {
+		t.Fatalf("pages=%d seen=%v", pages, seen)
+	}
+}
+
+func TestSearchSkipsZeroByteFiles(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 3 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("empty-%d.log", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nonempty.log"), []byte("needle\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(Config{Mode: strata.ModeOnline}, Deps{
+		Nodes: NewLocalNodes(NewLocal("m1", dirStore{"api": dir})),
+	})
+	var scanned int
+	res, err := router.Search(t.Context(), SearchRequest{
+		Scope:  strata.ScopeLocal,
+		Filter: strata.Filter{SourceName: "api"},
+		Text:   "needle",
+		OnProgress: func(files, _ int) {
+			scanned = files
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scanned != 1 || len(res.Files) != 1 || res.Files[0].Name != "nonempty.log" {
+		t.Fatalf("expected only 1 non-empty file scanned, scanned=%d files=%+v", scanned, res.Files)
+	}
+}
+
+func TestCompactSearchAcrossScanChunks(t *testing.T) {
+	f := newFixture(t, Config{ScanChunkBytes: 300})
+	req := SearchRequest{
+		Scope:  strata.ScopeArchived,
+		Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}},
+		Text:   "no-such-match", CompactPage: true, MaxBytes: 1,
+	}
+	var scanned int
+	req.OnProgress = func(files, _ int) { scanned = files }
+	page, err := f.router.Search(t.Context(), req)
+	if err != nil || page.NextCursor != "" || len(page.Files) != 0 || scanned != 1 {
+		t.Fatalf("empty search: page=%+v scanned=%d err=%v", page, scanned, err)
+	}
+	req.Text, req.MaxBytes, req.MaxMatches = "ERROR", 0, 7
+	var line int64
+	for calls := 1; ; calls++ {
+		page, err = f.router.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range page.Files {
+			for _, match := range file.Matches {
+				line++
+				if match.Line != line {
+					t.Fatalf("got line %d, want %d", match.Line, line)
+				}
+			}
+		}
+		req.Cursor = page.NextCursor
+		if req.Cursor == "" {
+			if line != 50 || calls != 8 {
+				t.Fatalf("got %d lines in %d calls, want 50 in 8", line, calls)
+			}
+			break
+		}
+		if calls >= 8 {
+			t.Fatal("chunk boundaries caused extra pages")
+		}
+	}
+}
+
+func TestArchivedSummaryResumesAtMatchLimit(t *testing.T) {
+	f := newFixture(t, Config{ScanChunkBytes: 300})
+	req := SearchRequest{
+		Scope: strata.ScopeArchived, Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}},
+		Text: "ERROR", MaxMatches: 7, SummaryOnly: true, CompactPage: true,
+	}
+	var line int64
+	for page := 1; page <= 8; page++ {
+		result, err := f.router.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		for _, file := range result.Files {
+			s := file.Summary
+			if len(file.Matches) != 0 || s == nil || s.Count == 0 ||
+				s.FirstLine != line+1 || s.LastLine != line+int64(s.Count) {
+				t.Fatalf("summary after line %d: %+v, matches=%v", line, s, file.Matches)
+			}
+			line = s.LastLine
+			count += s.Count
+		}
+		if count != min(7, 50-(page-1)*7) {
+			t.Fatalf("page %d count=%d", page, count)
+		}
+		req.Cursor = result.NextCursor
+		if (req.Cursor == "") != (page == 8) {
+			t.Fatalf("page %d unexpected cursor %q", page, req.Cursor)
+		}
+	}
+	files, bytes := f.router.ScanStats()
+	if files != 8 || bytes <= 0 {
+		t.Fatalf("scan counters: files=%d bytes=%d", files, bytes)
+	}
+}

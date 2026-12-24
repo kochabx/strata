@@ -118,7 +118,7 @@ func (d *hotDiskIndex) offset(run hotDiskRun, i int) (int64, error) {
 	return int64(binary.LittleEndian.Uint64(raw[:])), err
 }
 
-func (d *hotDiskIndex) readAtEntry(offset int64) (hotIndexEntry, error) {
+func (d *hotDiskIndex) readAtEntry(offset int64, scratch *[]byte) (hotIndexEntry, error) {
 	var raw [hotDiskRecordSize]byte
 	if _, err := d.file.ReadAt(raw[:], offset); err != nil {
 		return hotIndexEntry{}, err
@@ -127,11 +127,15 @@ func (d *hotDiskIndex) readAtEntry(offset int64) (hotIndexEntry, error) {
 	if n < 0 || n > hotDiskMaxBytes || offset+hotDiskRecordSize+int64(n) > d.size {
 		return hotIndexEntry{}, errors.New("invalid online file index record")
 	}
-	name := make([]byte, n)
-	if _, err := d.file.ReadAt(name, offset+hotDiskRecordSize); err != nil {
+	if cap(*scratch) < n {
+		*scratch = make([]byte, n)
+	} else {
+		*scratch = (*scratch)[:n]
+	}
+	if _, err := d.file.ReadAt(*scratch, offset+hotDiskRecordSize); err != nil {
 		return hotIndexEntry{}, err
 	}
-	return decodeDiskEntry(raw, string(name)), nil
+	return decodeDiskEntry(raw, string(*scratch)), nil
 }
 
 func decodeDiskEntry(raw [hotDiskRecordSize]byte, name string) hotIndexEntry {
@@ -185,25 +189,29 @@ func (h *hotDiskHeap) Pop() any {
 
 func (d *hotDiskIndex) list(ctx context.Context, after string, visit func(hotIndexEntry) bool) error {
 	cursors := make(hotDiskHeap, 0, len(d.runs))
+	var scratch []byte
 	for _, run := range d.runs {
-		lo, hi := 0, run.count
-		for lo < hi {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			mid := lo + (hi-lo)/2
-			offset, err := d.offset(run, mid)
-			if err != nil {
-				return err
-			}
-			entry, err := d.readAtEntry(offset)
-			if err != nil {
-				return err
-			}
-			if entry.name <= after {
-				lo = mid + 1
-			} else {
-				hi = mid
+		lo := 0
+		if after != "" {
+			hi := run.count
+			for lo < hi {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				mid := lo + (hi-lo)/2
+				offset, err := d.offset(run, mid)
+				if err != nil {
+					return err
+				}
+				entry, err := d.readAtEntry(offset, &scratch)
+				if err != nil {
+					return err
+				}
+				if entry.name <= after {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
 			}
 		}
 		if lo == run.count {

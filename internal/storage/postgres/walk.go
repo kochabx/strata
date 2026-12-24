@@ -11,73 +11,32 @@ import (
 // Walk releases its database connection before invoking slow consumers. A fixed
 // ID upper bound excludes new inserts; concurrent repairs are not a snapshot.
 func (d *Repository) Walk(ctx context.Context, criteria strata.Filter, visit func(*strata.File) error) error {
-	base, err := buildFilterWhere(criteria)
-	if err != nil {
-		return err
-	}
-	var upper int64
-	if err := d.pool.QueryRow(ctx, "SELECT COALESCE(MAX(id), 0) FROM archives WHERE "+committedArchiveSQL).Scan(&upper); err != nil {
-		return queryError(ctx, err)
-	}
-	if upper == 0 {
-		return nil
-	}
-	const batchSize = 128
-	var last *strata.File
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		w := &whereBuilder{
-			clauses: slices.Clone(base.clauses),
-			args:    slices.Clone(base.args),
-		}
-		w.add("id <= $1", upper)
-		if last != nil {
+	return d.walkBatched(ctx, criteria, visit,
+		func(w *whereBuilder, last *strata.File) {
 			w.add("(source_name, name, meta_birth_time, id) > ($1, $2, $3, $4)", last.SourceName, last.Name, last.Metadata.BirthTime, last.ID)
-		}
-		limitArg := len(w.args) + 1
-		sql := fmt.Sprintf("SELECT %s FROM archives WHERE %s ORDER BY source_name, name, meta_birth_time, id LIMIT $%d",
-			archiveColumns, w.sql(), limitArg)
-		args := append(w.args, batchSize)
-
-		rows, err := d.pool.Query(ctx, sql, args...)
-		if err != nil {
-			return queryError(ctx, err)
-		}
-		batch := make([]*strata.File, 0, batchSize)
-		for rows.Next() {
-			f, err := scanFile(rows)
-			if err != nil {
-				rows.Close()
-				return queryError(ctx, err)
-			}
-			batch = append(batch, f)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return queryError(ctx, err)
-		}
-		rows.Close()
-
-		for _, f := range batch {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := visit(f); err != nil {
-				return err
-			}
-		}
-		if len(batch) < batchSize {
-			return nil
-		}
-		last = batch[len(batch)-1]
-	}
+		},
+		"SELECT "+archiveColumns+" FROM archives WHERE %s ORDER BY source_name, name, meta_birth_time, id LIMIT $%d",
+	)
 }
 
 // WalkLatest selects the maximum committed ID within the filter for each logical
 // file. Group-key pagination releases connections before invoking consumers.
 func (d *Repository) WalkLatest(ctx context.Context, criteria strata.Filter, visit func(*strata.File) error) error {
+	return d.walkBatched(ctx, criteria, visit,
+		func(w *whereBuilder, last *strata.File) {
+			w.add("(source_name, name) > ($1, $2)", last.SourceName, last.Name)
+		},
+		"SELECT DISTINCT ON (source_name, name) "+archiveColumns+" FROM archives WHERE %s ORDER BY source_name, name, id DESC LIMIT $%d",
+	)
+}
+
+func (d *Repository) walkBatched(
+	ctx context.Context,
+	criteria strata.Filter,
+	visit func(*strata.File) error,
+	seek func(*whereBuilder, *strata.File),
+	queryFmt string,
+) error {
 	base, err := buildFilterWhere(criteria)
 	if err != nil {
 		return err
@@ -101,11 +60,10 @@ func (d *Repository) WalkLatest(ctx context.Context, criteria strata.Filter, vis
 		}
 		w.add("id <= $1", upper)
 		if last != nil {
-			w.add("(source_name, name) > ($1, $2)", last.SourceName, last.Name)
+			seek(w, last)
 		}
 		limitArg := len(w.args) + 1
-		sql := fmt.Sprintf("SELECT DISTINCT ON (source_name, name) %s FROM archives WHERE %s ORDER BY source_name, name, id DESC LIMIT $%d",
-			archiveColumns, w.sql(), limitArg)
+		sql := fmt.Sprintf(queryFmt, w.sql(), limitArg)
 		args := append(w.args, batchSize)
 
 		rows, err := d.pool.Query(ctx, sql, args...)

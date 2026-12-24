@@ -459,3 +459,31 @@ func TestHotMemorySearchCursorExpiresInsideFile(t *testing.T) {
 		t.Fatalf("search resumed inside a file after snapshot expiration: %v", err)
 	}
 }
+
+func TestHotSnapshotFingerprintSameNameAsDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(dir, "app")
+	if err := os.WriteFile(filePath, []byte("same name\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := Fingerprint(filePath, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hot := NewHotFiles([]strata.SourceConfig{{Name: "app", Path: dir}}, 0)
+	for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{}, nil) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hot.SnapshotFingerprint(t.Context(), file); got != want {
+			t.Fatalf("fingerprint = %q, want %q", got, want)
+		}
+	}
+}

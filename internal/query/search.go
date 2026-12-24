@@ -23,15 +23,34 @@ type SearchRequest struct {
 	MaxMatches int // matches returned per call across files, 1 to MaxMatchesLimit, default DefaultMaxMatches
 	Cursor     string
 	Raw        bool // skip redaction; transports allow it only for trusted callers
+
+	SummaryOnly bool // return per-slice match counts and line bounds
+
+	// Runtime-only controls (not part of cursor hash).
+	CompactPage bool                            // skip empty results and continue across scan chunks
+	MaxBytes    int                             // optional approximate match-content byte budget; 0 = unlimited
+	OnProgress  func(scannedFiles, matches int) // optional progress callback invoked as files complete
 }
 
 type SearchResult struct {
+	StopReason PageStopReason `json:"-"`
 	// Window is the time window searched; a cursor keeps the first page's.
 	Window     SearchWindow         `json:"window"`
 	Files      []SearchedFile       `json:"files"`
 	NextCursor string               `json:"next_cursor,omitzero"`
 	Warnings   []strata.NodeWarning `json:"warnings,omitzero"`
 }
+
+// PageStopReason identifies why a search page stopped.
+type PageStopReason string
+
+const (
+	PageStopMatches  PageStopReason = "matches"
+	PageStopBytes    PageStopReason = "bytes"
+	PageStopDeadline PageStopReason = "deadline"
+	PageStopChunk    PageStopReason = "chunk"
+	PageStopComplete PageStopReason = "complete"
+)
 
 // SearchWindow is a searched time window in Unix seconds; End 0 means now.
 type SearchWindow struct {
@@ -41,9 +60,10 @@ type SearchWindow struct {
 
 type SearchedFile struct {
 	strata.FileInfo
-	Matches     []strata.Match `json:"matches"`
-	MoreMatches bool           `json:"more_matches,omitzero"`
-	Error       string         `json:"error,omitzero"`
+	Summary     *strata.ScanSummary `json:"-"`
+	Matches     []strata.Match      `json:"matches"`
+	MoreMatches bool                `json:"more_matches,omitzero"`
+	Error       string              `json:"error,omitzero"`
 	// Resume restarts the search at this file's slice of the page; pass it
 	// to ResumeAfter to continue after a match that was returned.
 	Resume string `json:"-"`
@@ -70,13 +90,10 @@ const (
 // MaxContextLines bounds the context lines before and after each match.
 const MaxContextLines = 5
 
-// pageFiles bounds the files queued in one search page.
-const pageFiles = 10
-
 // Search scans live files first, then archives. Each call returns at most
-// MaxMatches matches and scans at most pageFiles files, one bounded slice per
-// file; NextCursor resumes exactly where the page stopped, inside a file when
-// needed.
+// MaxMatches matches (and respects optional MaxBytes and soft deadline bounds),
+// scanning one bounded slice per file; NextCursor resumes exactly where the
+// page stopped, inside a file when needed.
 func (r *Router) Search(ctx context.Context, req SearchRequest) (SearchResult, error) {
 	if err := strata.PrincipalFrom(ctx).CheckSource(req.Filter.SourceName); err != nil {
 		return SearchResult{}, err
@@ -130,22 +147,16 @@ func (r *Router) Search(ctx context.Context, req SearchRequest) (SearchResult, e
 	}
 	window := SearchWindow{Start: req.Filter.TimeRange.Start, End: req.Filter.TimeRange.End}
 	result := SearchResult{Window: window, Files: []SearchedFile{}}
-	next, err := r.searchPage(ctx, req, query, c, &result)
-	if err != nil {
-		return result, err
-	}
 	stamp := func(value cursor) string {
 		value.Start, value.End, value.Query = req.Filter.TimeRange.Start, req.Filter.TimeRange.End, hash
 		return value.encode()
 	}
+	next, err := r.searchPage(ctx, req, query, c, &result, stamp)
+	if err != nil {
+		return result, err
+	}
 	if next != nil {
 		result.NextCursor = stamp(*next)
-	}
-	for i := range result.Files {
-		if resume := result.Files[i].Resume; resume != "" {
-			at, _ := decodeCursor(resume)
-			result.Files[i].Resume = stamp(at)
-		}
 	}
 	return result, nil
 }
@@ -156,12 +167,13 @@ func searchHash(req SearchRequest) string {
 	filter := req.Filter
 	filter.TimeRange = strata.TimeRange{}
 	data, _ := json.Marshal(struct {
-		Scope  strata.Scope
-		Filter strata.Filter
-		Text   string
-		Regex  string
-		Raw    bool
-	}{req.Scope, filter, req.Text, req.Regex, req.Raw})
+		Scope       strata.Scope
+		Filter      strata.Filter
+		Text        string
+		Regex       string
+		Raw         bool
+		SummaryOnly bool `json:",omitzero"`
+	}{req.Scope, filter, req.Text, req.Regex, req.Raw, req.SummaryOnly})
 	sum := sha256.Sum256(data)
 	return base64.RawURLEncoding.EncodeToString(sum[:12])
 }

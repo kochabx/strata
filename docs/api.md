@@ -135,6 +135,18 @@ time() - strata_runtime_database_last_success_timestamp_seconds > 60
 | --- | --- |
 | `strata_query_cache_hits_total` / `strata_query_cache_misses_total` | 内存帧缓存命中 / 未命中次数 |
 | `strata_query_cache_bytes` | 当前缓存占用字节 |
+| `strata_query_cache_loads_total` | 实际发起的缓存块读取次数 |
+| `strata_query_cache_waiters_total` | 加入同块在途读取的次数 |
+| `strata_query_cache_evictions_total` | 因容量或过期从缓存移除的块数 |
+| `strata_query_cache_inflight_bytes` | 当前读取已预留的缓冲区字节 |
+| `strata_query_scanned_files_total` | 内容搜索实际读到数据的候选文件数，同页同文件跨块只计一次 |
+| `strata_query_scanned_bytes_total` | 内容搜索扫描的未压缩字节，包含已完成的预扫描和重扫 |
+| `strata_archive_range_reads_total` | 对象存储范围读取调用次数 |
+| `strata_ingest_disk_checks_total` | 归档磁盘压力检测次数 |
+| `strata_mcp_tool_duration_seconds` | 按工具统计的耗时直方图 |
+| `strata_mcp_response_bytes` | 按工具统计的结构化结果大小分布 |
+| `strata_mcp_page_stops_total` | 按匹配数、字节、截止时间、分块或完成统计搜索停页 |
+| `strata_mcp_response_trims_total` | 按工具统计进入响应裁剪的次数 |
 | `strata_cluster_rpc_calls_total` / `strata_cluster_rpc_failures_total` | Server 调用 Agent 的 RPC 次数 / 失败次数（不含未找到、参数错误） |
 | `strata_cluster_rpc_duration_seconds_total` | RPC 累计耗时，可与调用次数相除得平均延迟 |
 
@@ -144,7 +156,7 @@ rate(strata_cluster_rpc_failures_total[5m]) / rate(strata_cluster_rpc_calls_tota
 
 ## MCP 日志查询
 
-Strata 的 MCP 服务让 AI 客户端统一查询**在线文件**和 **S3 归档**。搜索优先保证覆盖，如果在线文件与归档包含相同记录，可能同时返回两条。
+用 MCP 只读工具查询在线文件和归档，实际范围由部署模式与凭证决定。
 
 ### 通过 HTTP 连接
 
@@ -178,8 +190,6 @@ curl -sS http://127.0.0.1:8080/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}}}}'
 ```
 
-HTTP 令牌及其来源权限在 `server.auth.tokens` 中设置。
-
 ### 通过 stdio 连接
 
 ```json
@@ -195,69 +205,32 @@ HTTP 令牌及其来源权限在 `server.auth.tokens` 中设置。
 
 `strata server --stdio` 由客户端直接启动，通过标准输入输出交换 JSON-RPC 消息，无需启动 HTTP 监听。该进程以本地配置运行：可读取本机来源的在线文件与共享数据库中的归档；启用 `cluster.enabled` 时会经内网 RPC 读取其他 Agent。用可重复的 `--allow-source` 限制可访问来源，省略时允许全部来源。
 
-### Agent 如何选择 Strata
-
-在宿主中配置 Strata 后，宿主可通过 `tools/list` 获取三个工具的描述和参数，并将工具提供给模型。`server/discover` 用于读取已连接服务的能力和使用说明。排查事故、查找请求 ID 或 trace ID、定位报错和超时、获取日志上下文都适合调用 `search_content`。
-
-如果宿主接入了多个日志工具，并希望 Agent 优先查询 Strata 托管的应用日志，可以在宿主的 Agent 指令中写入「查询 Strata 托管的应用日志、请求 ID 或事故线索时，优先使用 Strata 的 `search_content`」。
-
-### 工具与示例
+### 工具
 
 | 工具 | 用法 |
 | --- | --- |
-| `list_files` | 按来源、文件名或时间查找文件，包括空文件。默认查询部署支持的在线和归档范围。用 `cursor` 翻页。覆盖状态见 `coverage`，节点未响应或文件列表不完整等告警统一放在 `issues` |
-| `read_file` | 用列表返回的来源、完整相对路径和机器 ID 读取在线文件，也可用归档 ID 读取指定版本。使用 `from` / `count` 读指定行，或用 `tail` 读末尾。有后续行时，将 `next_from` 作为下次的 `from` |
-| `search_content` | 按关键词或正则查找正文并获取上下文 |
+| `list_sources` | 获取凭证允许访问的来源及其在线节点。受限凭证在其他工具中须显式传入允许的 `source` |
+| `list_files` | 按来源、文件名或时间查找文件，包括空文件。默认每页最多 200 条 |
+| `read_file` | 用来源、完整相对路径和机器 ID 读取在线文件，或用归档 ID 读取指定版本。用 `from` / `count` 正向读取，或用 `tail` 读取末尾。正向默认 200 行，尾读省略行号 |
+| `search_content` | 用区分大小写的 `text` 或逐行 RE2 `regex` 搜索正文。宽范围排查可设 `output_mode: "files_only"`，只返回文件、命中总数及首末命中行号 |
 
-例如先调用 `list_files`，传入 `{"source":"files","filename_contains":"access_2026_12_10_16.log"}`。
-找到文件后，用 `read_file` 传入对应的文件标识和 `tail: 10`。受限凭证需要显式传入允许的来源，包括按归档 ID 读取时。
-
-`search_content` 接受区分大小写的 `text` 或逐行 RE2 `regex`，两者选一。可用 `strata://sources` 查看当前凭证可用的来源和节点，用 `investigate-logs` 生成排查提示。受限凭证须在查询中明确指定允许的 `source`。
-
-纯在线模式下可直接按文本检索来源的现有文件。
+`strata://sources` 提供来源概览，`investigate-logs` 提供排查提示。用 `tools/list` 查看完整参数。默认范围为 `scope: "all"`，也可指定 `local` 或 `archived`。纯在线模式可省略 `since`，归档和混合模式的正文搜索需提供起始时间，支持 `24h` 等相对时间或带时区的时间戳。
 
 ```json
 {
   "source": "api",
   "text": "request timed out",
-  "scope": "local"
-}
-```
-
-混合模式可同时检索在线和归档日志，并返回上下文。
-
-```json
-{
-  "source": "api",
-  "regex": "^(ERROR|WARN)\\b",
   "scope": "all",
   "since": "24h",
-  "before_lines": 2,
-  "after_lines": 2,
-  "max_matches": 100
+  "output_mode": "files_only"
 }
 ```
 
-| 参数 | 规则 |
-| --- | --- |
-| `scope` | `all`（默认）、`local` 或 `archived`，实际范围取决于服务模式 |
-| `since` / `until` | 起点和终点，支持 `30m`、`24h` 或带时区的时间。归档和混合模式要求 `since`，终点可省略 |
-| `filename_contains` / `filename_pattern` | 按文件名子串或归档文件名正则筛选。`filename_pattern` 会将查询限制在归档。查询在线和归档文件时可用 `filename_contains`。正文查询使用 `text` 或 `regex` |
-| `before_lines` / `after_lines` | 每条匹配的上下文，分别为 0–5 |
-| `max_matches` | 每页的匹配总数，1–1000，默认 1000 |
+正文模式可设置 `before_lines` / `after_lines`，各为 0–5 行。`max_matches` 每页 1–1000，默认 1000。搜索结果遵循 `query.redact`。冷存储对象需先执行 `strata storage thaw`。
 
-#### 续扫与覆盖
+### 分页与响应预算
 
-`list_files` 和 `search_content` 返回的 `cursor` 非空时，将它放入原请求继续查询。返回 `null` 表示本轮没有下一页。覆盖状态独立于游标，末页仍可能是 `partial`。保持来源、文件筛选、范围和查询词一致。游标会固定首页的时间窗。结构化结果默认最多 256 KiB。文件列表在超限时缩小当前页，正文搜索从最后一条已返回的匹配续扫。`read_file` 返回 `next_from` 时将它传给下一次请求的 `from`，单条过长的日志行可能标记为 `truncated`。
-
-| `coverage` | 含义 |
-| --- | --- |
-| `partial` | 当前页或此前某页发现了覆盖缺口，详情见 `issues` |
-| `complete` | 截至当前页未发现覆盖缺口，仍可能有下一页 |
-
-例如归档处于冷存储、目录部分不可读或 Agent 调用失败时，应查看 `issues`。只有所有页均无命中，且末页同时满足 `cursor: null` 和 `coverage: complete`，才能确认本次范围内无匹配。
-
-### 限制
-
-- 每个 MCP 进程最多同时执行 4 个工具调用，超出时排队直至调用期限到期。
-- 搜索结果遵循 `query.redact`。冷存储对象需由运维先执行 `strata storage thaw`。
+- `list_files` 和 `search_content` 返回非空 `cursor` 时，保持其他参数一致并继续查询。游标固定首个请求的时间窗。正向 `read_file` 用 `next_from` 继续。
+- `coverage: "partial"` 表示当前页或此前某页有覆盖缺口，详情见 `issues`。所有页均无命中且末页为 `cursor: null`、`coverage: "complete"` 时，才可确认该范围内无匹配。
+- 结构化结果默认最多 128 KiB，由 `query.mcp.maxResultBytes` 配置。超长单行可能标记为 `truncated`。每进程默认同时执行 4 个工具调用。
+- HTTP 使用无状态 Streamable HTTP，长请求可用 SSE 保活。搜索请求携带 `_meta.progressToken` 时可接收进度通知。网关应允许响应实时转发。

@@ -29,10 +29,37 @@ func BenchmarkMultiNodeFiles(b *testing.B) {
 				}
 			}
 			call()
+			before, _, _ := client.Stats()
 			b.ReportAllocs()
 			for b.Loop() {
 				call()
 			}
+			after, _, _ := client.Stats()
+			b.ReportMetric(float64(after-before)/float64(b.N), "rpc/op")
 		})
+	}
+}
+
+func BenchmarkConnectionReplacement(b *testing.B) {
+	client, err := NewClient(ClientConfig{Token: token}, staticNodes(nil))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = client.Close() })
+	node := strata.NodeLease{InstanceID: "first", AdvertiseURL: "127.0.0.1:4000"}
+	for i := range 2048 {
+		node.MachineID = fmt.Sprint(i)
+		if _, err := client.conn(node); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var generation int
+	b.ReportAllocs()
+	for b.Loop() {
+		generation++
+		node.InstanceID = fmt.Sprint(generation)
+		if _, err := client.conn(node); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

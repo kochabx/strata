@@ -49,3 +49,42 @@ func TestExplicitConfigurationDoesNotFallBackToDiscoveredFile(t *testing.T) {
 		t.Fatalf("explicit file error=%v", err)
 	}
 }
+
+func TestMCPConfigDefaultsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("sources:\n  - name: api\n    path: "+dir+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadQuery(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Query.MCP.MaxResultBytes.Int64(); got != 128<<10 {
+		t.Fatalf("default query.mcp.maxResultBytes=%d, want %d", got, 128<<10)
+	}
+
+	tooSmall := filepath.Join(dir, "small.yaml")
+	if err := os.WriteFile(tooSmall, []byte("sources:\n  - name: api\n    path: "+dir+"\nquery:\n  mcp:\n    maxResultBytes: 1KiB\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadQuery(context.Background(), tooSmall); err == nil {
+		t.Fatal("expected error for query.mcp.maxResultBytes < 4KiB")
+	}
+
+	okConcurrency := filepath.Join(dir, "conc32.yaml")
+	if err := os.WriteFile(okConcurrency, []byte("sources:\n  - name: api\n    path: "+dir+"\nquery:\n  searchConcurrency: 32\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadQuery(context.Background(), okConcurrency); err != nil {
+		t.Fatalf("searchConcurrency=32 should be accepted: %v", err)
+	}
+
+	tooHigh := filepath.Join(dir, "conc33.yaml")
+	if err := os.WriteFile(tooHigh, []byte("sources:\n  - name: api\n    path: "+dir+"\nquery:\n  searchConcurrency: 33\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadQuery(context.Background(), tooHigh); err == nil {
+		t.Fatal("expected error for query.searchConcurrency > 32")
+	}
+}

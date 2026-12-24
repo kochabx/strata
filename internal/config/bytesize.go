@@ -15,13 +15,20 @@ import (
 // units (KB, MB, GB, TB) are powers of 1000. Units are case-insensitive.
 type ByteSize int64
 
+const (
+	kibibyte = 1 << 10
+	mebibyte = 1 << 20
+	gibibyte = 1 << 30
+	tebibyte = 1 << 40
+)
+
 var byteUnits = map[string]int64{
 	"": 1, "b": 1,
 	"kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
-	"k": 1 << 10, "ki": 1 << 10, "kib": 1 << 10,
-	"m": 1 << 20, "mi": 1 << 20, "mib": 1 << 20,
-	"g": 1 << 30, "gi": 1 << 30, "gib": 1 << 30,
-	"t": 1 << 40, "ti": 1 << 40, "tib": 1 << 40,
+	"k": kibibyte, "ki": kibibyte, "kib": kibibyte,
+	"m": mebibyte, "mi": mebibyte, "mib": mebibyte,
+	"g": gibibyte, "gi": gibibyte, "gib": gibibyte,
+	"t": tebibyte, "ti": tebibyte, "tib": tebibyte,
 }
 
 // ParseByteSize parses a non-negative integer with an optional unit.
@@ -58,7 +65,7 @@ func (b ByteSize) String() string {
 	for _, unit := range []struct {
 		name string
 		size int64
-	}{{"TiB", 1 << 40}, {"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}} {
+	}{{"TiB", tebibyte}, {"GiB", gibibyte}, {"MiB", mebibyte}, {"KiB", kibibyte}} {
 		if b != 0 && int64(b)%unit.size == 0 {
 			return strconv.FormatInt(int64(b)/unit.size, 10) + unit.name
 		}

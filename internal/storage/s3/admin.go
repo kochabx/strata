@@ -10,6 +10,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
+var errInvalidAdminExpiration = errors.New("expirationDays must be non-negative")
+
 type managementClient interface {
 	lifecycleClient
 	HeadBucket(context.Context, *awss3.HeadBucketInput, ...func(*awss3.Options)) (*awss3.HeadBucketOutput, error)
@@ -27,7 +29,7 @@ type Admin struct {
 
 func NewAdmin(ctx context.Context, cfg Config) (*Admin, error) {
 	if cfg.ExpirationDays < 0 {
-		return nil, fmt.Errorf("expirationDays must be non-negative")
+		return nil, errInvalidAdminExpiration
 	}
 	client, err := NewClient(ctx, cfg)
 	if err != nil {
@@ -39,10 +41,10 @@ func NewAdmin(ctx context.Context, cfg Config) (*Admin, error) {
 // NewAdminFromClient constructs an Admin reusing an existing S3 client.
 func NewAdminFromClient(client *awss3.Client, cfg Config) (*Admin, error) {
 	if cfg.ExpirationDays < 0 {
-		return nil, fmt.Errorf("expirationDays must be non-negative")
+		return nil, errInvalidAdminExpiration
 	}
 	if client == nil {
-		return nil, fmt.Errorf("S3 client is nil")
+		return nil, errNilS3Client
 	}
 	return &Admin{
 		config: cfg,

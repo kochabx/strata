@@ -65,8 +65,10 @@ func (b *cooldownBreaker) coolingDown(key string) bool {
 }
 
 // recordFailure opens the breaker when the node itself is unreachable.
-func (b *cooldownBreaker) recordFailure(failureKey string, err error, parentCtx, nodeCtx context.Context) {
-	if status.Code(err) != codes.Unavailable && !(parentCtx.Err() == nil && errors.Is(nodeCtx.Err(), context.DeadlineExceeded)) {
+func (b *cooldownBreaker) recordFailure(failureKey string, err error, parentCtx, nodeCtx context.Context, tripOnTimeout bool) {
+	unavailable := status.Code(err) == codes.Unavailable
+	timedOut := tripOnTimeout && parentCtx.Err() == nil && errors.Is(nodeCtx.Err(), context.DeadlineExceeded)
+	if !unavailable && !timedOut {
 		return
 	}
 	b.mu.Lock()

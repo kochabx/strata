@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/kochabx/kit/log"
@@ -20,11 +19,7 @@ func (s *Service) startArchiveTask(
 	stopStream context.CancelFunc,
 ) (strata.Stats, error) {
 	if err := ctx.Err(); err != nil {
-		if errors.Is(err, context.Canceled) {
-			s.transitionTask(taskID, "cancel", func() error { return s.taskTracker.Cancel(taskID) })
-		} else {
-			s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, err) })
-		}
+		s.finishInterruptedTask(taskID, err)
 		stopStream()
 		drainFileStream(stream)
 		return strata.Stats{}, err
@@ -40,7 +35,7 @@ func (s *Service) startArchiveTask(
 	}
 	if err := s.persistJob(ctx, taskID); err != nil {
 		s.observations.auditFailure()
-		s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, err) })
+		s.failTask(taskID, err)
 		stopStream()
 		drainFileStream(stream)
 		return strata.Stats{}, err
@@ -57,6 +52,41 @@ func drainFileStream(stream strata.FileStream) {
 	_ = stream.Wait()
 }
 
+const diskPressureCheckInterval = 200 * time.Millisecond
+
+// diskPressureCheck serializes checks across the workers of a single archive task.
+func (s *Service) diskPressureCheck(taskID string, req *Command, errs *pipeline.Errors, stopStream context.CancelFunc) (func() bool, *bool) {
+	var stopped bool
+	if req == nil || req.Mode != strata.ArchiveModeDiskPressure {
+		return func() bool { return false }, &stopped
+	}
+	var mu sync.Mutex
+	var lastCheck time.Time
+	var lastDeleted int64
+	return func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped {
+			return true
+		}
+		deleted := s.taskTracker.deletedCount(taskID)
+		now := time.Now()
+		if deleted == lastDeleted && now.Sub(lastCheck) < diskPressureCheckInterval {
+			return false
+		}
+		lastDeleted, lastCheck = deleted, now
+		disk, err := s.recheckDiskPressure(req)
+		if err != nil {
+			errs.Add(err)
+		}
+		if err != nil || disk.Skipped {
+			stopped = true
+			stopStream()
+		}
+		return stopped
+	}, &stopped
+}
+
 func (s *Service) runPipeline(
 	ctx context.Context,
 	taskID string,
@@ -66,61 +96,22 @@ func (s *Service) runPipeline(
 ) (strata.Stats, error) {
 	processedFilesCh := make(chan *strata.PreparedArchive, s.config.ProcessBuffer)
 	errs := &pipeline.Errors{}
-	var recovered atomic.Bool
-	var lastStatfsNS atomic.Int64
-	var lastDeleted atomic.Int64
-	lastDeleted.Store(-1)
-	const statfsInterval = int64(200 * time.Millisecond)
-	shouldStop := func() bool {
-		if req == nil || req.Mode != strata.ArchiveModeDiskPressure {
-			return false
-		}
-		if recovered.Load() {
-			return true
-		}
-		var deleted int64
-		if snap, err := s.taskTracker.Snapshot(taskID); err == nil {
-			deleted = snap.Progress.Deleted
-		}
-		prevDel := lastDeleted.Load()
-		now := time.Now().UnixNano()
-		prev := lastStatfsNS.Load()
-		if deleted == prevDel && prev != 0 && now-prev < statfsInterval {
-			return false
-		}
-		lastDeleted.Store(deleted)
-		lastStatfsNS.Store(now)
-		disk, err := s.recheckDiskPressure(req)
-		if err != nil {
-			errs.Add(err)
-			if recovered.CompareAndSwap(false, true) {
-				stopStream()
-			}
-			return true
-		}
-		if disk.Skipped {
-			if recovered.CompareAndSwap(false, true) {
-				stopStream()
-			}
-			return true
-		}
-		return false
-	}
+	stopCheck, stopped := s.diskPressureCheck(taskID, req, errs, stopStream)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.processFiles(ctx, taskID, stream.Files, processedFilesCh, errs, shouldStop)
+		s.processFiles(ctx, taskID, stream.Files, processedFilesCh, errs, stopCheck)
 	}()
 	go func() {
 		defer wg.Done()
-		s.uploadFiles(ctx, taskID, processedFilesCh, errs, shouldStop)
+		s.uploadFiles(ctx, taskID, processedFilesCh, errs, stopCheck)
 	}()
 	wg.Wait()
 
 	if err := stream.Wait(); err != nil {
-		if recovered.Load() && errors.Is(err, context.Canceled) {
+		if *stopped && errors.Is(err, context.Canceled) {
 			// Early stop after disk pressure recovered.
 		} else {
 			if archiveCanceled(ctx, err) {
@@ -143,22 +134,18 @@ func (s *Service) runPipeline(
 	errVal := errs.Err()
 	if err := ctx.Err(); err != nil {
 		if errVal != nil && !onlyCancellation(errVal) {
-			s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, errVal) })
+			s.failTask(taskID, errVal)
 			return stats, errors.Join(errVal, err)
 		}
-		if errors.Is(err, context.Canceled) {
-			s.transitionTask(taskID, "cancel", func() error { return s.taskTracker.Cancel(taskID) })
-			return stats, err
-		}
-		s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, err) })
+		s.finishInterruptedTask(taskID, err)
 		return stats, err
 	}
 
 	if errVal != nil {
-		s.transitionTask(taskID, "fail", func() error { return s.taskTracker.Fail(taskID, errVal) })
+		s.failTask(taskID, errVal)
 		return stats, errVal
 	}
-	s.transitionTask(taskID, "complete", func() error { return s.taskTracker.Complete(taskID) })
+	s.completeTask(taskID)
 	return stats, nil
 }
 
@@ -295,8 +282,20 @@ func (s *Service) updateArchiveProgress(taskID string, update func(*archiveProgr
 	}
 }
 
-func (s *Service) transitionTask(taskID, transition string, apply func() error) {
-	if err := apply(); err != nil {
+func (s *Service) failTask(taskID string, cause error) {
+	logTaskTransitionError(taskID, "fail", s.taskTracker.Fail(taskID, cause))
+}
+
+func (s *Service) cancelTask(taskID string) {
+	logTaskTransitionError(taskID, "cancel", s.taskTracker.Cancel(taskID))
+}
+
+func (s *Service) completeTask(taskID string) {
+	logTaskTransitionError(taskID, "complete", s.taskTracker.Complete(taskID))
+}
+
+func logTaskTransitionError(taskID, transition string, err error) {
+	if err != nil {
 		log.Error("Failed to transition task", "error", err, "task_id", taskID, "transition", transition)
 	}
 }

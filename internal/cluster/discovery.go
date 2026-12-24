@@ -33,8 +33,10 @@ type EndpointDiscovery struct {
 	dial   []grpc.DialOption
 	cb     *cooldownBreaker
 
-	gate    chan struct{}
-	mu      sync.RWMutex
+	gate       chan struct{}
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
+	mu         sync.RWMutex
 	closed  bool
 	conns   map[discoveryTarget]*grpc.ClientConn
 	misses  map[discoveryTarget]int
@@ -48,28 +50,33 @@ func (d *EndpointDiscovery) failureKey(node strata.NodeLease) string {
 	return node.AdvertiseURL
 }
 
+const (
+	defaultDiscoveryTTL = 10 * time.Second
+	discoveryMissLimit  = 2
+)
+
 func NewEndpointDiscovery(cfg DiscoveryConfig) (*EndpointDiscovery, error) {
 	cfg.Endpoints = slices.Clone(cfg.Endpoints)
 	if cfg.Resolver == nil {
 		cfg.Resolver = net.DefaultResolver.LookupHost
 	}
-	cfg.TTL = cmp.Or(cfg.TTL, 10*time.Second)
-	if cfg.Client.Concurrency <= 0 {
-		cfg.Client.Concurrency = 8
-	}
-	cfg.Client.NodeTimeout = cmp.Or(cfg.Client.NodeTimeout, 5*time.Second)
+	cfg.TTL = cmp.Or(cfg.TTL, defaultDiscoveryTTL)
+	cfg.Client = cfg.Client.withDefaults()
 	dial, err := dialOptions(cfg.Client)
 	if err != nil {
 		return nil, err
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
 	return &EndpointDiscovery{
-		cfg:    cfg,
-		dial:   dial,
-		cb:     newCooldownBreaker(cfg.Client.Cooldown),
-		gate:   make(chan struct{}, 1),
-		conns:  make(map[discoveryTarget]*grpc.ClientConn),
-		misses: make(map[discoveryTarget]int),
-		active: make(map[discoveryTarget]bool),
+		cfg:        cfg,
+		dial:       dial,
+		cb:         newCooldownBreaker(cfg.Client.Cooldown),
+		gate:       make(chan struct{}, 1),
+		baseCtx:    baseCtx,
+		cancelBase: cancelBase,
+		conns:      make(map[discoveryTarget]*grpc.ClientConn),
+		misses:     make(map[discoveryTarget]int),
+		active:     make(map[discoveryTarget]bool),
 	}, nil
 }
 
@@ -112,7 +119,7 @@ func (d *EndpointDiscovery) ListActiveNodes(ctx context.Context) ([]strata.NodeL
 	}
 	done := make(chan refreshResult, 1)
 	refreshTimeout := max(d.cfg.Client.NodeTimeout*2, 10*time.Second)
-	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshCtx, cancel := context.WithTimeout(d.baseCtx, refreshTimeout)
 	go func() {
 		defer func() {
 			cancel()
@@ -155,7 +162,7 @@ func (d *EndpointDiscovery) refresh(ctx context.Context) ([]strata.NodeLease, er
 			defer cancel()
 			info, err := pb.NewAgentServiceClient(conn).Info(nodeCtx, &pb.InfoRequest{})
 			if err != nil {
-				d.cb.recordFailure(target.address, err, ctx, nodeCtx)
+				d.cb.recordFailure(target.address, err, ctx, nodeCtx, true)
 				return
 			}
 			if info.GetMachineId() == "" {
@@ -190,11 +197,11 @@ func (d *EndpointDiscovery) refresh(ctx context.Context) ([]strata.NodeLease, er
 		if node.MachineID == "" {
 			continue
 		}
-		active[targets[i]] = true
-		delete(d.misses, targets[i])
 		if _, ok := d.routes[node.MachineID]; ok {
 			continue
 		}
+		active[targets[i]] = true
+		delete(d.misses, targets[i])
 		d.routes[node.MachineID] = targets[i]
 		node.UpdatedAt = now
 		d.nodes = append(d.nodes, node)
@@ -215,7 +222,7 @@ func (d *EndpointDiscovery) refresh(ctx context.Context) ([]strata.NodeLease, er
 			continue
 		}
 		d.misses[target]++
-		if d.misses[target] >= 2 {
+		if d.misses[target] >= discoveryMissLimit {
 			evicted = append(evicted, conn)
 			delete(d.conns, target)
 			delete(d.misses, target)
@@ -246,7 +253,7 @@ func (d *EndpointDiscovery) targets(ctx context.Context) []discoveryTarget {
 		}
 	}
 	for _, endpoint := range d.cfg.Endpoints {
-		address, dns := strings.CutPrefix(endpoint, "dns:///")
+		address, dns := strings.CutPrefix(endpoint, strata.AgentDNSTargetPrefix)
 		if !dns {
 			add(discoveryTarget{address: address})
 			continue
@@ -273,23 +280,38 @@ func (d *EndpointDiscovery) targets(ctx context.Context) []discoveryTarget {
 }
 
 func (d *EndpointDiscovery) connection(target discoveryTarget) (*grpc.ClientConn, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
 	if d.closed {
+		d.mu.RUnlock()
 		return nil, net.ErrClosed
 	}
-	if conn := d.conns[target]; conn != nil {
+	conn := d.conns[target]
+	d.mu.RUnlock()
+	if conn != nil {
 		return conn, nil
 	}
+
 	conn, err := grpc.NewClient("passthrough:///"+target.address, d.dial...)
 	if err != nil {
 		return nil, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	if existing := d.conns[target]; existing != nil {
+		_ = conn.Close()
+		return existing, nil
 	}
 	d.conns[target] = conn
 	return conn, nil
 }
 
 func (d *EndpointDiscovery) Close() error {
+	d.cancelBase()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.closed = true

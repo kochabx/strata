@@ -17,6 +17,7 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -38,6 +39,7 @@ type ServerConfig struct {
 	Version    string
 	Address    string
 	Token      string
+	TLS        TLSConfig
 
 	// Debug enables gRPC server reflection for grpcurl.
 	Debug           bool
@@ -58,6 +60,22 @@ func NewServer(cfg ServerConfig, local Local) (*Server, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("cluster server: internal token is empty")
 	}
+	serverOpts := []grpc.ServerOption{
+		grpc.MaxSendMsgSize(maxMessageBytes),
+		grpc.MaxConcurrentStreams(64),
+		// Servers keep connections alive with pings; allow them.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
+	if cfg.TLS.Enabled {
+		tlsCfg, err := cfg.TLS.serverTLS()
+		if err != nil {
+			return nil, err
+		}
+		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(tlsCfg)))
+	}
 	opts := []kitgrpc.Option{
 		kitgrpc.WithAddr(cfg.Address),
 		kitgrpc.WithLogger(cfg.Logger),
@@ -67,15 +85,7 @@ func NewServer(cfg ServerConfig, local Local) (*Server, error) {
 		kitgrpc.WithShutdownTimeout(cfg.ShutdownTimeout),
 		kitgrpc.WithUnaryInterceptor(unaryAuth(cfg.Token)),
 		kitgrpc.WithStreamInterceptor(streamAuth(cfg.Token)),
-		kitgrpc.WithServerOptions(
-			grpc.MaxSendMsgSize(maxMessageBytes),
-			grpc.MaxConcurrentStreams(64),
-			// Servers keep connections alive with pings; allow them.
-			grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-				MinTime:             10 * time.Second,
-				PermitWithoutStream: true,
-			}),
-		),
+		kitgrpc.WithServerOptions(serverOpts...),
 	}
 	server := kitgrpc.NewServer(opts...)
 	if cfg.InstanceID == "" {
@@ -107,7 +117,7 @@ func (s *Server) Err() error                     { return s.grpc.Err() }
 // authorized compares the bearer token in constant time.
 func authorized(ctx context.Context, expected []byte) error {
 	md, _ := metadata.FromIncomingContext(ctx)
-	for _, value := range md.Get("authorization") {
+	for _, value := range md.Get(authorizationMetadata) {
 		if subtle.ConstantTimeCompare([]byte(value), expected) == 1 {
 			return nil
 		}
@@ -116,7 +126,7 @@ func authorized(ctx context.Context, expected []byte) error {
 }
 
 func unaryAuth(token string) grpc.UnaryServerInterceptor {
-	expected := []byte("Bearer " + token)
+	expected := []byte(bearerPrefix + token)
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
 			return handler(ctx, req)
@@ -129,7 +139,7 @@ func unaryAuth(token string) grpc.UnaryServerInterceptor {
 }
 
 func streamAuth(token string) grpc.StreamServerInterceptor {
-	expected := []byte("Bearer " + token)
+	expected := []byte(bearerPrefix + token)
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
 			return handler(srv, ss)
@@ -235,6 +245,10 @@ func (s agentService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRe
 }
 
 func (s agentService) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer s.release()
 	result, err := s.local.Read(ctx, readRequestFromPB(req))
 	if err != nil {
 		return nil, toFault(err)

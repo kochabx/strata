@@ -2,10 +2,19 @@ package cluster
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"iter"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +26,7 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
@@ -49,6 +59,9 @@ func (f *fakeLocal) Scan(_ context.Context, req strata.LocalScanRequest) (strata
 		return strata.ScanResult{}, strata.ErrNotFound
 	case "bad":
 		return strata.ScanResult{}, strata.ErrInvalidInput
+	}
+	if req.SummaryOnly {
+		return strata.ScanResult{Summary: &strata.ScanSummary{Count: 2, FirstLine: 7, LastLine: 10}}, nil
 	}
 	return strata.ScanResult{
 		Hits: []strata.Match{{
@@ -244,6 +257,22 @@ func TestInternalRPCRequiresToken(t *testing.T) {
 	}
 }
 
+func TestUnicastScanSummary(t *testing.T) {
+	local := &fakeLocal{name: "a.log"}
+	client := newClient(t, ClientConfig{Token: token}, staticNodes{{MachineID: "m", AdvertiseURL: agent(t, local)}})
+	req := strata.LocalScanRequest{Source: "api", Name: "a.log", Text: "ERR", SummaryOnly: true, SkipThroughLine: 6}
+	result, err := client.Scan(t.Context(), "m", req)
+	want := strata.ScanSummary{Count: 2, FirstLine: 7, LastLine: 10}
+	if err != nil || len(result.Hits) != 0 || result.Summary == nil || *result.Summary != want {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	local.mu.Lock()
+	defer local.mu.Unlock()
+	if !local.scan.SummaryOnly || local.scan.SkipThroughLine != 6 {
+		t.Fatalf("request=%+v", local.scan)
+	}
+}
+
 func TestClientReusesConnectionPerInstance(t *testing.T) {
 	addr := agent(t, &fakeLocal{name: "a.log"})
 	nodes := staticNodes{{MachineID: "m", InstanceID: "1", AdvertiseURL: addr}}
@@ -256,14 +285,34 @@ func TestClientReusesConnectionPerInstance(t *testing.T) {
 	if len(client.conns) != 1 {
 		t.Fatalf("conns=%d, want 1", len(client.conns))
 	}
-	first := client.conns["m/1"]
+	first := client.conns["m"].client
 	// A restarted agent (new instance) replaces the old connection.
 	client.nodes = staticNodes{{MachineID: "m", InstanceID: "2", AdvertiseURL: addr}}
 	if _, err := client.Read(t.Context(), "m", strata.LocalReadRequest{Source: "api", Name: "a.log"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(client.conns) != 1 || client.conns["m/2"] == nil || client.conns["m/2"] == first {
+	if len(client.conns) != 1 || client.conns["m"].instance != "2" || client.conns["m"].client == first || first.GetState() != connectivity.Shutdown {
 		t.Fatalf("conns=%v", client.conns)
+	}
+}
+
+func TestClientConcurrentConnectionClose(t *testing.T) {
+	client := newClient(t, ClientConfig{Token: token}, staticNodes(nil))
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			node := strata.NodeLease{MachineID: "m", InstanceID: fmt.Sprint(i), AdvertiseURL: "localhost:4000"}
+			if _, err := client.conn(node); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+		})
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if _, err := client.conn(strata.NodeLease{MachineID: "m"}); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("connection after close: %v", err)
 	}
 }
 
@@ -529,5 +578,85 @@ func TestFileSnapshotsAreScopedByAgentAndSource(t *testing.T) {
 		if got := listing.SnapshotOf(f); got != want[f.MachineID] {
 			t.Fatalf("%s/%s snapshot %q, want %q", f.MachineID, f.Source, got, want[f.MachineID])
 		}
+	}
+}
+
+func TestFromStatusMapsCanceled(t *testing.T) {
+	err := fromStatus(strata.NodeLease{MachineID: "m1"}, status.Error(codes.Canceled, "canceled"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("fromStatus(codes.Canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestClusterMTLS(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "strata-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeLeaf := func(prefix string, usage x509.ExtKeyUsage) (string, string) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: prefix},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caTmpl, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPath := filepath.Join(dir, prefix+".crt")
+		keyPath := filepath.Join(dir, prefix+".key")
+		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return certPath, keyPath
+	}
+	srvCert, srvKey := writeLeaf("server", x509.ExtKeyUsageServerAuth)
+	cliCert, cliKey := writeLeaf("client", x509.ExtKeyUsageClientAuth)
+
+	local := &fakeLocal{name: "tls.log"}
+	addr := agent(t, local, func(cfg *ServerConfig) {
+		cfg.TLS = TLSConfig{Enabled: true, CertFile: srvCert, KeyFile: srvKey, CAFile: caFile}
+	})
+	nodes := staticNodes{{MachineID: "m-tls", InstanceID: "1", AdvertiseURL: addr, Sources: []string{"api"}}}
+	client := newClient(t, ClientConfig{
+		Token: token,
+		TLS:   TLSConfig{Enabled: true, CertFile: cliCert, KeyFile: cliKey, CAFile: caFile},
+	}, nodes)
+	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"})
+	if err != nil || len(listing.Files) != 1 || listing.Files[0].Name != "tls.log" {
+		t.Fatalf("mTLS Files = %+v, err=%v", listing, err)
 	}
 }

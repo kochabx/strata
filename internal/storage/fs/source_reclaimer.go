@@ -34,11 +34,7 @@ func (c SourceReclaimer) RemoveSource(ctx context.Context, file *strata.Prepared
 		if _, err := os.Lstat(file.OriginalFile.SourcePath); err != nil {
 			return reclaimError(strata.ReclaimVerifyFailed, err)
 		}
-		return strata.ReclaimResult{
-			Outcome: strata.ReclaimChanged,
-			Reason:  strata.ReclaimSourceChanged,
-			Err:     strata.ErrFileChanged,
-		}
+		return reclaimSourceChanged()
 	}
 	if err := ctx.Err(); err != nil {
 		return reclaimError(strata.ReclaimContextCanceled, context.Cause(ctx))
@@ -48,6 +44,14 @@ func (c SourceReclaimer) RemoveSource(ctx context.Context, file *strata.Prepared
 		remove = os.Remove
 	}
 	return removeSource(file.OriginalFile.SourcePath, remove)
+}
+
+func reclaimSourceChanged() strata.ReclaimResult {
+	return strata.ReclaimResult{
+		Outcome: strata.ReclaimChanged,
+		Reason:  strata.ReclaimSourceChanged,
+		Err:     strata.ErrFileChanged,
+	}
 }
 
 func reclaimError(reason strata.ReclaimReason, err error) strata.ReclaimResult {

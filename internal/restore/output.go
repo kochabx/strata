@@ -146,20 +146,29 @@ func (o *restoreOutput) discard(work *os.Root) error {
 
 // Sync descendants before ancestors so new directory entries are durable too.
 func syncRestoreDirectories(root *os.Root, target, workName string, synced map[string]struct{}) error {
-	for dir := filepath.Dir(target); ; dir = filepath.Dir(dir) {
-		if synced != nil {
-			if _, ok := synced[dir]; ok {
+	direct := filepath.Dir(target)
+	if err := syncRootDirectory(root, direct); err != nil {
+		return err
+	}
+	if synced != nil {
+		synced[direct] = struct{}{}
+	}
+	if direct != "." {
+		for dir := filepath.Dir(direct); ; dir = filepath.Dir(dir) {
+			if synced != nil {
+				if _, ok := synced[dir]; ok {
+					break
+				}
+			}
+			if err := syncRootDirectory(root, dir); err != nil {
+				return err
+			}
+			if synced != nil {
+				synced[dir] = struct{}{}
+			}
+			if dir == "." {
 				break
 			}
-		}
-		if err := syncRootDirectory(root, dir); err != nil {
-			return err
-		}
-		if synced != nil {
-			synced[dir] = struct{}{}
-		}
-		if dir == "." {
-			break
 		}
 	}
 	return syncRootDirectory(root, workName)

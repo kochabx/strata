@@ -159,3 +159,63 @@ func TestAuditFailureCancelsDiscoveryBeforeDraining(t *testing.T) {
 		t.Fatal("discovery not canceled")
 	}
 }
+
+type failingRenewAudit struct {
+	*memoryAudit
+	renewErr       error
+	finishCalls    int
+	claimBlocking  chan struct{}
+	claimEntered   chan struct{}
+}
+
+func (a *failingRenewAudit) ClaimReclaim(ctx context.Context, id, machine string) (*strata.ReclaimRecord, error) {
+	if a.claimEntered != nil {
+		close(a.claimEntered)
+	}
+	if a.claimBlocking != nil {
+		<-a.claimBlocking
+	}
+	return a.memoryAudit.ClaimReclaim(ctx, id, machine)
+}
+
+func (a *failingRenewAudit) RenewReclaim(context.Context, string, string) error {
+	return a.renewErr
+}
+
+func (a *failingRenewAudit) FinishReclaim(ctx context.Context, r *strata.ReclaimRecord) error {
+	a.finishCalls++
+	return a.memoryAudit.FinishReclaim(ctx, r)
+}
+
+func TestRetryReclaimRespectsShutdownAndLeaseLoss(t *testing.T) {
+	service, err := newTestArchiveService(t, Config{}, noopFileRepository{}, noopObjectStore{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit := &failingRenewAudit{
+		memoryAudit:   &memoryAudit{jobs: map[string]strata.JobRecord{}, reclaim: map[string]strata.ReclaimRecord{"r1": {ID: "r1", MachineID: service.machineID, SourceName: "default"}}},
+		claimBlocking: make(chan struct{}),
+		claimEntered:  make(chan struct{}),
+	}
+	service.audit = audit
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.RetryReclaim(context.Background(), "r1")
+		done <- err
+	}()
+	<-audit.claimEntered
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- service.Stop(context.Background())
+	}()
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Stop returned before RetryReclaim finished: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(audit.claimBlocking)
+	if err := <-stopDone; err != nil {
+		t.Fatalf("Stop error: %v", err)
+	}
+	<-done
+}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -28,7 +29,13 @@ const (
 	abortTimeout      = 5 * time.Second
 )
 
+var (
+	errNilS3Client            = errors.New("S3 client is nil")
+	errInvalidStoreExpiration = errors.New("S3 lifecycle expirationDays must be non-negative")
+)
+
 type Store struct {
+	rangeReads      atomic.Int64
 	client          *awss3.Client
 	transfer        *transfermanager.Client
 	bucket          string
@@ -53,7 +60,7 @@ type Config struct {
 
 func New(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.ExpirationDays < 0 {
-		return nil, fmt.Errorf("S3 lifecycle expirationDays must be non-negative")
+		return nil, errInvalidStoreExpiration
 	}
 	client, err := NewClient(ctx, cfg)
 	if err != nil {
@@ -65,10 +72,10 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 // NewFromClient constructs a Store reusing an existing S3 client.
 func NewFromClient(client *awss3.Client, cfg Config) (*Store, error) {
 	if cfg.ExpirationDays < 0 {
-		return nil, fmt.Errorf("S3 lifecycle expirationDays must be non-negative")
+		return nil, errInvalidStoreExpiration
 	}
 	if client == nil {
-		return nil, fmt.Errorf("S3 client is nil")
+		return nil, errNilS3Client
 	}
 	return &Store{
 		client:          client,
@@ -260,11 +267,12 @@ func (s *Store) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
+func headObjectInput(bucket, key string) *awss3.HeadObjectInput {
+	return &awss3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}
+}
+
 func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
-	_, err := s.client.HeadObject(ctx, &awss3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	})
+	_, err := s.client.HeadObject(ctx, headObjectInput(s.bucket, key))
 	if err == nil {
 		return true, nil
 	}
@@ -276,10 +284,7 @@ func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
 
 func (s *Store) waitForObject(ctx context.Context, key string) error {
 	log.Debug("Waiting for S3 object", "bucket", s.bucket, "key", key)
-	if err := awss3.NewObjectExistsWaiter(s.client).Wait(ctx, &awss3.HeadObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-	}, WaitObjectTimeout); err != nil {
+	if err := awss3.NewObjectExistsWaiter(s.client).Wait(ctx, headObjectInput(s.bucket, key), WaitObjectTimeout); err != nil {
 		return fmt.Errorf("wait for object %q: %w", key, err)
 	}
 	log.Debug("S3 object is visible", "bucket", s.bucket, "key", key)

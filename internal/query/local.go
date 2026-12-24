@@ -239,7 +239,7 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 	if err != nil {
 		return strata.ScanResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
 	}
-	file, err := l.store.Open(ctx, req.Source, req.Name)
+	file, reader, err := l.openContent(ctx, req.Source, req.Name)
 	if err != nil {
 		return strata.ScanResult{}, err
 	}
@@ -247,19 +247,17 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 	if req.Start.Offset > file.Size() {
 		return strata.ScanResult{}, fmt.Errorf("online file shrank since the search started")
 	}
-	reader, err := content.OpenReaderAt(file, file.Size(), false)
-	if err != nil {
-		return strata.ScanResult{}, err
-	}
 	return reader.ScanFrom(ctx, req.Start, content.ScanOptions{
-		Query:      query,
-		Source:     req.Source,
-		Redactor:   redactor,
-		Before:     req.Before,
-		After:      req.After,
-		MaxMatches: req.MaxMatches,
-		MaxBytes:   cmp.Or(req.MaxBytes, defaultScanBytes),
-		Deadline:   time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
+		Query:           query,
+		SummaryOnly:     req.SummaryOnly,
+		SkipThroughLine: req.SkipThroughLine,
+		Source:          req.Source,
+		Redactor:        redactor,
+		Before:          req.Before,
+		After:           req.After,
+		MaxMatches:      req.MaxMatches,
+		MaxBytes:        cmp.Or(req.MaxBytes, defaultScanBytes),
+		Deadline:        time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
 	})
 }
 
@@ -269,15 +267,11 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 	if err != nil {
 		return strata.ReadResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
 	}
-	file, err := l.store.Open(ctx, req.Source, req.Name)
+	file, reader, err := l.openContent(ctx, req.Source, req.Name)
 	if err != nil {
 		return strata.ReadResult{}, err
 	}
 	defer file.Close()
-	reader, err := content.OpenReaderAt(file, file.Size(), false)
-	if err != nil {
-		return strata.ReadResult{}, err
-	}
 	lines, err := readLines(ctx, reader, req.From, req.Count, req.Tail)
 	if err != nil {
 		return strata.ReadResult{}, err
@@ -293,6 +287,19 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 		},
 		Lines: lines,
 	}, nil
+}
+
+func (l *Local) openContent(ctx context.Context, source, name string) (HotFile, *content.Reader, error) {
+	file, err := l.store.Open(ctx, source, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, err := content.OpenReaderAt(file, file.Size(), false)
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	return file, reader, nil
 }
 
 func readLines(ctx context.Context, reader *content.Reader, from int64, count, tail int) ([]strata.TextLine, error) {

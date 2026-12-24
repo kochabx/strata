@@ -3,26 +3,54 @@ package query
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/kochabx/strata/internal/content"
 	"github.com/kochabx/strata/internal/strata"
 )
 
+const (
+	archiveQueryBatch  = 64
+	softDeadlineMargin = 5 * time.Second
+)
+
 // searchPage scans live files, then archives, and returns where to resume.
-func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *content.Query, c cursor, result *SearchResult) (*cursor, error) {
-	page := &pageBudget{files: pageFiles, matches: req.MaxMatches}
+func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *content.Query, c cursor, result *SearchResult, stamp func(cursor) string) (*cursor, error) {
+	var softDeadline time.Time
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > softDeadlineMargin {
+		softDeadline = dl.Add(-softDeadlineMargin)
+	}
+	page := &pageBudget{
+		matches:      req.MaxMatches,
+		compact:      req.CompactPage,
+		stamp:        stamp,
+		bytesLeft:    req.MaxBytes,
+		byteBudgeted: req.MaxBytes > 0,
+		softDeadline: softDeadline,
+		onProgress:   req.OnProgress,
+	}
+	defer func() {
+		switch {
+		case result.StopReason != "":
+		case page.matches <= 0:
+			result.StopReason = PageStopMatches
+		case page.byteBudgeted && page.bytesLeft <= 0:
+			result.StopReason = PageStopBytes
+		case page.expired():
+			result.StopReason = PageStopDeadline
+		default:
+			result.StopReason = PageStopComplete
+		}
+	}()
 	if c.Phase == strata.LocationLocal {
 		next, err := r.searchLocal(ctx, req, c, page, result)
 		if err != nil || next != nil || !req.Scope.Includes(strata.LocationArchived) {
 			return next, err
 		}
 		c = cursor{Phase: strata.LocationArchived}
-		if page.files == 0 || page.matches == 0 {
+		if page.exhausted() {
 			return &c, nil
 		}
 	}
@@ -30,13 +58,6 @@ func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *conte
 		return nil, nil
 	}
 	return r.searchArchived(ctx, req, query, c, page, result)
-}
-
-// pageBudget is what is left of one search page: files to queue and
-// matches to return.
-type pageBudget struct {
-	files   int
-	matches int
 }
 
 // skipped drops matches a partly returned page already delivered.
@@ -47,67 +68,67 @@ func skipped(scan strata.ScanResult, err error, skip int64) (strata.ScanResult, 
 	return scan, err
 }
 
-// searchLocal scans up to limit live files after c. It returns how many it
-// scanned and the cursor to stop at, or nil when no live files are left. The
-// file list is read again on every page, within the cursor's frozen window.
+// searchLocal scans stable candidate batches in machine, source and file order.
 func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, page *pageBudget, result *SearchResult) (*cursor, error) {
 	if r.deps.Nodes == nil {
-		return nil, fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
+		return nil, errLocalUnavailable
 	}
-	if nodes, ok := r.deps.Nodes.(SnapshotContext); ok {
-		ctx = nodes.WithNodeSnapshot(ctx)
+	ctx = r.withNodeSnapshot(ctx)
+	for {
+		listing, more, err := r.localCandidates(ctx, req.Filter, req.Scope, c, &result.Warnings)
+		if err != nil {
+			return nil, err
+		}
+		files := listing.Files
+		if c.FileSnapshot != "" && !slices.ContainsFunc(files, func(f strata.FileInfo) bool {
+			return localKey(f) == c.File && listing.SnapshotOf(f) == c.FileSnapshot
+		}) {
+			return nil, strata.ErrFileSnapshotExpired
+		}
+		jobs, after := r.localScanJobs(ctx, req, c, files, listing, &result.Warnings)
+		if len(jobs) > 0 {
+			resume, err := r.runPage(ctx, jobs, page, result)
+			if err != nil || resume != nil {
+				return resume, err
+			}
+		}
+		if !more {
+			return nil, nil
+		}
+		c = after
+		if page.exhausted() {
+			return &c, nil
+		}
 	}
-	listing, err := r.localFiles(ctx, req.Filter, req.Scope, c.After, c.Snapshot, 0)
-	if err != nil {
-		return nil, err
-	}
-	result.Warnings = listing.Warnings
-	rest := listing.Files[skipLocal(listing.Files, c):]
-	if c.FileSnapshot != "" && !slices.ContainsFunc(rest, func(f strata.FileInfo) bool {
-		return localKey(f) == c.File && listing.SnapshotOf(f) == c.FileSnapshot
-	}) {
-		return nil, strata.ErrFileSnapshotExpired
-	}
+}
+
+func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor, files []strata.FileInfo, listing strata.NodeFileListing, warnings *[]strata.NodeWarning) ([]*scanJob, cursor) {
+	copies := r.archivedCopies(ctx, req.Scope, req.Filter, files, warnings)
 	var jobs []*scanJob
-	next := 0
-	var copies map[strata.ArchiveIdentity]bool
-	for ; next < len(rest) && len(jobs) < page.files; next++ {
-		if next%64 == 0 {
-			copies = r.archivedCopies(ctx, req.Scope, req.Filter, rest[next:min(next+64, len(rest))], &result.Warnings)
-		}
-		f := rest[next]
-		key := localKey(f)
-		if copies[archiveIdentity(f)] {
-			c.After, c.Snapshot = key, listing.SnapshotOf(f)
-			continue
-		}
-		at := cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot, File: key, FileSnapshot: listing.SnapshotOf(f)}
+	for _, f := range files {
+		key, snapshot := localKey(f), listing.SnapshotOf(f)
+		at := cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot, File: key, FileSnapshot: snapshot}
 		if key == c.File {
 			at.Pos, at.Skip = c.Pos, c.Skip
+		}
+		c.After, c.Snapshot = key, snapshot
+		if copies[archiveIdentity(f)] || (f.Size == 0 && key != c.File) {
+			continue
 		}
 		jobs = append(jobs, &scanJob{
 			file: f,
 			at:   at,
-			run: func(ctx context.Context, limit int) (strata.ScanResult, error) {
-				scan, err := r.deps.Nodes.Scan(ctx, f.MachineID, r.localScan(scanLimit(req, limit, at.Skip), f, at.Pos))
+			run: func(ctx context.Context, limit int, at cursor) (strata.ScanResult, error) {
+				scan, err := r.deps.Nodes.Scan(ctx, f.MachineID, r.localScan(scanLimit(req, limit, at.Skip), f, at.Pos, at.Skip))
 				return skipped(scan, err, at.Skip)
 			},
 		})
-		c.After, c.Snapshot = key, listing.SnapshotOf(f)
 	}
-	page.files -= len(jobs)
-	resume, err := r.runPage(ctx, jobs, page, result)
-	if err != nil || resume != nil {
-		return resume, err
-	}
-	if next < len(rest) {
-		return &cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot}, nil
-	}
-	return nil, nil
+	return jobs, cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot}
 }
 
-// searchArchived scans up to limit archives from c and returns the cursor to
-// continue from, or "" when none are left.
+// searchArchived scans archives from c in batches until none are left or
+// budget is exhausted.
 func (r *Router) searchArchived(
 	ctx context.Context,
 	req SearchRequest,
@@ -116,117 +137,61 @@ func (r *Router) searchArchived(
 	budget *pageBudget,
 	result *SearchResult,
 ) (*cursor, error) {
-	page, err := r.archives().Query(ctx, req.Filter, strata.PageRequest{Limit: budget.files, Cursor: c.Archive})
-	if err != nil {
-		return nil, err
-	}
-	jobs := make([]*scanJob, len(page.Files))
-	after := c.Archive
-	for i, f := range page.Files {
-		info := FileInfoOf(f)
-		key := strconv.FormatInt(f.ID, 10)
-		at := cursor{Phase: strata.LocationArchived, Archive: after, File: key}
-		if key == c.File {
-			at.Pos, at.Skip = c.Pos, c.Skip
+	for {
+		page, err := r.archives().Query(ctx, req.Filter, strata.PageRequest{Limit: archiveQueryBatch, Cursor: c.Archive})
+		if err != nil {
+			return nil, err
 		}
-		jobs[i] = &scanJob{
-			file: info,
-			at:   at,
-			run: func(ctx context.Context, limit int) (strata.ScanResult, error) {
-				scan, err := r.scanArchived(ctx, info, at.Pos, scanLimit(req, limit, at.Skip), query)
-				return skipped(scan, err, at.Skip)
-			},
-		}
-		after = strata.EncodeCursor(f)
-	}
-	budget.files -= len(jobs)
-	resume, err := r.runPage(ctx, jobs, budget, result)
-	if err != nil || resume != nil || page.NextCursor == "" {
-		return resume, err
-	}
-	return &cursor{Phase: strata.LocationArchived, Archive: page.NextCursor}, nil
-}
-
-// scanJob is one file of a search page. at is the cursor that starts this
-// file's slice: its Pos is where the slice began.
-type scanJob struct {
-	file strata.FileInfo
-	at   cursor
-	run  func(context.Context, int) (strata.ScanResult, error)
-	scan strata.ScanResult
-	err  error
-}
-
-// runPage scans jobs and appends their results in file order. It stops at
-// the first file left unfinished, or where the page's matches run out, and
-// returns the cursor that resumes there, or nil when every file finished.
-func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget, result *SearchResult) (*cursor, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer func() { cancel(); wg.Wait() }()
-	done := make([]chan struct{}, len(jobs))
-	next := 0
-	maxMatches := page.matches
-	for i, job := range jobs {
-		if page.matches == 0 {
-			return &job.at, nil
-		}
-		parallel := min(r.cfg.SearchConcurrency, page.matches)
-		if i == 0 {
-			parallel = 1
-		}
-		for next < len(jobs) && next < i+parallel {
-			pending := jobs[next]
-			ready := make(chan struct{})
-			done[next] = ready
-			limit := min(maxMatches, page.matches)
-			wg.Go(func() {
-				defer close(ready)
-				pending.scan, pending.err = pending.run(ctx, limit)
+		jobs := make([]*scanJob, 0, len(page.Files))
+		after := c.Archive
+		for _, f := range page.Files {
+			info := FileInfoOf(f)
+			key := strconv.FormatInt(f.ID, 10)
+			if info.Size == 0 && info.ObjectSize == 0 && key != c.File {
+				after = strata.EncodeCursor(f)
+				continue
+			}
+			at := cursor{Phase: strata.LocationArchived, Archive: after, File: key}
+			if key == c.File {
+				at.Pos, at.Skip = c.Pos, c.Skip
+			}
+			jobs = append(jobs, &scanJob{
+				file: info,
+				at:   at,
+				run: func(ctx context.Context, limit int, at cursor) (strata.ScanResult, error) {
+					scan, err := r.scanArchived(ctx, info, at.Pos, scanLimit(req, limit, at.Skip), query, at.Skip)
+					return skipped(scan, err, at.Skip)
+				},
 			})
-			next++
+			after = strata.EncodeCursor(f)
 		}
-		select {
-		case <-done[i]:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if len(jobs) > 0 {
+			resume, err := r.runPage(ctx, jobs, budget, result)
+			if err != nil || resume != nil {
+				return resume, err
+			}
 		}
-		if job.err != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if page.NextCursor == "" {
+			return nil, nil
 		}
-		file := searched(job.file, job.scan, job.err)
-		file.Resume = job.at.encode()
-		if len(file.Matches) > page.matches {
-			// Rescan this slice next time, skipping the lines returned here.
-			file.Matches, file.MoreMatches = file.Matches[:page.matches], true
-			page.matches = 0
-			result.Files = append(result.Files, file)
-			at := job.at
-			at.Skip = max(at.Skip, file.Matches[len(file.Matches)-1].Line)
-			return &at, nil
-		}
-		page.matches -= len(file.Matches)
-		result.Files = append(result.Files, file)
-		if job.err == nil && job.scan.Next != nil {
-			at := job.at
-			at.Pos = *job.scan.Next
-			return &at, nil
+		c = cursor{Phase: strata.LocationArchived, Archive: page.NextCursor}
+		if budget.exhausted() {
+			return &c, nil
 		}
 	}
-	return nil, nil
 }
 
 // A partially returned slice must replay its original match limit before
 // filtering previously emitted lines. Fresh slices use the remaining budget.
 func scanLimit(req SearchRequest, limit int, skip int64) SearchRequest {
-	if skip == 0 {
+	if skip == 0 || req.SummaryOnly {
 		req.MaxMatches = limit
 	}
 	return req
 }
 
 func searched(f strata.FileInfo, scan strata.ScanResult, err error) SearchedFile {
-	file := SearchedFile{FileInfo: f, Matches: scan.Hits, MoreMatches: scan.More}
+	file := SearchedFile{FileInfo: f, Matches: scan.Hits, Summary: scan.Summary, MoreMatches: scan.More}
 	if file.Matches == nil {
 		file.Matches = []strata.Match{}
 	}
@@ -243,19 +208,21 @@ func describe(err error) string {
 	return err.Error()
 }
 
-func (r *Router) localScan(req SearchRequest, f strata.FileInfo, start strata.ScanPosition) strata.LocalScanRequest {
+func (r *Router) localScan(req SearchRequest, f strata.FileInfo, start strata.ScanPosition, skip int64) strata.LocalScanRequest {
 	return strata.LocalScanRequest{
-		Source:     f.Source,
-		Name:       f.Name,
-		Text:       req.Text,
-		Regex:      req.Regex,
-		Before:     req.Before,
-		After:      req.After,
-		MaxMatches: req.MaxMatches,
-		MaxBytes:   r.cfg.ScanChunkBytes,
-		TimeoutMS:  r.cfg.ScanChunkTimeout.Milliseconds(),
-		Start:      start,
-		Redact:     r.redactor(req.Raw).Rules(),
+		Source:          f.Source,
+		SummaryOnly:     req.SummaryOnly,
+		SkipThroughLine: summarySkip(req, skip),
+		Name:            f.Name,
+		Text:            req.Text,
+		Regex:           req.Regex,
+		Before:          req.Before,
+		After:           req.After,
+		MaxMatches:      req.MaxMatches,
+		MaxBytes:        r.cfg.ScanChunkBytes,
+		TimeoutMS:       r.cfg.ScanChunkTimeout.Milliseconds(),
+		Start:           start,
+		Redact:          r.redactor(req.Raw).Rules(),
 	}
 }
 
@@ -267,19 +234,29 @@ func (r *Router) scanArchived(
 	start strata.ScanPosition,
 	req SearchRequest,
 	query *content.Query,
+	skip int64,
 ) (strata.ScanResult, error) {
 	reader, err := r.openArchived(ctx, f)
 	if err != nil {
 		return strata.ScanResult{}, err
 	}
 	return reader.ScanFrom(ctx, start, content.ScanOptions{
-		Query:      query,
-		Source:     f.Source,
-		Redactor:   r.redactor(req.Raw),
-		Before:     req.Before,
-		After:      req.After,
-		MaxMatches: req.MaxMatches,
-		MaxBytes:   r.cfg.ScanChunkBytes,
-		Deadline:   time.Now().Add(r.cfg.ScanChunkTimeout),
+		Query:           query,
+		SummaryOnly:     req.SummaryOnly,
+		SkipThroughLine: summarySkip(req, skip),
+		Source:          f.Source,
+		Redactor:        r.redactor(req.Raw),
+		Before:          req.Before,
+		After:           req.After,
+		MaxMatches:      req.MaxMatches,
+		MaxBytes:        r.cfg.ScanChunkBytes,
+		Deadline:        time.Now().Add(r.cfg.ScanChunkTimeout),
 	})
+}
+
+func summarySkip(req SearchRequest, skip int64) int64 {
+	if req.SummaryOnly {
+		return skip
+	}
+	return 0
 }

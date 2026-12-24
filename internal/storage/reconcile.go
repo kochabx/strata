@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -111,17 +112,23 @@ func ReconcileStream(
 			}
 			return objects.add(key)
 		})
+		if invErr != nil {
+			cancelWalk()
+		}
 	})
 	walkWG.Wait()
 
-	if dbErr != nil {
-		return nil, fmt.Errorf("read archive inventory: %w", dbErr)
-	}
 	report := &ReconcileReport{
 		Prefix:                     prefix,
 		SampleLimit:                100,
 		MissingObjects:             []string{},
 		UnreferencedManagedObjects: []string{},
+	}
+	if invErr != nil && (dbErr == nil || (errors.Is(dbErr, context.Canceled) && ctx.Err() == nil)) {
+		return report, fmt.Errorf("read object inventory (report incomplete): %w", invErr)
+	}
+	if dbErr != nil {
+		return nil, fmt.Errorf("read archive inventory: %w", dbErr)
 	}
 	if invErr != nil {
 		return report, fmt.Errorf("read object inventory (report incomplete): %w", invErr)
@@ -146,16 +153,18 @@ func ReconcileStream(
 		done    chan struct{}
 	}
 	lookupCh := make(chan *lookupTask, lookupConcurrency*2)
+	poolCtx, cancelPool := context.WithCancel(ctx)
 	var poolWG sync.WaitGroup
 	for range lookupConcurrency {
 		poolWG.Go(func() {
 			for task := range lookupCh {
-				task.managed, task.err = inventory.IsManaged(ctx, task.key)
+				task.managed, task.err = inventory.IsManaged(poolCtx, task.key)
 				close(task.done)
 			}
 		})
 	}
 	defer func() {
+		cancelPool()
 		close(lookupCh)
 		poolWG.Wait()
 	}()

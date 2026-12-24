@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/kochabx/strata/internal/app"
 	"github.com/spf13/cobra"
@@ -35,7 +34,6 @@ func newProbeCommand() *cobra.Command {
 			return encoder.Finish(app.Verify(ctx, configPath(cmd), filter.Filter, emit))
 		},
 	}
-	command.Flags().Duration("timeout", 2*time.Minute, "操作超时（0 表示不限制）")
 	AddFilterFlags(command)
 	return command
 }

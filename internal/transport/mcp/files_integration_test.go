@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/storage/fs"
@@ -18,6 +21,16 @@ type testHotStore struct{ *fs.HotFiles }
 
 func (s testHotStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
 	return s.HotFiles.Open(ctx, source, name)
+}
+
+type countingFileReader struct {
+	*query.Router
+	fileCalls atomic.Int64
+}
+
+func (r *countingFileReader) Files(ctx context.Context, req query.FilesRequest) (query.FilesResult, error) {
+	r.fileCalls.Add(1)
+	return r.Router.Files(ctx, req)
 }
 
 func TestFileToolsWithRealOnlineLogs(t *testing.T) {
@@ -36,7 +49,8 @@ func TestFileToolsWithRealOnlineLogs(t *testing.T) {
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
 		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
 	})
-	session := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: 1100}))
+	reader := &countingFileReader{Router: router}
+	session := connect(t, New(reader, Options{OnlineOnly: true, MaxResultBytes: 1100}))
 	args := map[string]any{"source": "api", "scope": "local", "filename_contains": "file-"}
 	seen := make(map[string]bool)
 	for page := 0; ; page++ {
@@ -45,6 +59,9 @@ func TestFileToolsWithRealOnlineLogs(t *testing.T) {
 		}
 		var result listFilesResult
 		wire := paginationFields(t, call(t, session, "list_files", args, &result).StructuredContent)
+		if count := reader.fileCalls.Load(); count != int64(page+1) {
+			t.Fatalf("page %d: %d logical file queries", page+1, count)
+		}
 		if value, ok := wire["cursor"]; !ok || (value == nil) != (result.Cursor == nil) {
 			t.Fatalf("unexpected listing cursor: %v", wire)
 		}
@@ -169,12 +186,10 @@ func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
 func TestFitReadResultTailOmitsLineNumbersEvenWhenPresent(t *testing.T) {
 	tool := &tools{opts: Options{MaxResultBytes: defaultMaxResultBytes}}
 	sample := readFileResult{
-		ReadResult: strata.ReadResult{
-			File: strata.FileInfo{Source: "api", Name: "arch.log", Location: strata.LocationArchived, ID: 9},
-			Lines: []strata.TextLine{
-				{Number: 99, Text: "older"},
-				{Number: 100, Text: "newest"},
-			},
+		File: ListedFile{Source: "api", Name: "arch.log", Location: strata.LocationArchived, ArchiveID: 9},
+		Lines: []strata.TextLine{
+			{Number: 99, Text: "older"},
+			{Number: 100, Text: "newest"},
 		},
 	}
 
@@ -200,5 +215,99 @@ func TestFitReadResultTailOmitsLineNumbersEvenWhenPresent(t *testing.T) {
 	}
 	if !strings.Contains(string(rangeJSON), `"line":99`) || !strings.Contains(string(rangeJSON), `"line":100`) {
 		t.Fatalf("expected ranged JSON to include line numbers, got %s", rangeJSON)
+	}
+}
+
+func TestFilesOnlyAcrossChunksAndResponsePages(t *testing.T) {
+	dir := t.TempDir()
+	expected := make(map[string]bool)
+	for i := range 10 {
+		name := fmt.Sprintf("service-%02d-%s.log", i, strings.Repeat("n", 100))
+		expected[name] = true
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("needle\nmiss\nneedle\nmiss\nneedle\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline, ScanChunkBytes: 8, SearchConcurrency: 4}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+	const budget = 1100
+	session := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: budget}))
+	args := map[string]any{"source": "api", "text": "needle", "output_mode": "files_only", "max_matches": 50}
+	for page := 1; ; page++ {
+		if page > 10 {
+			t.Fatal("response cursor did not advance")
+		}
+		var result SearchContentResult
+		call(t, session, "search_content", args, &result)
+		encoded, err := json.Marshal(result)
+		if err != nil || len(encoded) > budget || len(result.Files) == 0 || result.Coverage != coverageComplete {
+			t.Fatalf("page %d: size=%d result=%+v err=%v", page, len(encoded), result, err)
+		}
+		for _, file := range result.Files {
+			if !expected[file.Name] || file.MatchCount != 3 || file.FirstLine != 1 || file.LastLine != 5 || len(file.Matches) != 0 {
+				t.Fatalf("unexpected summary: %+v", file)
+			}
+			delete(expected, file.Name)
+		}
+		if result.Cursor == nil {
+			if len(expected) != 0 || page == 1 {
+				t.Fatalf("expected response pagination with no missing files, page=%d missing=%v", page, expected)
+			}
+			break
+		}
+		args["cursor"] = *result.Cursor
+	}
+}
+
+func BenchmarkMCPOnlineSearch(b *testing.B) {
+	dir := b.TempDir()
+	const files = 96
+	for i := range files {
+		body := strings.Repeat("INFO request processed\n", 100) + "rare marker\n"
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("service-%03d.log", i)), []byte(body), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	b.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline, SearchConcurrency: 4}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+	for _, term := range []string{"rare marker", "INFO"} {
+		b.Run(term, func(b *testing.B) {
+			session := connect(b, New(router, Options{OnlineOnly: true}))
+			var durations []time.Duration
+			var calls, size int64
+			for b.Loop() {
+				start := time.Now()
+				args := map[string]any{"source": "api", "text": term, "output_mode": "files_only", "max_matches": 1000}
+				for {
+					var page SearchContentResult
+					result := call(b, session, "search_content", args, &page)
+					if result.IsError || page.Coverage != coverageComplete {
+						b.Fatal("incomplete search", result)
+					}
+					data, err := json.Marshal(result.StructuredContent)
+					if err != nil {
+						b.Fatal(err)
+					}
+					calls++
+					size += int64(len(data))
+					if page.Cursor == nil {
+						break
+					}
+					args["cursor"] = *page.Cursor
+				}
+				durations = append(durations, time.Since(start))
+			}
+			slices.Sort(durations)
+			p95 := durations[(len(durations)*95+99)/100-1]
+			b.ReportMetric(float64(p95.Nanoseconds()), "p95-ns/op")
+			b.ReportMetric(float64(calls)/float64(b.N), "tool-calls/op")
+			b.ReportMetric(float64(size)/float64(b.N), "response-B/op")
+		})
 	}
 }

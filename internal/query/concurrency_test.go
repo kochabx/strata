@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -201,5 +202,105 @@ func TestLocalReusesCompiledRedactors(t *testing.T) {
 	}
 	if len(local.redactors) > maxCachedRedactors {
 		t.Fatalf("cache grew to %d", len(local.redactors))
+	}
+}
+
+type blockingCacheRead struct {
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (r blockingCacheRead) ReadAt(p []byte, _ int64) (int, error) {
+	close(r.started)
+	<-r.release
+	return len(p), nil
+}
+
+func TestFrameCacheLoadLimitCancellation(t *testing.T) {
+	cache := NewFrameCache(1, time.Minute)
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := cache.ReaderAt("first", blockingCacheRead{started, release}, cacheBlockBytes).ReadAt(make([]byte, 1), 0)
+		done <- err
+	}()
+	defer func() {
+		close(release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+		_, _, _, active := cache.LoadStats()
+		if active != 0 {
+			t.Errorf("in-flight bytes after completion: %d", active)
+		}
+	}()
+	<-started
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	reader := cache.ReaderAtContext(ctx, "second", panicReaderAt{shouldPanic: true}, cacheBlockBytes)
+	if _, err := reader.ReadAt(make([]byte, 1), 0); err != context.DeadlineExceeded {
+		t.Fatalf("queued read error = %v", err)
+	}
+	loads, _, _, active := cache.LoadStats()
+	if loads != 1 || active != cacheBlockBytes {
+		t.Fatalf("loads=%d in-flight bytes=%d", loads, active)
+	}
+}
+
+type cancellableCacheLeader struct{}
+
+func (cancellableCacheLeader) ReadAt([]byte, int64) (int, error) {
+	return 0, fmt.Errorf("expected contextual read")
+}
+
+func (cancellableCacheLeader) ReadAtContext(ctx context.Context, _ []byte, _ int64) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func TestFrameCacheWaiterRetriesCancelledLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := NewFrameCache(cacheBlockBytes, time.Minute)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errorsFromReads := make(chan error, 2)
+		go func() {
+			r := cache.ReaderAtContext(ctx, "shared", cancellableCacheLeader{}, 1)
+			_, err := r.ReadAt(make([]byte, 1), 0)
+			errorsFromReads <- err
+		}()
+		synctest.Wait()
+		go func() {
+			r := cache.ReaderAtContext(t.Context(), "shared", bytes.NewReader([]byte("x")), 1)
+			_, err := r.ReadAt(make([]byte, 1), 0)
+			errorsFromReads <- err
+		}()
+		synctest.Wait()
+		cancel()
+		first, second := <-errorsFromReads, <-errorsFromReads
+		if !((first == nil && second == context.Canceled) || (second == nil && first == context.Canceled)) {
+			t.Fatalf("expected one successful retry: %v, %v", first, second)
+		}
+		loads, waiters, _, active := cache.LoadStats()
+		if loads != 2 || waiters != 1 || active != 0 {
+			t.Fatalf("loads=%d waiters=%d in-flight bytes=%d", loads, waiters, active)
+		}
+	})
+}
+
+func TestFrameCacheShortReadsReleaseBudget(t *testing.T) {
+	cache := NewFrameCache(cacheBlockBytes, time.Minute)
+	reader := cache.ReaderAt("object", bytes.NewReader([]byte("x")), 2)
+	if _, err := reader.ReadAt(make([]byte, 2), 0); err != io.ErrUnexpectedEOF {
+		t.Fatalf("short read error=%v", err)
+	}
+	loads, _, _, active := cache.LoadStats()
+	if loads != 1 || active != 0 {
+		t.Fatalf("loads=%d in-flight=%d", loads, active)
+	}
+	reader = cache.ReaderAt("object", bytes.NewReader([]byte("xy")), 2)
+	data := make([]byte, 2)
+	if _, err := reader.ReadAt(data, 0); err != nil || string(data) != "xy" {
+		t.Fatalf("retry data=%q err=%v", data, err)
 	}
 }

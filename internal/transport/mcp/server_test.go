@@ -15,6 +15,7 @@ import (
 	"github.com/kochabx/strata/internal/query"
 	"github.com/kochabx/strata/internal/strata"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 type fakeReader struct {
@@ -78,7 +79,7 @@ func (f *fakeReader) ListNodes(context.Context) ([]strata.NodeLease, error) {
 	return []strata.NodeLease{{MachineID: "m1", Sources: []string{"api", "secret"}}, {MachineID: "m2", Sources: []string{"secret"}}}, nil
 }
 
-func connect(t *testing.T, server *mcpsdk.Server) *mcpsdk.ClientSession {
+func connect(t testing.TB, server *mcpsdk.Server) *mcpsdk.ClientSession {
 	t.Helper()
 	serverTransport, clientTransport := mcpsdk.NewInMemoryTransports()
 	if _, err := server.Connect(t.Context(), serverTransport, nil); err != nil {
@@ -94,7 +95,7 @@ func connect(t *testing.T, server *mcpsdk.Server) *mcpsdk.ClientSession {
 }
 
 func call(
-	t *testing.T,
+	t testing.TB,
 	session *mcpsdk.ClientSession,
 	name string,
 	args map[string]any,
@@ -543,5 +544,204 @@ func TestReadFileSchemaBoundsMatchMaxReadLines(t *testing.T) {
 		if strings.Contains(prop.Description, "10000") || !strings.Contains(prop.Description, "1000") {
 			t.Fatalf("%s description = %q, want 1000 instead of 10000", field, prop.Description)
 		}
+	}
+}
+
+type captureReader struct {
+	fakeReader
+	filesReq query.FilesRequest
+	readReq  query.ReadRequest
+	readRes  strata.ReadResult
+	searchFn func(query.SearchRequest) query.SearchResult
+}
+
+func (c *captureReader) Files(ctx context.Context, req query.FilesRequest) (query.FilesResult, error) {
+	c.filesReq = req
+	return c.fakeReader.Files(ctx, req)
+}
+
+func (c *captureReader) Read(_ context.Context, req query.ReadRequest) (strata.ReadResult, error) {
+	c.readReq = req
+	if c.readRes.File.Name != "" {
+		return c.readRes, nil
+	}
+	return strata.ReadResult{File: strata.FileInfo{Source: req.Source, Name: req.Name, ID: req.ArchiveID}}, nil
+}
+
+func (c *captureReader) Search(ctx context.Context, req query.SearchRequest) (query.SearchResult, error) {
+	c.search = req
+	if c.searchFn != nil {
+		return c.searchFn(req), nil
+	}
+	return c.fakeReader.Search(ctx, req)
+}
+
+func TestDefaultLimitsAndBudget(t *testing.T) {
+	if defaultMaxResultBytes != 128<<10 {
+		t.Fatalf("defaultMaxResultBytes=%d, want %d", defaultMaxResultBytes, 128<<10)
+	}
+	reader := &captureReader{}
+	session := connect(t, New(reader, Options{}))
+	call(t, session, "list_files", map[string]any{"source": "api"}, nil)
+	if reader.filesReq.Limit != 200 {
+		t.Fatalf("default list_files limit=%d, want 200", reader.filesReq.Limit)
+	}
+	call(t, session, "read_file", map[string]any{"source": "api", "name": "app.log"}, nil)
+	if reader.readReq.Count != 201 { // 200 + 1 lookahead
+		t.Fatalf("default read_file count=%d, want 201", reader.readReq.Count)
+	}
+}
+
+func TestSearchFilesOnlyMode(t *testing.T) {
+	resume1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"local","f":"m1:api:a.log"}`))
+	resume2 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"local","f":"m1:api:b.log"}`))
+	reader := &captureReader{
+		searchFn: func(req query.SearchRequest) query.SearchResult {
+			if req.OnProgress != nil {
+				req.OnProgress(2, 3)
+			}
+			return query.SearchResult{
+				Files: []query.SearchedFile{
+					{
+						FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "a.log"},
+						Summary:  &strata.ScanSummary{Count: 2, FirstLine: 10, LastLine: 25},
+						Resume:   resume1,
+					},
+					{
+						FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "a.log"},
+						Summary:  &strata.ScanSummary{Count: 1, FirstLine: 40, LastLine: 40},
+						Resume:   resume1,
+					},
+					{
+						FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "b.log"},
+						Summary:  &strata.ScanSummary{Count: 1, FirstLine: 5, LastLine: 5},
+						Resume:   resume2,
+					},
+				},
+			}
+		},
+	}
+	session := connect(t, New(reader, Options{MaxResultBytes: 128 << 10}))
+	var result SearchContentResult
+	raw := call(t, session, "search_content", map[string]any{
+		"source": "api", "text": "err", "since": "1h",
+		"output_mode": "files_only", "before_lines": 3, "after_lines": 3,
+	}, &result).StructuredContent
+
+	if !reader.search.SummaryOnly || reader.search.Before != 0 || reader.search.After != 0 || reader.search.MaxBytes != 0 {
+		t.Fatalf("files_only must force before/after/maxBytes=0, got %+v", reader.search)
+	}
+	if len(result.Files) != 2 {
+		t.Fatalf("expected 2 aggregated files, got %+v", result.Files)
+	}
+	if result.Files[0].MatchCount != 3 || result.Files[0].FirstLine != 10 || result.Files[0].LastLine != 40 {
+		t.Fatalf("unexpected aggregated summary for a.log: %+v", result.Files[0])
+	}
+	wire, _ := json.Marshal(raw)
+	if strings.Contains(string(wire), `"matches"`) || strings.Contains(string(wire), `"more_matches"`) {
+		t.Fatalf("files_only output leaked matches/more_matches: %s", wire)
+	}
+}
+
+func TestReadFileReturnsLeanMetadata(t *testing.T) {
+	reader := &captureReader{
+		readRes: strata.ReadResult{
+			File: strata.FileInfo{
+				Location:    strata.LocationArchived,
+				MachineID:   "m1",
+				Source:      "api",
+				Name:        "app.log",
+				ID:          42,
+				Fingerprint: "fp-secret",
+				ObjectKey:   "s3://bucket/internal/key",
+				ObjectSize:  999,
+				Seekable:    true,
+			},
+			Lines: []strata.TextLine{{Number: 1, Text: "hello"}},
+		},
+	}
+	session := connect(t, New(reader, Options{}))
+	var res readFileResult
+	raw := call(t, session, "read_file", map[string]any{"archive_id": 42}, &res).StructuredContent
+	if res.File.ArchiveID != 42 || res.File.Name != "app.log" {
+		t.Fatalf("unexpected lean file: %+v", res.File)
+	}
+	wire, _ := json.Marshal(raw)
+	for _, hidden := range []string{"object_key", "object_size", "fingerprint", "seekable", "storage_class"} {
+		if strings.Contains(string(wire), hidden) {
+			t.Fatalf("read_file leaked internal field %q in %s", hidden, wire)
+		}
+	}
+}
+
+func TestHTTPHandlerUsesSSEAndSendsProgress(t *testing.T) {
+	reader := &captureReader{
+		searchFn: func(req query.SearchRequest) query.SearchResult {
+			if req.OnProgress != nil {
+				for i := 1; i <= 5; i++ {
+					req.OnProgress(i, i)
+				}
+			}
+			return query.SearchResult{
+				Files: []query.SearchedFile{{
+					FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "app.log"},
+					Matches:  []strata.Match{{Line: 1, Text: "hit"}},
+				}},
+			}
+		},
+	}
+	handler := HTTPHandler(New(reader, Options{}))
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":"tok-1","io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"}},"name":"search_content","arguments":{"source":"api","text":"hit","since":"1h"}}}`
+	ctx := strata.WithPrincipal(t.Context(), &strata.Principal{Name: "test"})
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", "tools/call")
+	req.Header.Set("Mcp-Name", "search_content")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body)
+	}
+	if ct := resp.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("Content-Type=%q, want text/event-stream", ct)
+	}
+	out := resp.Body.String()
+	if !strings.Contains(out, `"notifications/progress"`) || !strings.Contains(out, `"tok-1"`) {
+		t.Fatalf("expected progress notification in SSE stream, got:\n%s", out)
+	}
+	if got := strings.Count(out, `"notifications/progress"`); got != 1 {
+		t.Fatalf("expected throttled 1 progress notification within 500ms, got %d:\n%s", got, out)
+	}
+}
+
+func TestToolMetricsUseBoundedLabels(t *testing.T) {
+	metrics := NewMetrics()
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(metrics.Collectors()...)
+	session := connect(t, New(&captureReader{searchFn: func(query.SearchRequest) query.SearchResult { return query.SearchResult{} }}, Options{OnlineOnly: true, Metrics: metrics}))
+	var result SearchContentResult
+	call(t, session, "search_content", map[string]any{"source": "api", "text": "unique-text"}, &result)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]bool{
+		"strata_mcp_tool_duration_seconds": true, "strata_mcp_response_bytes": true, "strata_mcp_page_stops_total": true,
+	}
+	for _, family := range families {
+		delete(expected, family.GetName())
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetValue() != "search_content" && label.GetValue() != "complete" {
+					t.Fatalf("unexpected label %s=%s", label.GetName(), label.GetValue())
+				}
+			}
+		}
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing metrics: %v", expected)
 	}
 }

@@ -211,12 +211,22 @@ func TestFileListWarningFieldsByTransport(t *testing.T) {
 	}
 
 	mcpResponse := doMCP(handler, "Bearer "+shortcutToken, "tools/call", "list_files", `,"name":"list_files","arguments":{}`)
+	var payload []byte
+	for line := range strings.SplitSeq(mcpResponse.Body.String(), "\n") {
+		if after, ok := strings.CutPrefix(line, "data: "); ok {
+			payload = []byte(after)
+			break
+		}
+	}
+	if len(payload) == 0 {
+		payload = mcpResponse.Body.Bytes()
+	}
 	var mcpBody struct {
 		Result struct {
 			StructuredContent map[string]jsontext.Value `json:"structuredContent"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(mcpResponse.Body.Bytes(), &mcpBody); err != nil || mcpResponse.Code != http.StatusOK {
+	if err := json.Unmarshal(payload, &mcpBody); err != nil || mcpResponse.Code != http.StatusOK {
 		t.Fatalf("MCP status=%d body=%s err=%v", mcpResponse.Code, mcpResponse.Body, err)
 	}
 	content := mcpBody.Result.StructuredContent

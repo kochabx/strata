@@ -129,6 +129,22 @@ func TestConfigValidationRejectsInvalidDatabasePoolSettings(t *testing.T) {
 	if err := validateConfigTags(t, cfg); err == nil {
 		t.Fatal("Validate.Struct accepted negative database maxConns")
 	}
+
+	cfg = validConfig()
+	cfg.Database.MaxConns = 4
+	cfg.Database.MinConns = 5
+	if err := cfg.Validate(t.Context()); err == nil {
+		t.Fatal("Validate accepted minConns > maxConns")
+	}
+
+	cfg = validConfig()
+	cfg.Cluster.Enabled = true
+	cfg.Cluster.Token = "0123456789abcdef0123456789abcdef"
+	cfg.Cluster.Agent.HeartbeatInterval = 0
+	cfg.Cluster.Agent.LeaseTTL = 0
+	if err := cfg.Validate(t.Context()); err == nil {
+		t.Fatal("Validate accepted zero heartbeatInterval and leaseTTL")
+	}
 }
 
 func TestConfigValidationValidatesRestoreInRunScope(t *testing.T) {

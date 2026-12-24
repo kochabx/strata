@@ -48,6 +48,9 @@ func (m *Admin) IsManaged(ctx context.Context, key string) (bool, error) {
 		Key:    aws.String(key),
 	})
 	if err != nil {
+		if isNotFoundError(err) {
+			return false, nil
+		}
 		return false, fmt.Errorf("get tags %q: %w", key, err)
 	}
 	for _, tag := range tags.TagSet {

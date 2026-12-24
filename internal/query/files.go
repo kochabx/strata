@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
-	"slices"
 
 	"github.com/kochabx/strata/internal/strata"
 )
@@ -15,17 +14,31 @@ const MaxFilesPageLimit = 1000
 
 // FilesRequest lists local and archived files.
 type FilesRequest struct {
-	Scope  strata.Scope
-	Filter strata.Filter
-	Limit  int
-	Cursor string
+	PrefixCursors bool // allow the transport to trim this page without another query
+	Scope         strata.Scope
+	Filter        strata.Filter
+	Limit         int
+	Cursor        string
 }
 
 // FilesResult is one page of files; Warnings name nodes that did not answer.
 type FilesResult struct {
-	Files      []strata.FileInfo    `json:"files"`
-	NextCursor string               `json:"next_cursor,omitzero"`
-	Warnings   []strata.NodeWarning `json:"warnings,omitzero"`
+	Files        []strata.FileInfo    `json:"files"`
+	NextCursor   string               `json:"next_cursor,omitzero"`
+	Warnings     []strata.NodeWarning `json:"warnings,omitzero"`
+	prefix       []cursor
+	encodePrefix func(cursor) string
+}
+
+// CursorAfter returns the cursor after a nonempty prefix of the listed files.
+func (r FilesResult) CursorAfter(count int) string {
+	if count == len(r.Files) {
+		return r.NextCursor
+	}
+	if count <= 0 || count > len(r.prefix) {
+		return ""
+	}
+	return r.encodePrefix(r.prefix[count-1])
 }
 
 // Files lists live files first, then archives, with one resumable cursor.
@@ -71,30 +84,38 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 		c.Phase = r.startPhase(req.Scope, req.Filter)
 	}
 	result := FilesResult{Files: []strata.FileInfo{}}
+	if req.PrefixCursors {
+		result.encodePrefix = encodePage
+	}
 	if c.Phase == strata.LocationLocal {
 		if r.deps.Nodes == nil {
-			return result, fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
+			return result, errLocalUnavailable
 		}
-		nodeLimit := 0
-		if !req.Scope.Includes(strata.LocationArchived) || !r.ArchivesEnabled() {
-			nodeLimit = limit + 1
-		}
-		listing, err := r.localFiles(ctx, req.Filter, req.Scope, c.After, c.Snapshot, nodeLimit)
-		if err != nil {
-			return result, err
-		}
-		result.Warnings = listing.Warnings
-		for batch := range slices.Chunk(listing.Files[skipLocal(listing.Files, c):], max(limit*2, 64)) {
+		ctx = r.withNodeSnapshot(ctx)
+		for {
+			listing, more, err := r.localCandidates(ctx, req.Filter, req.Scope, c, &result.Warnings)
+			if err != nil {
+				return result, err
+			}
+			batch := listing.Files
 			copies := r.archivedCopies(ctx, req.Scope, req.Filter, batch, &result.Warnings)
 			for _, f := range batch {
+				if copies[archiveIdentity(f)] {
+					c.After, c.Snapshot = localKey(f), listing.SnapshotOf(f)
+					continue
+				}
 				if len(result.Files) == limit {
 					result.NextCursor = encodePage(cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot})
 					return result, nil
 				}
 				c.After, c.Snapshot = localKey(f), listing.SnapshotOf(f)
-				if !copies[archiveIdentity(f)] {
-					result.Files = append(result.Files, f)
+				result.Files = append(result.Files, f)
+				if req.PrefixCursors {
+					result.prefix = append(result.prefix, cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot})
 				}
+			}
+			if !more {
+				break
 			}
 		}
 		if !req.Scope.Includes(strata.LocationArchived) {
@@ -116,6 +137,9 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 	}
 	for _, f := range page.Files {
 		result.Files = append(result.Files, FileInfoOf(f))
+		if req.PrefixCursors {
+			result.prefix = append(result.prefix, cursor{Phase: strata.LocationArchived, Archive: strata.EncodeCursor(f)})
+		}
 	}
 	if page.NextCursor != "" {
 		result.NextCursor = encodePage(cursor{Phase: strata.LocationArchived, Archive: page.NextCursor})

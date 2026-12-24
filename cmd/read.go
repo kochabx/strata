@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 
 	"github.com/kochabx/strata/internal/app"
@@ -15,12 +16,9 @@ func addRemoteFlags(cmd *cobra.Command) {
 
 func withReadRuntime(cmd *cobra.Command, fn func(*app.ReadRuntime) error) error {
 	server, _ := cmd.Flags().GetString(flagServer)
-	runtime, cleanup, err := app.NewReadRuntime(cmd.Context(), configPath(cmd), server, os.Getenv("STRATA_TOKEN"))
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	return fn(runtime)
+	return withRuntime(cmd, func(ctx context.Context, path string) (*app.ReadRuntime, func(), error) {
+		return app.NewReadRuntime(ctx, path, server, os.Getenv("STRATA_TOKEN"))
+	}, fn)
 }
 
 func remoteMode(cmd *cobra.Command) bool {

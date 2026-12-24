@@ -105,8 +105,6 @@ func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page str
 		}
 	}
 	limit := page.EffectiveLimit()
-	w.add("TRUE") // placeholder-free anchor? No, pass limit as next arg directly:
-	w.clauses = w.clauses[:len(w.clauses)-1]
 	limitArg := len(w.args) + 1
 	sql := fmt.Sprintf("SELECT %s FROM archives WHERE %s ORDER BY meta_birth_time DESC, id DESC LIMIT $%d",
 		archiveColumns, w.sql(), limitArg)

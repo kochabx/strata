@@ -356,3 +356,30 @@ func TestPlainTailPreservesTerminatedBlankLine(t *testing.T) {
 		t.Fatalf("tail = %+v, error = %v", lines, err)
 	}
 }
+
+func TestScanSummaryPreservesRedactedMatchSemantics(t *testing.T) {
+	r, err := NewRedactor(nil, []RedactRule{{Name: "mask", Pattern: "hunter2", Replacement: "masked", Searchable: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, matcher := range []Matcher{{Text: "hunter2"}, {Text: "masked"}, {Regex: "hunter2"}, {Regex: "masked"}} {
+		query, err := matcher.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := ScanOptions{Query: query, Redactor: r, MaxMatches: 4}
+		log := "miss\npassword=hunter2\nmiss\npassword=hunter2\n"
+		content, err := Scan(t.Context(), strings.NewReader(log), Position{}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.SummaryOnly = true
+		summary, err := Scan(t.Context(), strings.NewReader(log), Position{}, opts)
+		if err != nil || summary.Summary == nil || summary.Summary.Count != len(content.Hits) || len(summary.Hits) != 0 {
+			t.Fatalf("matcher=%+v content=%+v summary=%+v err=%v", matcher, content, summary, err)
+		}
+		if n := len(content.Hits); n > 0 && (summary.Summary.FirstLine != content.Hits[0].Line || summary.Summary.LastLine != content.Hits[n-1].Line) {
+			t.Fatalf("matcher=%+v summary=%+v content=%+v", matcher, summary.Summary, content.Hits)
+		}
+	}
+}

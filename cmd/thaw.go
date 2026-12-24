@@ -17,7 +17,6 @@ func newThawCommand(run thawRunner) *cobra.Command {
 	var days, workers int
 	var tier, mode string
 	var status bool
-	var timeout time.Duration
 	command := &cobra.Command{
 		Use:   "thaw",
 		Short: "申请冷存储解冻或查询解冻状态",
@@ -43,6 +42,14 @@ func newThawCommand(run thawRunner) *cobra.Command {
 			if err := request.Validate(); err != nil {
 				return err
 			}
+			timeout := 2 * time.Minute
+			if cmd.Flags().Lookup("timeout") != nil {
+				var err error
+				timeout, err = cmd.Flags().GetDuration("timeout")
+				if err != nil {
+					return err
+				}
+			}
 			ctx, cancel, err := storageContext(cmd.Context(), timeout)
 			if err != nil {
 				return err
@@ -58,6 +65,5 @@ func newThawCommand(run thawRunner) *cobra.Command {
 	command.Flags().StringVar(&tier, "tier", "Standard", "检索速度：Standard / Bulk / Expedited")
 	command.Flags().StringVar(&mode, "mode", "", "选择范围：latest / merge；默认使用 restore.mode")
 	command.Flags().BoolVar(&status, "status", false, "只查询状态，不申请解冻")
-	command.Flags().DurationVar(&timeout, "timeout", 2*time.Minute, "本次请求超时，不等待解冻完成（0 表示不限）")
 	return command
 }

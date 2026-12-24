@@ -79,3 +79,28 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	}
 	return c.r.Read(p)
 }
+
+// ReadAtContext uses cancellable random reads when the source supports them.
+func ReadAtContext(ctx context.Context, r io.ReaderAt, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if source, ok := r.(interface {
+		ReadAtContext(context.Context, []byte, int64) (int, error)
+	}); ok {
+		return source.ReadAtContext(ctx, p, off)
+	}
+	return r.ReadAt(p, off)
+}
+
+// ReadAtWithOwner stops the read when either its request or the reader's owner ends.
+func ReadAtWithOwner(ctx, owner context.Context, p []byte, off int64, read func(context.Context, []byte, int64) (int, error)) (int, error) {
+	if err := owner.Err(); err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(owner, cancel)
+	defer stop()
+	return read(ctx, p, off)
+}

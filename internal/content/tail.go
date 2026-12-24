@@ -125,7 +125,7 @@ search:
 }
 
 func (r *Reader) tailSequential(ctx context.Context, n int) ([]Line, error) {
-	rc, err := r.OpenAt(0)
+	rc, err := r.openAt(ctx, 0)
 	if err != nil {
 		return nil, err
 	}

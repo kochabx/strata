@@ -132,9 +132,13 @@ func (s *Service) uploadReservedFile(
 	if err != nil {
 		if errors.Is(err, strata.ErrFileChanged) {
 			if remover, ok := s.storage.(ObjectRemover); ok {
-				delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(ctx), strata.ArchiveLeaseReleaseTimeout)
-				_ = remover.Delete(delCtx, reservation.Object.Key)
+				joined, stopJoin := s.cleanupContext(ctx)
+				delCtx, cancelDel := context.WithTimeout(joined, strata.ArchiveLeaseReleaseTimeout)
+				if delErr := remover.Delete(delCtx, reservation.Object.Key); delErr != nil {
+					log.Warn("Delete orphan archive object failed", "key", reservation.Object.Key, "error", delErr)
+				}
 				cancelDel()
+				stopJoin()
 			}
 		}
 		return false, err

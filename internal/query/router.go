@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/kochabx/strata/internal/content"
@@ -36,9 +37,10 @@ type Deps struct {
 // Router answers hot and cold reads behind one model: local files on live
 // agents, and committed archives in object storage.
 type Router struct {
-	cfg   Config
-	deps  Deps
-	cache *FrameCache
+	cfg                        Config
+	deps                       Deps
+	cache                      *FrameCache
+	scannedFiles, scannedBytes atomic.Int64
 }
 
 func NewRouter(cfg Config, deps Deps) *Router {
@@ -56,6 +58,18 @@ func NewRouter(cfg Config, deps Deps) *Router {
 
 // Cache exposes the frame cache (nil when disabled).
 func (r *Router) Cache() *FrameCache { return r.cache }
+
+// ScanStats reports files and bytes read by content searches in this process.
+func (r *Router) ScanStats() (files, bytes int64) {
+	return r.scannedFiles.Load(), r.scannedBytes.Load()
+}
+
+func (r *Router) ArchiveRangeReads() int64 {
+	if source, ok := r.deps.Objects.(interface{ RangeReads() int64 }); ok {
+		return source.RangeReads()
+	}
+	return 0
+}
 
 // RedactRules returns the effective rules (for display and agent delivery).
 func (r *Router) RedactRules() []strata.RedactRule { return r.cfg.Redactor.Rules() }
@@ -80,6 +94,14 @@ func (r *Router) startPhase(scope strata.Scope, filter strata.Filter) strata.Loc
 	return strata.LocationArchived
 }
 
+// withNodeSnapshot reuses one discovery view when the adapter supports it.
+func (r *Router) withNodeSnapshot(ctx context.Context) context.Context {
+	if nodes, ok := r.deps.Nodes.(SnapshotContext); ok {
+		return nodes.WithNodeSnapshot(ctx)
+	}
+	return ctx
+}
+
 // localFiles lists live files sorted by (machine, source, name).
 func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope strata.Scope, after, snapshot string, limit int) (strata.NodeFileListing, error) {
 	req := strata.LocalFilesRequest{TrackSnapshot: true, Snapshot: snapshot, Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
@@ -94,6 +116,26 @@ func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope str
 	}
 	slices.SortFunc(listing.Files, compareNodeFiles)
 	return listing, nil
+}
+
+const localCandidateBatch = 64
+
+// localCandidates reads a bounded batch, leaving one lookahead entry to
+// distinguish a full final batch from one that needs another listing.
+func (r *Router) localCandidates(ctx context.Context, filter strata.Filter, scope strata.Scope, c cursor, warnings *[]strata.NodeWarning) (strata.NodeFileListing, bool, error) {
+	listing, err := r.localFiles(ctx, filter, scope, c.After, c.Snapshot, localCandidateBatch+1)
+	if err != nil {
+		return listing, false, err
+	}
+	for _, warning := range listing.Warnings {
+		if !slices.Contains(*warnings, warning) {
+			*warnings = append(*warnings, warning)
+		}
+	}
+	listing.Files = listing.Files[skipLocal(listing.Files, c):]
+	more := len(listing.Files) > localCandidateBatch
+	listing.Files = listing.Files[:min(len(listing.Files), localCandidateBatch)]
+	return listing, more, nil
 }
 
 // skipLocal returns the index of the first local file after the cursor.
@@ -155,6 +197,7 @@ func (r *Router) OnlineEnabled() bool { return r.cfg.Mode != strata.ModeArchive 
 
 var errArchivesDisabled = fmt.Errorf("%w: archives require mode: archive or hybrid", strata.ErrInvalidInput)
 var errOnlineDisabled = fmt.Errorf("%w: local files require mode: online or hybrid", strata.ErrInvalidInput)
+var errLocalUnavailable = fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
 
 func (r *Router) scope(scope strata.Scope) (strata.Scope, error) {
 	switch r.cfg.Mode {

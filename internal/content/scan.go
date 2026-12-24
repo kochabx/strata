@@ -39,14 +39,16 @@ type Position = strata.ScanPosition
 
 // ScanOptions bound one scan slice.
 type ScanOptions struct {
-	Query      *Query
-	Source     string
-	Redactor   *Redactor
-	Before     int // context lines before a match (0–5)
-	After      int // context lines after a match (0–5)
-	MaxMatches int // stop and report More after this many matches
-	MaxBytes   int64
-	Deadline   time.Time
+	SummaryOnly     bool
+	SkipThroughLine int64
+	Query           *Query
+	Source          string
+	Redactor        *Redactor
+	Before          int // context lines before a match (0–5)
+	After           int // context lines after a match (0–5)
+	MaxMatches      int // stop and report More after this many matches
+	MaxBytes        int64
+	Deadline        time.Time
 }
 
 // Hit is a matching line with optional context.
@@ -60,6 +62,9 @@ const MaxExcerptBytes = 1024
 
 // ScanFrom seeds context preceding the cursor before scanning new matches.
 func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions) (ScanResult, error) {
+	if opts.SummaryOnly {
+		opts.Before, opts.After = 0, 0
+	}
 	if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
 		return ScanResult{}, context.DeadlineExceeded
 	}
@@ -78,7 +83,7 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 			return ScanResult{}, err
 		}
 	}
-	src, err := r.OpenAt(start.Offset)
+	src, err := r.openAt(ctx, start.Offset)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -89,7 +94,7 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 // scanStreamWithContext reads the lead-in and the scan slice from one
 // sequential download, retaining only the requested preceding lines.
 func (r *Reader) scanStreamWithContext(ctx context.Context, start Position, opts ScanOptions, count int) (ScanResult, error) {
-	src, err := r.OpenAt(0)
+	src, err := r.openAt(ctx, 0)
 	if err != nil {
 		return ScanResult{}, err
 	}
@@ -159,7 +164,13 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		}
 		return excerpt(redactor.apply(source, redactor.apply(source, decode(raw), false, &outView), true, &outView), 0)
 	}
-	result := ScanResult{Hits: []Hit{}}
+	result := ScanResult{}
+	if opts.SummaryOnly {
+		result.Summary = &strata.ScanSummary{}
+	} else {
+		result.Hits = []Hit{}
+	}
+	count := 0
 	var view foldView
 	var resume *Position
 	pos := start
@@ -185,14 +196,27 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		pos.Line++
 		result.Scanned += consumed
 
-		if resume == nil {
+		if resume == nil && number > opts.SkipThroughLine {
 			if q.admits(raw, redactor, source, &view) {
-				match, out := redactor.views(source, decode(raw), q.literal != nil, &outView)
+				var match, out string
+				if opts.SummaryOnly && q.literal != nil {
+					match = redactor.apply(source, decode(raw), false, &outView)
+				} else {
+					match, out = redactor.views(source, decode(raw), q.literal != nil, &outView)
+				}
 				if matched := q.match(match); matched >= 0 {
-					if len(result.Hits) == opts.MaxMatches {
+					if count == opts.MaxMatches {
 						result.More = true
 						resume = new(lineStart)
+					} else if result.Summary != nil {
+						count++
+						result.Summary.Count = count
+						if count == 1 {
+							result.Summary.FirstLine = number
+						}
+						result.Summary.LastLine = number
 					} else {
+						count++
 						result.Hits = append(result.Hits, Hit{
 							Line: number, Text: excerpt(out, min(matched, len(out))),
 							Truncated: truncated || len(out) > MaxExcerptBytes,

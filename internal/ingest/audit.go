@@ -16,6 +16,11 @@ import (
 type Option func(*Service)
 
 // WithDiskUsage injects the reader used to recheck disk pressure before reclaim.
+const (
+	auditOperationTimeout = 10 * time.Second
+	jobHeartbeatInterval  = 30 * time.Second
+)
+
 func WithDiskUsage(reader strata.DiskUsageReader) Option {
 	return func(s *Service) { s.diskUsage = reader }
 }
@@ -59,7 +64,7 @@ func (s *Service) persistJob(ctx context.Context, id string) error {
 	if isTerminal(snapshot.Status) {
 		defer s.persisted.Delete(id)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, auditOperationTimeout)
 	defer cancel()
 	return s.audit.SaveJob(ctx, strata.JobRecord{
 		ID:        id,
@@ -87,7 +92,7 @@ func quietScheduledRun(snapshot jobSnapshot) bool {
 func (s *Service) persistFinalJob(ctx context.Context, id string) {
 	ctx, stop := pipeline.JoinContexts(context.WithoutCancel(ctx), s.finalCtx)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, auditOperationTimeout)
 	defer cancel()
 	if err := s.persistJob(ctx, id); err != nil {
 		log.Error("Persist archive job failed", "error", err, "task_id", id)
@@ -113,7 +118,7 @@ func (s *Service) reclaimArchived(ctx context.Context, taskID string, file *stra
 		ObjectKey:   file.ObjectKey,
 		Phase:       strata.ReclaimPhaseArchived,
 	}
-	auditCtx, stopAudit := context.WithTimeout(ctx, 10*time.Second)
+	auditCtx, stopAudit := context.WithTimeout(ctx, auditOperationTimeout)
 	err := s.audit.CreateReclaim(auditCtx, record)
 	stopAudit()
 	if err != nil {
@@ -135,7 +140,7 @@ func (s *Service) finishReclaim(ctx context.Context, record *strata.ReclaimRecor
 	}
 	joined, stopJoin := s.cleanupContext(ctx)
 	defer stopJoin()
-	ctx, cancel := context.WithTimeout(joined, 10*time.Second)
+	ctx, cancel := context.WithTimeout(joined, auditOperationTimeout)
 	defer cancel()
 	return s.audit.FinishReclaim(ctx, record)
 }
@@ -146,6 +151,13 @@ func (s *Service) RetryReclaim(ctx context.Context, id string) (*strata.ReclaimR
 	if s.audit == nil {
 		return nil, fmt.Errorf("reclaim audit is unavailable")
 	}
+	finish, accepted := s.tasks.Start()
+	if !accepted {
+		return nil, context.Canceled
+	}
+	defer finish()
+	ctx, cancelTask := s.tasks.Context(ctx)
+	defer cancelTask()
 	record, err := s.audit.ClaimReclaim(ctx, id, s.machineID)
 	if err != nil {
 		return nil, err
@@ -164,6 +176,9 @@ func (s *Service) RetryReclaim(ctx context.Context, id string) (*strata.ReclaimR
 	result := s.retryReclaim(workCtx, record)
 	cancel(nil)
 	<-done
+	if leaseCause := context.Cause(workCtx); leaseCause != nil && !errors.Is(leaseCause, context.Canceled) {
+		return record, errors.Join(leaseCause, result.Err)
+	}
 	err = s.finishReclaim(ctx, record, result)
 	return record, errors.Join(err, result.Err)
 }
@@ -253,14 +268,14 @@ func (s *Service) heartbeat(ctx context.Context, id string) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(jobHeartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				operation, stop := context.WithTimeout(ctx, 10*time.Second)
+				operation, stop := context.WithTimeout(ctx, auditOperationTimeout)
 				if err := s.persistJob(operation, id); err != nil {
 					log.Error("Archive heartbeat failed", "error", err, "task_id", id)
 					s.observations.auditFailure()
@@ -301,7 +316,7 @@ func (s *Service) auditExcluded(
 	}
 	joined, stopJoin := s.cleanupContext(ctx)
 	defer stopJoin()
-	auditCtx, cancel := context.WithTimeout(joined, 10*time.Second)
+	auditCtx, cancel := context.WithTimeout(joined, auditOperationTimeout)
 	defer cancel()
 	err := s.audit.CreateReclaim(auditCtx, record)
 	if err == nil {

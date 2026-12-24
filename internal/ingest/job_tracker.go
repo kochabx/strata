@@ -56,6 +56,8 @@ func (t *trackedJob) snapshot() jobSnapshot {
 		captured = t.snapshotAt.Add(time.Microsecond)
 	}
 	t.snapshotAt = captured
+	progress := t.progress
+	progress.Reclaim = cloneReclaim(t.progress.Reclaim)
 	return jobSnapshot{
 		ID:         t.id,
 		CapturedAt: captured,
@@ -63,7 +65,7 @@ func (t *trackedJob) snapshot() jobSnapshot {
 		CreatedAt:  t.createdAt,
 		StartedAt:  cloneTime(t.startedAt),
 		FinishedAt: cloneTime(t.finishedAt),
-		Progress:   t.progress,
+		Progress:   progress,
 		Error:      t.err,
 	}
 }
@@ -197,22 +199,37 @@ func (tracker *jobTracker) Create(progress archiveProgress) (*trackedJob, error)
 }
 
 func (tracker *jobTracker) get(taskID string) (*trackedJob, bool) {
-	value, exists := tracker.tasks[taskID]
-	return value, exists
+	task, exists := tracker.tasks[taskID]
+	// Terminal timestamps are written under the registry write lock.
+	if exists && task.finishedAt != nil && !tracker.now().Before(task.finishedAt.Add(tracker.retention)) {
+		return nil, false
+	}
+	return task, exists
 }
 
 func (tracker *jobTracker) Snapshot(taskID string) (jobSnapshot, error) {
-	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
+	tracker.mu.RLock()
+	defer tracker.mu.RUnlock()
 	if tracker.closed {
 		return jobSnapshot{}, errJobTrackerClosed
 	}
-	tracker.prune()
 	task, exists := tracker.get(taskID)
 	if !exists {
 		return jobSnapshot{}, fmt.Errorf("%w: %s", errJobNotFound, taskID)
 	}
 	return task.snapshot(), nil
+}
+
+func (tracker *jobTracker) deletedCount(taskID string) int64 {
+	tracker.mu.RLock()
+	defer tracker.mu.RUnlock()
+	task, exists := tracker.get(taskID)
+	if !exists {
+		return 0
+	}
+	task.mu.Lock()
+	defer task.mu.Unlock()
+	return task.progress.Deleted
 }
 
 func (tracker *jobTracker) Start(taskID string) error {
@@ -290,8 +307,8 @@ func (tracker *jobTracker) prune() {
 	now := tracker.now()
 	for len(tracker.terminal) > 0 {
 		id := tracker.terminal[0]
-		snapshot := tracker.tasks[id].snapshot()
-		retained := snapshot.FinishedAt != nil && now.Before(snapshot.FinishedAt.Add(tracker.retention))
+		finishedAt := tracker.tasks[id].finishedAt
+		retained := finishedAt != nil && now.Before(finishedAt.Add(tracker.retention))
 		if len(tracker.terminal) <= tracker.capacity && retained {
 			break
 		}

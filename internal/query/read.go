@@ -90,7 +90,7 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 			return result, err
 		}
 	} else if req.Location == strata.LocationLocal {
-		return strata.ReadResult{}, fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
+		return strata.ReadResult{}, errLocalUnavailable
 	}
 	latest := strata.Filter{MachineID: req.MachineID, SourceName: req.Source, Name: req.Name}
 	page, err := r.archives().Query(ctx, latest, strata.PageRequest{Limit: 1})
@@ -104,9 +104,7 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 }
 
 func (r *Router) readLocal(ctx context.Context, req ReadRequest) (strata.ReadResult, error) {
-	if nodes, ok := r.deps.Nodes.(SnapshotContext); ok {
-		ctx = nodes.WithNodeSnapshot(ctx)
-	}
+	ctx = r.withNodeSnapshot(ctx)
 	machine := req.MachineID
 	if machine == "" {
 		nodes, err := r.deps.Nodes.Nodes(ctx)

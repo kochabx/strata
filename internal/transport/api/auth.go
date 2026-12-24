@@ -88,14 +88,8 @@ func (k keyring) requireAuth(realm string) func(http.Handler) http.Handler {
 
 // mcpAuth wraps the MCP handler and bounds request body size.
 func (k keyring) mcpAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal := k.authenticate(r)
-		if principal == nil {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="strata-mcp"`)
-			writeFault(w, r, fault.Unauthorized("unauthorized"))
-			return
-		}
+	return k.requireAuth("strata-mcp")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
-		next.ServeHTTP(w, r.WithContext(strata.WithPrincipal(r.Context(), principal)))
-	})
+		next.ServeHTTP(w, r)
+	}))
 }

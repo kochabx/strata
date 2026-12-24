@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/kochabx/strata/internal/strata"
 )
 
 // Read-ahead limits for seekable frames. The budget starts at one frame and
@@ -71,8 +72,12 @@ type frameStream struct {
 	err       error
 }
 
-func newFrameStream(ra io.ReaderAt, frames []Frame, skip int64) *frameStream {
-	ctx, cancel := context.WithCancel(context.Background())
+func newFrameStream(parent context.Context, ra io.ReaderAt, frames []Frame, skip int64) *frameStream {
+	return newScheduledFrameStream(parent, ra, frames, skip, nil)
+}
+
+func newScheduledFrameStream(parent context.Context, ra io.ReaderAt, frames []Frame, skip int64, submit func(func())) *frameStream {
+	ctx, cancel := context.WithCancel(parent)
 	s := &frameStream{
 		ctx:    ctx,
 		cancel: cancel,
@@ -80,7 +85,7 @@ func newFrameStream(ra io.ReaderAt, frames []Frame, skip int64) *frameStream {
 		skip:   skip,
 	}
 	s.wake = sync.NewCond(&s.mu)
-	go s.produce(ra, frames)
+	go s.produce(ra, frames, submit)
 	return s
 }
 
@@ -100,17 +105,22 @@ func (s *frameStream) admit(frame Frame) bool {
 	return true
 }
 
-func (s *frameStream) produce(ra io.ReaderAt, frames []Frame) {
+func (s *frameStream) produce(ra io.ReaderAt, frames []Frame, submit func(func())) {
 	defer close(s.order)
 	for _, frame := range frames {
 		if !s.admit(frame) {
 			return
 		}
 		result := make(chan frameResult, 1)
-		go func() {
+		decode := func() {
 			data, buffer, err := decodeFrame(s.ctx, ra, frame)
 			result <- frameResult{frame: frame, data: data, buffer: buffer, err: err}
-		}()
+		}
+		if submit == nil {
+			go decode()
+		} else {
+			submit(decode)
+		}
 		s.order <- result // never blocks: at most prefetchFrames are ahead
 	}
 }
@@ -193,7 +203,7 @@ func decodeFrame(ctx context.Context, ra io.ReaderAt, frame Frame) ([]byte, *[]b
 	} else {
 		compressed = make([]byte, frame.CompressedSize)
 	}
-	n, err := ra.ReadAt(compressed, frame.Offset)
+	n, err := strata.ReadAtContext(ctx, ra, compressed, frame.Offset)
 	if n == len(compressed) {
 		err = nil
 	} else if err == nil || errors.Is(err, io.EOF) {

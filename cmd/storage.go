@@ -38,6 +38,16 @@ func newStorageCommand(deps storageDependencies) *cobra.Command {
 		}
 		return run(ctx, admin)
 	}
+	root.AddCommand(newStorageLifecycleCommands(withAdmin)...)
+	root.AddCommand(
+		newStorageUploadsCommand(withAdmin),
+		newStorageReconcileCommand(deps, &timeout),
+		newProbeCommand(),
+	)
+	return root
+}
+
+func newStorageLifecycleCommands(withAdmin func(*cobra.Command, func(context.Context, storageAdmin) error) error) []*cobra.Command {
 	status := &cobra.Command{
 		Use:   "status",
 		Short: "查看桶生命周期及本地配置是否一致",
@@ -89,6 +99,10 @@ func newStorageCommand(deps storageDependencies) *cobra.Command {
 		},
 	}
 	apply.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览规则变更，不写入存储桶")
+	return []*cobra.Command{status, check, apply}
+}
+
+func newStorageUploadsCommand(withAdmin func(*cobra.Command, func(context.Context, storageAdmin) error) error) *cobra.Command {
 	uploads := &cobra.Command{
 		Use:   "uploads",
 		Short: "查看和清理未完成的分片上传",
@@ -161,6 +175,10 @@ func newStorageCommand(deps storageDependencies) *cobra.Command {
 	abort.Flags().DurationVar(&abortAge, "older-than", 0, "批量清理早于指定时长的上传，例如 24h")
 	abort.Flags().BoolVar(&abortDryRun, "dry-run", false, "仅预览待终止的上传")
 	uploads.AddCommand(list, abort)
+	return uploads
+}
+
+func newStorageReconcileCommand(deps storageDependencies, timeout *time.Duration) *cobra.Command {
 	var reconcilePrefix string
 	reconcileOptions := app.DefaultReconcileOptions()
 	reconcile := &cobra.Command{
@@ -168,7 +186,7 @@ func newStorageCommand(deps storageDependencies) *cobra.Command {
 		Short: "核对数据库和远端对象，仅报告差异",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx, cancel, err := storageContext(cmd.Context(), timeout)
+			ctx, cancel, err := storageContext(cmd.Context(), *timeout)
 			if err != nil {
 				return err
 			}
@@ -209,8 +227,7 @@ func newStorageCommand(deps storageDependencies) *cobra.Command {
 		"临时文件总字节数上限，包含归并输入和输出（0 关闭）",
 	)
 	reconcile.Flags().StringVar(&reconcilePrefix, "prefix", "", "仅核对指定对象键前缀")
-	root.AddCommand(status, check, apply, uploads, reconcile, newProbeCommand())
-	return root
+	return reconcile
 }
 
 func storageContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc, error) {

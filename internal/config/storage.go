@@ -1,6 +1,11 @@
 package config
 
-import "time"
+import (
+	"fmt"
+	"time"
+
+	"github.com/kochabx/strata/internal/strata"
+)
 
 // Database configures the PostgreSQL connection pool.
 type Database struct {
@@ -14,6 +19,13 @@ type Database struct {
 	MaxConns           int32         `json:"maxConns" validate:"min=0"`
 	MinConns           int32         `json:"minConns" validate:"min=0"`
 	SlowQueryThreshold time.Duration `json:"slowQueryThreshold" validate:"min=0"`
+}
+
+func (d Database) validate() error {
+	if d.MaxConns > 0 && d.MinConns > d.MaxConns {
+		return fmt.Errorf("%w: database.minConns (%d) must not exceed database.maxConns (%d)", strata.ErrInvalidInput, d.MinConns, d.MaxConns)
+	}
+	return nil
 }
 
 // Storage configures object storage.

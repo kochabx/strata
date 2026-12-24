@@ -1,17 +1,33 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kochabx/kit/log"
 	"github.com/kochabx/strata/internal/input"
 	"github.com/kochabx/strata/internal/strata"
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	toolListSources   = "list_sources"
+	toolListFiles     = "list_files"
+	toolReadFile      = "read_file"
+	toolSearchContent = "search_content"
+
+	outputContent   = "content"
+	outputFilesOnly = "files_only"
+
+	defaultListLimit = 200
+	defaultReadCount = 200
 )
 
 type tools struct {
@@ -22,7 +38,8 @@ type tools struct {
 
 // run applies the deadline and the process-wide concurrency bound.
 func (t *tools) run(ctx context.Context, fn func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+	timeout := cmp.Or(t.opts.ToolTimeout, defaultToolTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	select {
 	case t.slot <- struct{}{}:
@@ -33,6 +50,35 @@ func (t *tools) run(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }
 
+const progressInterval = 500 * time.Millisecond
+
+func progressReporter(ctx context.Context, req *mcpsdk.CallToolRequest) func(scannedFiles, matches int) {
+	if req == nil || req.Session == nil || req.Params == nil {
+		return nil
+	}
+	token := req.Params.GetProgressToken()
+	if token == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	var last time.Time
+	return func(scannedFiles, matches int) {
+		mu.Lock()
+		now := time.Now()
+		if !last.IsZero() && now.Sub(last) < progressInterval {
+			mu.Unlock()
+			return
+		}
+		last = now
+		mu.Unlock()
+		_ = req.Session.NotifyProgress(ctx, &mcpsdk.ProgressNotificationParams{
+			ProgressToken: token,
+			Progress:      float64(scannedFiles),
+			Message:       fmt.Sprintf("scanned %d files, %d matches", scannedFiles, matches),
+		})
+	}
+}
+
 func sanitizeError(err error) error {
 	if err == nil {
 		return nil
@@ -41,7 +87,6 @@ func sanitizeError(err error) error {
 	case errors.Is(err, strata.ErrInvalidInput),
 		errors.Is(err, strata.ErrNotFound),
 		errors.Is(err, strata.ErrForbidden),
-		errors.Is(err, strata.ErrFileSnapshotExpired),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, context.Canceled):
 		return err
@@ -91,12 +136,13 @@ func (a filterArgs) filter(requireSince bool) (strata.Scope, strata.Filter, erro
 }
 
 type searchArgs struct {
-	Text  string `json:"text,omitzero" jsonschema:"Case-sensitive literal substring. Supply either text or regex"`
-	Regex string `json:"regex,omitzero" jsonschema:"Go (RE2) regular expression matched per line. Supply either regex or text"`
 	filterArgs
-	BeforeLines int `json:"before_lines,omitzero" jsonschema:"Context lines before each match, 0 to 5"`
-	AfterLines  int `json:"after_lines,omitzero" jsonschema:"Context lines after each match, 0 to 5"`
-	MaxMatches  int `json:"max_matches,omitzero"`
+	Text        string `json:"text,omitzero" jsonschema:"Case-sensitive literal substring. Supply either text or regex"`
+	Regex       string `json:"regex,omitzero" jsonschema:"Go (RE2) regular expression matched per line. Supply either regex or text"`
+	OutputMode  string `json:"output_mode,omitzero" jsonschema:"content (default) returns matching lines; files_only returns per-file match counts and line ranges without line text"`
+	BeforeLines int    `json:"before_lines,omitzero" jsonschema:"Context lines before each match, 0 to 5"`
+	AfterLines  int    `json:"after_lines,omitzero" jsonschema:"Context lines after each match, 0 to 5"`
+	MaxMatches  int    `json:"max_matches,omitzero"`
 }
 
 // toolCursor wraps the router cursor, which carries the frozen window and
@@ -109,6 +155,13 @@ type toolCursor struct {
 func (c toolCursor) encode() string {
 	data, _ := json.Marshal(c)
 	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func pageCursor(position, coverage string) *string {
+	if position == "" {
+		return nil
+	}
+	return new((toolCursor{Position: position, Partial: coverage == coveragePartial}).encode())
 }
 
 func decodeToolCursor(value string) (toolCursor, error) {

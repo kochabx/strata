@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"context"
+
 	"github.com/kochabx/strata/internal/app"
 	"github.com/spf13/cobra"
 )
@@ -19,7 +21,7 @@ var rootCmd = &cobra.Command{
 	SilenceUsage:  true,
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		if cmd.Name() == "help" || cmd.Name() == "version" || cmd.Name() == "check" ||
+		if cmd.Name() == "help" || cmd.Name() == "version" || (cmd.Parent() == cmd.Root() && cmd.Name() == "check") ||
 			(!cmd.Flags().Changed(flagConfig) && cmd.Flags().Lookup(flagServer) != nil && remoteMode(cmd)) {
 			return initializeDefaultLogging(cmd)
 		}
@@ -62,8 +64,8 @@ func configPath(cmd *cobra.Command) string {
 	return path
 }
 
-func withMigrateRuntime(cmd *cobra.Command, fn func(*app.MigrateRuntime) error) error {
-	runtime, cleanup, err := app.NewMigrateRuntime(cmd.Context(), configPath(cmd))
+func withRuntime[T any](cmd *cobra.Command, open func(context.Context, string) (T, func(), error), fn func(T) error) error {
+	runtime, cleanup, err := open(cmd.Context(), configPath(cmd))
 	if err != nil {
 		return err
 	}
@@ -71,26 +73,16 @@ func withMigrateRuntime(cmd *cobra.Command, fn func(*app.MigrateRuntime) error) 
 		defer cleanup()
 	}
 	return fn(runtime)
+}
+
+func withMigrateRuntime(cmd *cobra.Command, fn func(*app.MigrateRuntime) error) error {
+	return withRuntime(cmd, app.NewMigrateRuntime, fn)
 }
 
 func withPushRuntime(cmd *cobra.Command, fn func(*app.PushRuntime) error) error {
-	runtime, cleanup, err := app.NewPushRuntime(cmd.Context(), configPath(cmd))
-	if err != nil {
-		return err
-	}
-	if cleanup != nil {
-		defer cleanup()
-	}
-	return fn(runtime)
+	return withRuntime(cmd, app.NewPushRuntime, fn)
 }
 
 func withPullRuntime(cmd *cobra.Command, fn func(*app.PullRuntime) error) error {
-	runtime, cleanup, err := app.NewPullRuntime(cmd.Context(), configPath(cmd))
-	if err != nil {
-		return err
-	}
-	if cleanup != nil {
-		defer cleanup()
-	}
-	return fn(runtime)
+	return withRuntime(cmd, app.NewPullRuntime, fn)
 }

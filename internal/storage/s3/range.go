@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -29,6 +30,7 @@ type RangeReader struct {
 	key    string
 	size   int64
 
+	reads      *atomic.Int64
 	tailMu     sync.Mutex
 	tailLoaded bool
 	tailOff    int64
@@ -37,12 +39,30 @@ type RangeReader struct {
 
 // RangeReader opens key for random access. size is the stored object size.
 func (s *Store) RangeReader(ctx context.Context, key string, size int64) *RangeReader {
-	return &RangeReader{ctx: ctx, client: s.client, bucket: s.bucket, key: key, size: size}
+	return &RangeReader{ctx: ctx, client: s.client, bucket: s.bucket, key: key, size: size, reads: &s.rangeReads}
+}
+
+func (s *Store) RangeReads() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.rangeReads.Load()
 }
 
 func (r *RangeReader) Size() int64 { return r.size }
 
 func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
+	return r.readAt(r.ctx, p, off)
+}
+
+func (r *RangeReader) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	return strata.ReadAtWithOwner(ctx, r.ctx, p, off, r.readAt)
+}
+
+func (r *RangeReader) readAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if off < 0 {
 		return 0, errors.New("negative offset")
 	}
@@ -54,7 +74,11 @@ func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	wantEnd := min(off+int64(len(p)), r.size)
 	if tailStart := max(int64(0), r.size-tailCacheBytes); off >= tailStart {
-		if data, base, ok := r.loadTail(tailStart); ok && off >= base {
+		data, base, err := r.loadTail(ctx, tailStart)
+		if err != nil {
+			return 0, err
+		}
+		if off >= base && wantEnd-base <= int64(len(data)) {
 			n := copy(p, data[off-base:wantEnd-base])
 			if off+int64(n) >= r.size && n < len(p) {
 				return n, io.EOF
@@ -62,29 +86,38 @@ func (r *RangeReader) ReadAt(p []byte, off int64) (int, error) {
 			return n, nil
 		}
 	}
-	return r.fetchRange(p, off, wantEnd)
+	return r.fetchRange(ctx, p, off, wantEnd)
 }
 
-func (r *RangeReader) loadTail(tailStart int64) ([]byte, int64, bool) {
+func (r *RangeReader) loadTail(ctx context.Context, tailStart int64) ([]byte, int64, error) {
 	r.tailMu.Lock()
 	defer r.tailMu.Unlock()
 	if r.tailLoaded {
-		return r.tail, r.tailOff, r.tail != nil
+		return r.tail, r.tailOff, nil
 	}
 	buf := make([]byte, r.size-tailStart)
-	n, err := r.fetchRange(buf, tailStart, r.size)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, 0, false
+	n, err := r.fetchRange(ctx, buf, tailStart, r.size)
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(n) < r.size-tailStart {
+		return nil, 0, io.ErrUnexpectedEOF
 	}
 	r.tailLoaded = true
 	r.tailOff = tailStart
 	r.tail = buf[:n]
-	return r.tail, r.tailOff, true
+	return r.tail, r.tailOff, nil
 }
 
-func (r *RangeReader) fetchRange(p []byte, off, wantEnd int64) (int, error) {
+func (r *RangeReader) fetchRange(ctx context.Context, p []byte, off, wantEnd int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.reads != nil {
+		r.reads.Add(1)
+	}
 	end := wantEnd - 1
-	out, err := r.client.GetObject(r.ctx, &awss3.GetObjectInput{
+	out, err := r.client.GetObject(ctx, &awss3.GetObjectInput{
 		Bucket: aws.String(r.bucket),
 		Key:    aws.String(r.key),
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),

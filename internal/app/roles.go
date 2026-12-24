@@ -51,6 +51,7 @@ func provideClusterAgent(
 	}
 	cfgRPC := cluster.ServerConfig{
 		Address: cfg.Agent.Address, Token: cfg.Token,
+		TLS: clusterTLSConfig(cfg.TLS),
 		MachineID: string(id), Sources: names, Version: Version,
 		Debug: logger.Enabled(context.Background(), slog.LevelDebug), Logger: logger,
 	}
@@ -181,7 +182,6 @@ func httpConfig(server config.Server, ready func(context.Context) error, gauges 
 		Gauges:         gauges,
 		Address:        server.HTTP.Address,
 		QueryTimeout:   server.HTTP.QueryTimeout,
-		Debug:          log.Default().Slog().Enabled(context.Background(), slog.LevelDebug),
 		OpenAPIEnabled: server.OpenAPI.Enabled,
 		Auth: api.AuthConfig{
 			Enabled:        server.Auth.Enabled,
@@ -194,11 +194,14 @@ func httpConfig(server config.Server, ready func(context.Context) error, gauges 
 // withQuery adds the read path: MCP over HTTP, cache and fan-out metrics.
 func withQuery(
 	cfg api.Config,
+	mcpCfg config.MCP,
 	router *query.Router,
 	client *cluster.Client,
 ) api.Config {
 	if len(cfg.Auth.MCPCredentials) > 0 {
-		cfg.MCPHandler = mcp.HTTPHandler(newMCPServer(router, nil))
+		metrics := mcp.NewMetrics()
+		cfg.Collectors = append(cfg.Collectors, metrics.Collectors()...)
+		cfg.MCPHandler = mcp.HTTPHandler(newMCPServer(router, nil, mcpCfg, cfg.QueryTimeout, metrics))
 	}
 	base := cfg.Gauges
 	cfg.Gauges = func() map[string]float64 {
@@ -219,11 +222,24 @@ func schemaReady(db *pg.Client) func(context.Context) error {
 
 // provideRunHTTPConfig: `strata run` checks the schema and local sources.
 func provideRunHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeMetrics, router *query.Router, service *ingest.Service) api.Config {
-	out := withQuery(httpConfig(cfg.Server, roleReady(db, cfg.Sources), metrics.Snapshot), router, nil)
+	out := withQuery(httpConfig(cfg.Server, roleReady(db, cfg.Sources), metrics.Snapshot), cfg.Query.MCP, router, nil)
 	if service != nil {
 		out.Observations = service
+		addDiskCounters(&out, service)
 	}
 	return out
+}
+
+func addDiskCounters(out *api.Config, service *ingest.Service) {
+	base := out.Counters
+	out.Counters = func() map[string]float64 {
+		values := map[string]float64{}
+		if base != nil {
+			maps.Copy(values, base())
+		}
+		values["strata_ingest_disk_checks_total"] = float64(service.DiskChecks())
+		return values
+	}
 }
 
 func roleReady(db *pg.Client, sources []config.Source) func(context.Context) error {
@@ -241,6 +257,7 @@ func provideAgentHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeM
 	out := httpConfig(config.Server{HTTP: cfg.Server.HTTP}, roleReady(db, cfg.Sources), metrics.Snapshot)
 	if service != nil {
 		out.Observations = service
+		addDiskCounters(&out, service)
 	}
 	return out
 }
@@ -255,7 +272,7 @@ func (*serverQuery) Start(context.Context) error  { return nil }
 func (q *serverQuery) Stop(context.Context) error { q.cleanup(); return nil }
 
 func provideServerHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeMetrics, q *serverQuery) api.Config {
-	return withQuery(httpConfig(cfg.Server, roleReady(db, nil), metrics.Snapshot), q.router, q.client)
+	return withQuery(httpConfig(cfg.Server, roleReady(db, nil), metrics.Snapshot), cfg.Query.MCP, q.router, q.client)
 }
 
 // component registers one lifecycle value in the container.

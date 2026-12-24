@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// AgentDNSTargetPrefix selects DNS expansion of a configured agent endpoint.
+const AgentDNSTargetPrefix = "dns:///"
+
 // FileCursorSeparator delimits components of the existing online file cursor.
 const FileCursorSeparator = "\x00"
 
@@ -95,12 +98,27 @@ type ScanPosition struct {
 
 // ScanResult is one bounded scan slice of one file. Next is set when the scan
 // stopped early (match limit or budget); scanning from Next has no gaps.
+type ScanSummary struct {
+	Count     int
+	FirstLine int64
+	LastLine  int64
+}
+
 type ScanResult struct {
+	Summary *ScanSummary  `json:"summary,omitzero"`
 	Hits    []Match       `json:"hits"`
 	More    bool          `json:"more,omitzero"`
 	Next    *ScanPosition `json:"next,omitzero"`
 	Scanned int64         `json:"scanned_bytes"`
 }
+
+// Names of the built-in query redaction rules.
+const (
+	RedactBearer     = "bearer"
+	RedactKVSecret   = "kv_secret"
+	RedactAWSKey     = "aws_key"
+	RedactPrivateKey = "private_key"
+)
 
 // RedactRule is a serializable redaction rule; servers send them to agents.
 type RedactRule struct {
@@ -135,17 +153,19 @@ type FileInfo struct {
 
 // LocalScanRequest asks an agent to scan one of its local files.
 type LocalScanRequest struct {
-	Source     string       `json:"source"`
-	Name       string       `json:"name"`
-	Text       string       `json:"text,omitzero"`
-	Regex      string       `json:"regex,omitzero"`
-	Before     int          `json:"before_lines,omitzero"`
-	After      int          `json:"after_lines,omitzero"`
-	MaxMatches int          `json:"max_matches,omitzero"`
-	MaxBytes   int64        `json:"max_bytes,omitzero"`
-	TimeoutMS  int64        `json:"timeout_ms,omitzero"` // scan slice deadline
-	Start      ScanPosition `json:"start"`
-	Redact     []RedactRule `json:"redact,omitzero"`
+	SummaryOnly     bool         `json:"summary_only,omitzero"`
+	SkipThroughLine int64        `json:"skip_through_line,omitzero"`
+	Source          string       `json:"source"`
+	Name            string       `json:"name"`
+	Text            string       `json:"text,omitzero"`
+	Regex           string       `json:"regex,omitzero"`
+	Before          int          `json:"before_lines,omitzero"`
+	After           int          `json:"after_lines,omitzero"`
+	MaxMatches      int          `json:"max_matches,omitzero"`
+	MaxBytes        int64        `json:"max_bytes,omitzero"`
+	TimeoutMS       int64        `json:"timeout_ms,omitzero"` // scan slice deadline
+	Start           ScanPosition `json:"start"`
+	Redact          []RedactRule `json:"redact,omitzero"`
 }
 
 // LocalReadRequest asks an agent for a line range or the tail of a local file.

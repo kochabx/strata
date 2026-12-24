@@ -10,17 +10,17 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-func (s *Service) markCanceled(id string, err error) {
+func (s *Service) finishInterruptedTask(id string, err error) {
 	if errors.Is(err, context.Canceled) {
-		s.transitionTask(id, "cancel", func() error { return s.taskTracker.Cancel(id) })
+		s.cancelTask(id)
 	} else {
-		s.transitionTask(id, "fail", func() error { return s.taskTracker.Fail(id, err) })
+		s.failTask(id, err)
 	}
 }
 
 func (s *Service) runArchive(ctx context.Context, id string, command *Command) (result strata.Summary, resultErr error) {
 	if err := ctx.Err(); err != nil {
-		s.markCanceled(id, err)
+		s.finishInterruptedTask(id, err)
 		return strata.Summary{ID: id}, err
 	}
 	result.ID = id
@@ -32,12 +32,12 @@ func (s *Service) runArchive(ctx context.Context, id string, command *Command) (
 		disk, err := s.recheckDiskPressure(command)
 		result.Disk = disk
 		if canceled := ctx.Err(); canceled != nil {
-			s.markCanceled(id, canceled)
+			s.finishInterruptedTask(id, canceled)
 			resultErr = canceled
 			return result, resultErr
 		}
 		if err != nil {
-			s.transitionTask(id, "fail", func() error { return s.taskTracker.Fail(id, err) })
+			s.failTask(id, err)
 			resultErr = err
 			return result, resultErr
 		}
@@ -46,7 +46,7 @@ func (s *Service) runArchive(ctx context.Context, id string, command *Command) (
 				resultErr = err
 				return result, resultErr
 			}
-			s.transitionTask(id, "complete", func() error { return s.taskTracker.Complete(id) })
+			s.completeTask(id)
 			log.Info("Disk pressure recovered before execution; skipping archive",
 				"task_id", id,
 				"source", command.SourceName,
@@ -59,7 +59,7 @@ func (s *Service) runArchive(ctx context.Context, id string, command *Command) (
 	defer stopStream()
 	stream, err := s.planner.Discover(streamCtx, command)
 	if err != nil {
-		s.transitionTask(id, "fail", func() error { return s.taskTracker.Fail(id, err) })
+		s.failTask(id, err)
 		resultErr = err
 		return result, resultErr
 	}
@@ -75,6 +75,7 @@ func (s *Service) recheckDiskPressure(command *Command) (*strata.DiskReclaimResu
 	if s.diskUsage == nil {
 		return nil, errors.New("recheck disk pressure: disk usage reader is not configured")
 	}
+	s.observations.diskChecks.Add(1)
 	usage, err := s.diskUsage(source.Path)
 	if err != nil {
 		return nil, fmt.Errorf("recheck disk pressure for %q: %w", command.SourceName, err)

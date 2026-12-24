@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kochabx/strata/internal/pipeline"
@@ -29,8 +30,9 @@ type Service struct {
 	persisted   sync.Map // job IDs already written to the audit store
 	tasks       *pipeline.TaskGroup
 
-	serial       chan struct{}
-	activeMu     sync.Mutex
+	serial              chan struct{}
+	diskPressureWaiting atomic.Int32
+	activeMu            sync.Mutex
 	activeMode   strata.ArchiveMode
 	activeCancel context.CancelFunc
 	finalCtx     context.Context
@@ -105,6 +107,7 @@ func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error
 	ctx, cancel := s.tasks.Context(ctx)
 	defer cancel()
 	if req.Mode == strata.ArchiveModeDiskPressure {
+		s.diskPressureWaiting.Add(1)
 		s.activeMu.Lock()
 		if s.activeCancel != nil && s.activeMode == strata.ArchiveModeScheduled {
 			s.activeCancel()
@@ -113,9 +116,18 @@ func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error
 	}
 	select {
 	case s.serial <- struct{}{}:
+		if req.Mode == strata.ArchiveModeDiskPressure {
+			s.diskPressureWaiting.Add(-1)
+		}
 		defer func() { <-s.serial }()
 	case <-ctx.Done():
+		if req.Mode == strata.ArchiveModeDiskPressure {
+			s.diskPressureWaiting.Add(-1)
+		}
 		return nil, ctx.Err()
+	}
+	if req.Mode == strata.ArchiveModeScheduled && s.diskPressureWaiting.Load() > 0 {
+		return nil, context.Canceled
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -143,11 +155,11 @@ func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error
 	defer s.persistFinalJob(runCtx, id)
 	if err := s.persistJob(runCtx, id); err != nil {
 		s.observations.auditFailure()
-		s.markCanceled(id, err)
+		s.finishInterruptedTask(id, err)
 		return nil, fmt.Errorf("admit archive job: %w", err)
 	}
 	if err := runCtx.Err(); err != nil {
-		s.markCanceled(id, err)
+		s.finishInterruptedTask(id, err)
 		return nil, fmt.Errorf("admit archive job: %w", err)
 	}
 	stopHeartbeat := s.heartbeat(runCtx, id)

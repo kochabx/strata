@@ -220,6 +220,15 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		index.mu.Lock()
 		version = ""
 		var reader *hotDiskIndex
+		if valid && disk != nil {
+			var borrowErr error
+			reader, borrowErr = disk.borrow()
+			if borrowErr != nil {
+				_ = disk.file.Close()
+				valid = false
+				disk = nil
+			}
+		}
 		if valid {
 			if files != nil || disk != nil {
 				version = rand.Text()
@@ -232,13 +241,13 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			index.files = files
 			index.expires = h.now().Add(hotIndexTTL)
 			if disk != nil {
-				var borrowErr error
-				reader, borrowErr = disk.borrow()
-				if borrowErr == nil {
-					index.retainDisk()
-				} else {
-					version = ""
+				index.retainDisk()
+			} else {
+				if index.diskTimer != nil {
+					index.diskTimer.Stop()
+					index.diskTimer = nil
 				}
+				index.diskUntil = time.Time{}
 			}
 		} else if disk != nil {
 			_ = disk.file.Close()

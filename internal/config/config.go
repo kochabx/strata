@@ -64,11 +64,11 @@ func (c *Config) ValidateFor(ctx context.Context, scope Scope) error {
 	case ScopeMode:
 		return validator.Var(ctx, c.Mode, "strata_mode")
 	case ScopeDatabase:
-		return errorsJoin(validator.Struct(ctx, c.Log), validator.Struct(ctx, c.Database))
+		return errorsJoin(validator.Struct(ctx, c.Log), validator.Struct(ctx, c.Database), c.Database.validate())
 	case ScopeStorage:
 		return errorsJoin(validator.Struct(ctx, c.Log), validator.Struct(ctx, c.Storage))
 	case ScopeDatabaseStorage:
-		return errorsJoin(validator.Struct(ctx, c.Log), validator.Struct(ctx, c.Database), validator.Struct(ctx, c.Storage))
+		return errorsJoin(validator.Struct(ctx, c.Log), validator.Struct(ctx, c.Database), c.Database.validate(), validator.Struct(ctx, c.Storage))
 	case ScopePreview:
 		if err := validator.Struct(ctx, c.Log); err != nil {
 			return err
@@ -78,6 +78,7 @@ func (c *Config) ValidateFor(ctx context.Context, scope Scope) error {
 		if err := errorsJoin(
 			validator.Struct(ctx, c.Log),
 			validator.Struct(ctx, c.Database),
+			c.Database.validate(),
 			validator.Struct(ctx, c.Storage),
 			validator.Struct(ctx, c.Archive),
 			c.Archive.validate(),
@@ -89,6 +90,7 @@ func (c *Config) ValidateFor(ctx context.Context, scope Scope) error {
 		return errorsJoin(
 			validator.Struct(ctx, c.Log),
 			validator.Struct(ctx, c.Database),
+			c.Database.validate(),
 			validator.Struct(ctx, c.Storage),
 			validator.Struct(ctx, c.Restore),
 		)
@@ -96,6 +98,7 @@ func (c *Config) ValidateFor(ctx context.Context, scope Scope) error {
 		return errorsJoin(
 			validator.Struct(ctx, c.Log),
 			validator.Struct(ctx, c.Database),
+			c.Database.validate(),
 			validator.Struct(ctx, c.Storage),
 			validator.Var(ctx, c.Restore.Mode, "oneof=latest merge"),
 		)
@@ -198,6 +201,9 @@ func validateRole(ctx context.Context, validator *validate.Validator, mode strat
 	}
 	if mode.HasArchive() {
 		if err := validator.Struct(ctx, database); err != nil {
+			return err
+		}
+		if err := database.validate(); err != nil {
 			return err
 		}
 		if err := validator.Struct(ctx, storage); err != nil {

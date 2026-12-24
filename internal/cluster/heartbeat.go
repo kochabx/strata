@@ -129,6 +129,7 @@ func (h *Heartbeat) loop(ctx context.Context, done chan struct{}) {
 func (h *Heartbeat) Stop(ctx context.Context) error {
 	h.mu.Lock()
 	cancel, done := h.cancel, h.done
+	h.cancel, h.done = nil, nil
 	h.mu.Unlock()
 	if cancel == nil {
 		return nil

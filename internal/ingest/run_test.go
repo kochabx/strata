@@ -247,6 +247,9 @@ func TestDiskArchiveRecheckFailureDoesNotBlockNextTask(t *testing.T) {
 	if _, err := s.Run(t.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "default", DiskLowWatermark: 70}); !errors.Is(err, failure) {
 		t.Fatalf("recheck error=%v", err)
 	}
+	if n := s.DiskChecks(); n != 1 {
+		t.Fatalf("disk checks after error=%d", n)
+	}
 	store.release <- struct{}{}
 	ref, err := s.Run(t.Context(), command("next.log"))
 	if err != nil {
@@ -420,5 +423,26 @@ func TestDiskArchiveRechecksAfterWaitingAndSkipsRecoveredPressure(t *testing.T) 
 	result := receiveRun(t, disk)
 	if result.err != nil || result.summary.Disk == nil || !result.summary.Disk.Skipped {
 		t.Fatalf("disk Run = %+v, %v", result.summary, result.err)
+	}
+}
+
+func TestScheduledRunYieldsToWaitingDiskPressure(t *testing.T) {
+	s, store, command := runTestService(t)
+	s.diskUsage = func(string) (*strata.DiskUsage, error) {
+		return &strata.DiskUsage{UsedPercent: 65, Available: 200}, nil
+	}
+	first := launchRun(s, t.Context(), command("active.log"))
+	expectWorkerStart(t, store, "active.log")
+
+	s.diskPressureWaiting.Store(1)
+	defer s.diskPressureWaiting.Store(0)
+	scheduled := launchRun(s, t.Context(), &Command{Mode: strata.ArchiveModeScheduled})
+	time.Sleep(15 * time.Millisecond)
+	store.release <- struct{}{}
+	if result := receiveRun(t, first); result.err != nil {
+		t.Fatal(result.err)
+	}
+	if result := receiveRun(t, scheduled); !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("scheduled Run = %+v, want context.Canceled when disk pressure is waiting", result)
 	}
 }

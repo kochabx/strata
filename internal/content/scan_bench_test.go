@@ -65,3 +65,34 @@ func BenchmarkScanModes(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkDenseScanSummary(b *testing.B) {
+	log := bytes.Repeat([]byte("ERROR "+string(bytes.Repeat([]byte("x"), 1024))+"\n"), 1000)
+	match, err := (Matcher{Text: "ERROR"}).Compile()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		summary bool
+	}{{"content", false}, {"summary", true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			opts := ScanOptions{Query: match, MaxMatches: 1000, SummaryOnly: tc.summary}
+			b.SetBytes(int64(len(log)))
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := Scan(b.Context(), bytes.NewReader(log), Position{}, opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if tc.summary {
+					if result.Summary == nil || result.Summary.Count != 1000 || len(result.Hits) != 0 {
+						b.Fatal("invalid summary")
+					}
+				} else if len(result.Hits) != 1000 {
+					b.Fatal("invalid content result")
+				}
+			}
+		})
+	}
+}

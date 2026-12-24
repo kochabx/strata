@@ -33,13 +33,14 @@ export ARCHIVE_TIMEOUT=2h
 | 配置路径 | 职责与主要默认值 |
 |---|---|
 | `cluster.server.discovery.endpoints` | 在线集群的 Server 和独立查询进程必须配置该列表。接受 `host:port` 或 `dns:///host:port` 列表。DNS 查询展开为多个 Agent 地址，刷新间隔由 `cluster.server.discovery.ttl` 配置，默认 10 秒 |
-| `server.http` / `server.openapi` | HTTP 地址 `:8080`，查询期限默认 `60s`，OpenAPI UI 默认开启，路径 `/openapi/`；Gin 调试模式跟随 `--debug`，不再单独配置。监听只提供 HTTP，TLS 由前置的网关或反向代理终止 |
+| `server.http` / `server.openapi` | HTTP 地址 `:8080`，查询期限默认 `60s`，OpenAPI UI 默认开启，路径 `/openapi/`。监听只提供 HTTP，TLS 由前置的网关或反向代理终止 |
 | `server.auth` | 唯一的命名令牌入口。`tokens[]` 为 `{name, value, allowedSources, scopes}`，令牌至少 32 字符，`scopes` 取 `api`、`mcp`（为空仅允许 API）。`enabled: true` 时 `/v1/*` 需要 scope 含 `api` 的令牌；令牌显式包含 `mcp` 时挂载 `/mcp` 并要求令牌 |
-| `query` | 在线检索与读取：`cache.maxBytes`（纯内存 LRU 帧缓存，默认 256 MiB，0 关闭）、`cache.ttl`（默认 `10m`）、`scanChunkBytes`（每文件每次请求扫描上限，默认 256 MiB）、`scanChunkTimeout`（默认 `30s`）、`searchConcurrency`（一页搜索内同时扫描的文件数，0–10，0 或未设置为 4；结果仍按文件顺序返回）、`redact` |
+| `query` | 在线检索与读取：`cache.maxBytes`（纯内存 LRU 帧缓存，默认 256 MiB，0 关闭）、`cache.ttl`（默认 `10m`）、`scanChunkBytes`（单个扫描块的字节上限，默认 256 MiB）、`scanChunkTimeout`（默认 `30s`）、`searchConcurrency`（一页搜索内同时扫描的文件数，0–10，0 或未设置为 4；结果仍按文件顺序返回）、`redact` |
+| `query.mcp.maxResultBytes` | MCP 结构化结果预算，默认 128 KiB。显式设置时至少 4 KiB，设为 0 使用默认值 |
 | `query.redact` | 默认关闭；启用时至少配置一条内置或自定义规则。仅处理查询显示结果，规则与示例见下文 |
 | `cluster.agent` | Agent 的 RPC 监听地址（默认 `:9090`）、广播地址和混合模式租约。心跳默认 10s，租约默认 30s，租约至少为心跳间隔的两倍 |
 | `cluster.server` | 查询进程的拨号期限（默认 1s）、单节点超时（默认 5s）与在线发现 |
-| `cluster.token` | 启用集群时，客户端和 Agent 共用至少 32 字符的令牌。内部 gRPC 在受信网络内运行，传输加密由 Service Mesh 或 WireGuard 提供 |
+| `cluster.token` / `cluster.tls` | 启用集群时，客户端和 Agent 共用至少 32 字符的令牌；可选配置 `cluster.tls`（`enabled`、`certFile`、`keyFile`、`caFile`、`serverName`）启用内部 gRPC TLS/mTLS，未启用时传输加密由 Service Mesh 或 WireGuard 提供 |
 | `query.readBytesPerSecond` | 本地在线热读限速，适用于 Agent 和直接读取本地文件的命令，0 表示不限速 |
 | `storage.s3.bucket` | 归档模式和混合模式必填，在线模式跳过校验 |
 | `database` | PostgreSQL 连接（`pgxpool`）；密码必填；支持 `maxConns`、`minConns`、`slowQueryThreshold` 连接池与慢查询阈值配置 |
@@ -193,6 +194,7 @@ store:
 
 用 `display.group: backups` 设置固定分组，或用 `display.match: '^([^/]+)/([^/]+)/'` 配合 `display.group: '${1}_${2}'` 将 `nginx/prod/access.log` 映射到 `nginx_prod`。上传筛选由来源的 `match.include` 和 `match.exclude` 控制。
 
+```yaml
 # 固定分组
 display:
   group: backups

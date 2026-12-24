@@ -4,10 +4,13 @@ import (
 	"container/list"
 	"context"
 	"errors"
-	"github.com/cespare/xxhash/v2"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/cespare/xxhash/v2"
+	"github.com/kochabx/strata/internal/strata"
 )
 
 // cacheBlockBytes is the cache granularity. One block usually holds several
@@ -17,19 +20,22 @@ const cacheBlockBytes = 1 << 20
 // FrameCache is a bounded in-memory LRU of object byte ranges with a TTL. It
 // keeps the server stateless: nothing is written to disk.
 type FrameCache struct {
-	ttl    time.Duration
-	now    func() time.Time
-	shards []frameCacheShard
+	blockBytes                    int64
+	ttl                           time.Duration
+	now                           func() time.Time
+	shards                        []frameCacheShard
+	loadSlots                     chan struct{}
+	loads, waiters, inflightBytes atomic.Int64
 }
 
 type frameCacheShard struct {
-	maxBytes     int64
-	mu           sync.Mutex
-	used         int64
-	order        *list.List
-	entries      map[blockKey]*list.Element
-	loading      map[blockKey]*inflight
-	hits, misses int64
+	maxBytes                int64
+	mu                      sync.Mutex
+	used                    int64
+	order                   *list.List
+	entries                 map[blockKey]*list.Element
+	loading                 map[blockKey]*inflight
+	hits, misses, evictions int64
 }
 
 type blockKey struct {
@@ -45,11 +51,16 @@ type cacheBlock struct {
 
 // NewFrameCache returns nil (no caching) when maxBytes or ttl is not positive.
 func NewFrameCache(maxBytes int64, ttl time.Duration) *FrameCache {
+	return newFrameCache(maxBytes, ttl, cacheBlockBytes)
+}
+
+func newFrameCache(maxBytes int64, ttl time.Duration, blockBytes int64) *FrameCache {
 	if maxBytes <= 0 || ttl <= 0 {
 		return nil
 	}
-	count := min(max(maxBytes/(4*cacheBlockBytes), 1), 16)
-	c := &FrameCache{ttl: ttl, now: time.Now, shards: make([]frameCacheShard, count)}
+	count := min(max(maxBytes/(4*blockBytes), 1), 16)
+	slots := min(max(maxBytes/blockBytes, 1), 16)
+	c := &FrameCache{blockBytes: blockBytes, ttl: ttl, now: time.Now, shards: make([]frameCacheShard, count), loadSlots: make(chan struct{}, slots)}
 	for i := range c.shards {
 		c.shards[i] = frameCacheShard{maxBytes: maxBytes / count, order: list.New(), entries: make(map[blockKey]*list.Element), loading: make(map[blockKey]*inflight)}
 	}
@@ -68,6 +79,20 @@ func (c *FrameCache) Stats() (hits, misses, bytes int64) {
 		shard.mu.Unlock()
 	}
 	return hits, misses, bytes
+}
+
+// LoadStats reports backing reads, merged waiters, evictions and active bytes.
+func (c *FrameCache) LoadStats() (loads, waiters, evictions, inflightBytes int64) {
+	if c == nil {
+		return 0, 0, 0, 0
+	}
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.mu.Lock()
+		evictions += shard.evictions
+		shard.mu.Unlock()
+	}
+	return c.loads.Load(), c.waiters.Load(), evictions, c.inflightBytes.Load()
 }
 
 func (c *frameCacheShard) load(key blockKey, now time.Time) (data []byte, call *inflight, leader bool) {
@@ -107,6 +132,7 @@ func (c *frameCacheShard) finish(key blockKey, call *inflight, data []byte, err 
 }
 
 func (c *frameCacheShard) remove(element *list.Element) {
+	c.evictions++
 	block := c.order.Remove(element).(*cacheBlock)
 	delete(c.entries, block.key)
 	c.used -= int64(len(block.data))
@@ -140,6 +166,14 @@ type cachedReaderAt struct {
 }
 
 func (r *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	return r.readAt(r.ctx, p, off)
+}
+
+func (r *cachedReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	return strata.ReadAtWithOwner(ctx, r.ctx, p, off, r.readAt)
+}
+
+func (r *cachedReaderAt) readAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("negative offset")
 	}
@@ -149,22 +183,22 @@ func (r *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		if pos >= r.size {
 			return n, io.EOF
 		}
-		block, err := r.block(pos / cacheBlockBytes)
+		block, err := r.block(ctx, pos/r.cache.blockBytes)
 		if err != nil {
 			return n, err
 		}
-		n += copy(p[n:], block[pos%cacheBlockBytes:])
+		n += copy(p[n:], block[pos%r.cache.blockBytes:])
 	}
 	return n, nil
 }
 
 // block returns one cache block; concurrent misses for the same block (frames
 // decoded in parallel) share a single read.
-func (r *cachedReaderAt) block(index int64) ([]byte, error) {
+func (r *cachedReaderAt) block(ctx context.Context, index int64) ([]byte, error) {
 	for {
-		start := index * cacheBlockBytes
+		start := index * r.cache.blockBytes
 		key := blockKey{r.object, index}
-		if err := r.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		shard := r.cache.shardFor(key)
@@ -173,9 +207,10 @@ func (r *cachedReaderAt) block(index int64) ([]byte, error) {
 			return data, nil
 		}
 		if !leader {
+			r.cache.waiters.Add(1)
 			select {
-			case <-r.ctx.Done():
-				return nil, r.ctx.Err()
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			case <-call.done:
 				if errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded) {
 					continue
@@ -189,8 +224,27 @@ func (r *cachedReaderAt) block(index int64) ([]byte, error) {
 				shard.finish(key, call, nil, errCachePanic, r.cache.now().Add(r.cache.ttl))
 			}
 		}()
-		data = make([]byte, min(cacheBlockBytes, r.size-start))
-		n, err := r.ra.ReadAt(data, start)
+		select {
+		case r.cache.loadSlots <- struct{}{}:
+		case <-ctx.Done():
+			finished = true
+			shard.finish(key, call, nil, ctx.Err(), time.Time{})
+			return nil, ctx.Err()
+		}
+		size := min(r.cache.blockBytes, r.size-start)
+		r.cache.inflightBytes.Add(size)
+		defer func() {
+			r.cache.inflightBytes.Add(-size)
+			<-r.cache.loadSlots
+		}()
+		if err := ctx.Err(); err != nil {
+			finished = true
+			shard.finish(key, call, nil, err, time.Time{})
+			return nil, err
+		}
+		r.cache.loads.Add(1)
+		data = make([]byte, size)
+		n, err := strata.ReadAtContext(ctx, r.ra, data, start)
 		if n < len(data) {
 			if err == nil || errors.Is(err, io.EOF) {
 				err = io.ErrUnexpectedEOF

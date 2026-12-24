@@ -66,7 +66,7 @@ func (s *inventorySorter) flush() error {
 	if err != nil {
 		return err
 	}
-	w := bufio.NewWriter(&inventoryWriter{file: f, budget: s.budget})
+	w := bufio.NewWriterSize(&inventoryWriter{file: f, budget: s.budget}, 64<<10)
 	var lenBuf [4]byte
 	var previous string
 	for _, key := range s.chunk {
@@ -106,7 +106,7 @@ func openSortedKeys(path string) (*sortedKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sortedKeys{file: f, reader: bufio.NewReader(f)}, nil
+	return &sortedKeys{file: f, reader: bufio.NewReaderSize(f, 32<<10)}, nil
 }
 
 func (s *sortedKeys) next() (string, error) {
@@ -172,7 +172,7 @@ func mergeInventory(ctx context.Context, paths []string, target string, budget *
 	if err != nil {
 		return err
 	}
-	w := bufio.NewWriter(&inventoryWriter{file: out, budget: budget})
+	w := bufio.NewWriterSize(&inventoryWriter{file: out, budget: budget}, 64<<10)
 	var lenBuf [4]byte
 	var previous string
 	for h.Len() > 0 {

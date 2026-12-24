@@ -33,11 +33,19 @@ type configSnapshot struct {
 // WithSnapshot reads and decodes the file once for all loaders in one command.
 // Validation remains scoped to each loader.
 func WithSnapshot(ctx context.Context, path string) (context.Context, error) {
+	snapshot, err := newSnapshot(path)
+	if err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, snapshotKey{}, snapshot), nil
+}
+
+func newSnapshot(path string) (*configSnapshot, error) {
 	v, err := readConfig(path)
 	if err != nil {
 		return nil, err
 	}
-	return context.WithValue(ctx, snapshotKey{}, &configSnapshot{path: path, v: v}), nil
+	return &configSnapshot{path: path, v: v}, nil
 }
 
 func readConfig(configPath string) (*viper.Viper, error) {
@@ -65,37 +73,40 @@ func loadConfig(ctx context.Context, configPath string, scope Scope) (*Config, e
 	if snapshot, ok := ctx.Value(snapshotKey{}).(*configSnapshot); ok && snapshot.path == configPath {
 		return snapshot.load(ctx, scope)
 	}
-	v, err := readConfig(configPath)
+	snapshot, err := newSnapshot(configPath)
 	if err != nil {
 		return nil, err
 	}
-	snapshot := &configSnapshot{path: configPath, v: v}
 	return snapshot.load(ctx, scope)
 }
 
-func (s *configSnapshot) load(ctx context.Context, scope Scope) (*Config, error) {
+func (s *configSnapshot) decodedBase() (*Config, error) {
 	s.mu.Lock()
-	base := s.base
-	if base == nil {
-		candidate, err := defaults.New[Config]()
-		if err != nil {
-			s.mu.Unlock()
-			return nil, fmt.Errorf("%w: apply defaults: %w", kitconfig.ErrDecode, err)
-		}
-		if err := s.v.Unmarshal(&candidate, configureMapstructure); err != nil {
-			s.mu.Unlock()
-			return nil, fmt.Errorf("%w: unmarshal: %w", kitconfig.ErrDecode, err)
-		}
-		for i := range candidate.Sources {
-			if err := defaults.Apply(&candidate.Sources[i]); err != nil {
-				s.mu.Unlock()
-				return nil, fmt.Errorf("%w: apply source defaults: %w", kitconfig.ErrDecode, err)
-			}
-		}
-		base = &candidate
-		s.base = base
+	defer s.mu.Unlock()
+	if s.base != nil {
+		return s.base, nil
 	}
-	s.mu.Unlock()
+	candidate, err := defaults.New[Config]()
+	if err != nil {
+		return nil, fmt.Errorf("%w: apply defaults: %w", kitconfig.ErrDecode, err)
+	}
+	if err := s.v.Unmarshal(&candidate, configureMapstructure); err != nil {
+		return nil, fmt.Errorf("%w: unmarshal: %w", kitconfig.ErrDecode, err)
+	}
+	for i := range candidate.Sources {
+		if err := defaults.Apply(&candidate.Sources[i]); err != nil {
+			return nil, fmt.Errorf("%w: apply source defaults: %w", kitconfig.ErrDecode, err)
+		}
+	}
+	s.base = &candidate
+	return s.base, nil
+}
+
+func (s *configSnapshot) load(ctx context.Context, scope Scope) (*Config, error) {
+	base, err := s.decodedBase()
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := base.cloneForValidation()
 	if err := cfg.ValidateFor(ctx, scope); err != nil {

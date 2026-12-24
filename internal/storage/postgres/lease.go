@@ -6,6 +6,7 @@ import (
 	"uuid"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -35,25 +36,25 @@ INSERT INTO archives (
 	$1, $2, $3, $4, $5,
 	$6, $7, $8, $9, $10,
 	$11, $12, $13, $14,
-	'unknown', 'pending', $15, clock_timestamp() + ($16 * interval '1 millisecond'),
+	'` + string(strata.ObjectUnknown) + `', '` + string(strata.ArchivePending) + `', $15, clock_timestamp() + ($16 * interval '1 millisecond'),
 	EXTRACT(EPOCH FROM clock_timestamp())::bigint, EXTRACT(EPOCH FROM clock_timestamp())::bigint
 )
 ON CONFLICT (machine_id, source_name, name, fingerprint) DO UPDATE SET
 	lease_token = EXCLUDED.lease_token,
 	lease_until = EXCLUDED.lease_until,
 	updated_at = EXCLUDED.updated_at,
-	state = CASE WHEN archives.state = 'uploaded' THEN archives.state ELSE 'pending' END,
-	meta_size = CASE WHEN archives.state = 'uploaded' THEN archives.meta_size ELSE EXCLUDED.meta_size END,
-	meta_birth_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_birth_time ELSE EXCLUDED.meta_birth_time END,
-	meta_modify_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_modify_time ELSE EXCLUDED.meta_modify_time END,
-	meta_change_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_change_time ELSE EXCLUDED.meta_change_time END,
-	meta_access_time = CASE WHEN archives.state = 'uploaded' THEN archives.meta_access_time ELSE EXCLUDED.meta_access_time END,
-	display_group = CASE WHEN archives.state = 'uploaded' THEN archives.display_group ELSE EXCLUDED.display_group END,
-	object_key = CASE WHEN archives.state = 'uploaded' THEN archives.object_key ELSE EXCLUDED.object_key END,
-	object_size = CASE WHEN archives.state = 'uploaded' THEN archives.object_size ELSE EXCLUDED.object_size END,
-	object_compressed = CASE WHEN archives.state = 'uploaded' THEN archives.object_compressed ELSE EXCLUDED.object_compressed END,
-	object_seekable = CASE WHEN archives.state = 'uploaded' THEN archives.object_seekable ELSE EXCLUDED.object_seekable END
-WHERE (archives.state <> 'committed' OR ($17 <> '' AND archives.object_key = $17))
+	state = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.state ELSE '` + string(strata.ArchivePending) + `' END,
+	meta_size = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.meta_size ELSE EXCLUDED.meta_size END,
+	meta_birth_time = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.meta_birth_time ELSE EXCLUDED.meta_birth_time END,
+	meta_modify_time = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.meta_modify_time ELSE EXCLUDED.meta_modify_time END,
+	meta_change_time = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.meta_change_time ELSE EXCLUDED.meta_change_time END,
+	meta_access_time = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.meta_access_time ELSE EXCLUDED.meta_access_time END,
+	display_group = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.display_group ELSE EXCLUDED.display_group END,
+	object_key = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_key ELSE EXCLUDED.object_key END,
+	object_size = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_size ELSE EXCLUDED.object_size END,
+	object_compressed = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_compressed ELSE EXCLUDED.object_compressed END,
+	object_seekable = CASE WHEN archives.state = '` + string(strata.ArchiveUploaded) + `' THEN archives.object_seekable ELSE EXCLUDED.object_seekable END
+WHERE (archives.state <> '` + string(strata.ArchiveCommitted) + `' OR ($17 <> '' AND archives.object_key = $17))
   AND (archives.lease_token = '' OR archives.lease_until IS NULL OR archives.lease_until <= clock_timestamp())
 RETURNING ` + reservationColumns
 
@@ -97,12 +98,8 @@ func (d *Repository) Reserve(
 	return nil, strata.ErrArchiveBusy
 }
 
-func (d *Repository) Renew(ctx context.Context, id int64, token string) error {
-	tag, err := d.pool.Exec(ctx,
-		`UPDATE archives SET lease_until = clock_timestamp() + ($1 * interval '1 millisecond')
-		 WHERE id = $2 AND lease_token = $3 AND state <> $4 AND lease_until > clock_timestamp()`,
-		strata.ArchiveLeaseDuration.Milliseconds(), id, token, string(strata.ArchiveCommitted),
-	)
+// checkLeaseUpdate requires a guarded mutation to match the lease holder.
+func checkLeaseUpdate(ctx context.Context, tag pgconn.CommandTag, err error) error {
 	if err != nil {
 		return queryError(ctx, err)
 	}
@@ -110,6 +107,15 @@ func (d *Repository) Renew(ctx context.Context, id int64, token string) error {
 		return strata.ErrArchiveBusy
 	}
 	return nil
+}
+
+func (d *Repository) Renew(ctx context.Context, id int64, token string) error {
+	tag, err := d.pool.Exec(ctx,
+		`UPDATE archives SET lease_until = clock_timestamp() + ($1 * interval '1 millisecond')
+		 WHERE id = $2 AND lease_token = $3 AND state <> $4 AND lease_until > clock_timestamp()`,
+		strata.ArchiveLeaseDuration.Milliseconds(), id, token, string(strata.ArchiveCommitted),
+	)
+	return checkLeaseUpdate(ctx, tag, err)
 }
 
 func (d *Repository) MarkUploaded(ctx context.Context, entry *strata.ArchiveReservation) error {
@@ -124,13 +130,7 @@ func (d *Repository) MarkUploaded(ctx context.Context, entry *strata.ArchiveRese
 		entry.ID, entry.LeaseToken, string(strata.ArchiveCommitted),
 		entry.Object.Key, entry.Object.Compressed,
 	)
-	if err != nil {
-		return queryError(ctx, err)
-	}
-	if tag.RowsAffected() != 1 {
-		return strata.ErrArchiveBusy
-	}
-	return nil
+	return checkLeaseUpdate(ctx, tag, err)
 }
 
 func (d *Repository) Commit(ctx context.Context, id int64, token string) error {
@@ -143,13 +143,7 @@ func (d *Repository) Commit(ctx context.Context, id int64, token string) error {
 		string(strata.ArchiveCommitted), string(strata.ObjectAvailable),
 		id, token, string(strata.ArchiveUploaded),
 	)
-	if err != nil {
-		return queryError(ctx, err)
-	}
-	if tag.RowsAffected() != 1 {
-		return strata.ErrArchiveBusy
-	}
-	return nil
+	return checkLeaseUpdate(ctx, tag, err)
 }
 
 func (d *Repository) Release(ctx context.Context, id int64, token string) error {

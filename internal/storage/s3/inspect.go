@@ -6,12 +6,11 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/kochabx/strata/internal/strata"
 )
 
 func (s *Store) Inspect(ctx context.Context, key string) (strata.ObjectObservation, error) {
-	out, err := s.client.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	out, err := s.client.HeadObject(ctx, headObjectInput(s.bucket, key))
 	observation := strata.ObjectObservation{CheckedAt: time.Now().UTC()}
 	if err != nil {
 		if isNotFoundError(err) {
