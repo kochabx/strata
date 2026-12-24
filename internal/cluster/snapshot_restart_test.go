@@ -3,7 +3,6 @@ package cluster
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,10 +25,14 @@ func (s restartFixtureStore) Open(ctx context.Context, source, name string) (que
 	return s.HotFiles.Open(ctx, source, name)
 }
 
+func (s restartFixtureStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
+	return s.HotFiles.OpenLeased(ctx, source, name, identity)
+}
+
 func TestSnapshotRestartAgentHelper(t *testing.T) {
 	root := os.Getenv("STRATA_TEST_RESTART_AGENT_ROOT")
 	if root == "" {
-		t.Skip("started by TestFileCursorRejectsRestartedAgent")
+		t.Skip("started by TestFileCursorContinuesAfterRestartedAgent")
 	}
 	store := restartFixtureStore{fs.NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: root}}, 0)}
 	srv, err := NewServer(ServerConfig{
@@ -111,7 +114,7 @@ func startRestartFixture(t *testing.T, root, addr, id string) (string, func()) {
 	}
 }
 
-func TestFileCursorRejectsRestartedAgent(t *testing.T) {
+func TestFileCursorContinuesAfterRestartedAgent(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"a.log", "c.log", "e.log"} {
 		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
@@ -144,18 +147,12 @@ func TestFileCursorRejectsRestartedAgent(t *testing.T) {
 	leases[0].InstanceID, leases[0].AdvertiseURL = "second", rebound
 	req.Cursor = first.NextCursor
 	resumed, err := router.Files(t.Context(), req)
-	if !errors.Is(err, strata.ErrFileSnapshotExpired) || !strings.Contains(err.Error(), "restart from the first page without the cursor") ||
-		len(resumed.Files) != 0 || len(resumed.Warnings) != 0 || resumed.NextCursor != "" {
-		t.Fatalf("stale continuation after restart: %+v, %v", resumed, err)
+	if err != nil || len(resumed.Files) != 1 || resumed.Files[0].Name != "e.log" || resumed.NextCursor != "" {
+		t.Fatalf("keyset continuation after restart: %+v, %v", resumed, err)
 	}
 	req.Cursor, req.Limit = "", 10
 	fresh, err := router.Files(t.Context(), req)
 	if err != nil || len(fresh.Files) != 3 || fresh.Files[0].Name != "0.log" || fresh.Files[1].Name != "a.log" || fresh.Files[2].Name != "e.log" {
 		t.Fatalf("fresh listing after restart: %+v, %v", fresh, err)
 	}
-	req.Cursor = first.NextCursor
-	if _, err := router.Files(t.Context(), req); !errors.Is(err, strata.ErrFileSnapshotExpired) {
-		t.Fatalf("replacement snapshot accepted the old cursor: %v", err)
-	}
-
 }

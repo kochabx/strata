@@ -99,7 +99,7 @@ func (d dirStore) Sources() []string {
 	})
 }
 
-func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest, _ func(string, string)) iter.Seq2[strata.FileInfo, error] {
+func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		for name, dir := range d {
 			if req.Source != "" && name != req.Source {
@@ -132,6 +132,10 @@ type osHotFile struct {
 }
 
 func (f osHotFile) Size() int64 { return f.size }
+
+func (f osHotFile) FileIdentity(_ string) (string, error) {
+	return f.Name(), nil
+}
 
 func (d dirStore) Open(_ context.Context, source, name string) (HotFile, error) {
 	file, err := os.Open(filepath.Join(d[source], name))
@@ -594,12 +598,12 @@ func TestSearchResumeAfterSkipsReturnedMatches(t *testing.T) {
 
 type incompleteStore struct{ dirStore }
 
-func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest, _ func(string, string)) iter.Seq2[strata.FileInfo, error] {
+func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		if !yield(strata.FileInfo{}, errors.New("directory not readable")) {
 			return
 		}
-		s.dirStore.List(ctx, req, nil)(yield)
+		s.dirStore.List(ctx, req)(yield)
 	}
 }
 

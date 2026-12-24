@@ -29,7 +29,7 @@ type HotFile interface {
 
 // HotStore reads local source trees inside their sandbox.
 type HotStore interface {
-	List(ctx context.Context, req strata.LocalFilesRequest, snapshot func(source, version string)) iter.Seq2[strata.FileInfo, error]
+	List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error]
 	Open(ctx context.Context, source, name string) (HotFile, error)
 	Sources() []string
 }
@@ -175,20 +175,10 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata
 	files := []strata.FileInfo{}
 	var page localFileHeap
 	var incomplete error
-	var snapshots map[string]string
-	recordSnapshot := func(source, version string) {
-		if snapshots == nil {
-			snapshots = make(map[string]string)
-		}
-		snapshots[source] = version
-	}
-	for file, err := range l.store.List(ctx, req, recordSnapshot) {
+	for file, err := range l.store.List(ctx, req) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return strata.LocalFileListing{}, ctx.Err()
-			}
-			if errors.Is(err, strata.ErrFileSnapshotExpired) {
-				return strata.LocalFileListing{}, err
 			}
 			incomplete = fmt.Errorf("%w: one or more paths could not be listed", strata.ErrIncompleteFileList)
 			continue
@@ -226,7 +216,16 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata
 			}
 		}
 	}
-	return strata.LocalFileListing{Files: files, Snapshots: snapshots}, incomplete
+	return strata.LocalFileListing{Files: files}, incomplete
+}
+
+type leasedOpener interface {
+	OpenLeased(ctx context.Context, source, name, identity string) (HotFile, error)
+}
+
+type leasedFile interface {
+	Retain(identity string)
+	Release(identity string)
 }
 
 // Scan scans one bounded slice of a local file starting at req.Start.
@@ -239,15 +238,32 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 	if err != nil {
 		return strata.ScanResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
 	}
-	file, reader, err := l.openContent(ctx, req.Source, req.Name)
+	file, reader, err := l.openContent(ctx, req.Source, req.Name, req.FileIdentity)
 	if err != nil {
 		return strata.ScanResult{}, err
 	}
 	defer file.Close()
+	var identity string
+	if identified, ok := file.(interface{ FileIdentity(string) (string, error) }); ok {
+		identity, err = identified.FileIdentity(req.FileIdentity)
+		if err != nil {
+			return strata.ScanResult{}, err
+		}
+	}
+	leasable, isLeasable := file.(leasedFile)
+	if req.FileIdentity != "" && identity != req.FileIdentity {
+		if isLeasable {
+			leasable.Release(req.FileIdentity)
+		}
+		return strata.ScanResult{}, strata.ErrOnlineFileChanged
+	}
 	if req.Start.Offset > file.Size() {
+		if isLeasable && req.FileIdentity != "" {
+			leasable.Release(req.FileIdentity)
+		}
 		return strata.ScanResult{}, fmt.Errorf("online file shrank since the search started")
 	}
-	return reader.ScanFrom(ctx, req.Start, content.ScanOptions{
+	scan, err := reader.ScanFrom(ctx, req.Start, content.ScanOptions{
 		Query:           query,
 		SummaryOnly:     req.SummaryOnly,
 		SkipThroughLine: req.SkipThroughLine,
@@ -259,6 +275,15 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 		MaxBytes:        cmp.Or(req.MaxBytes, defaultScanBytes),
 		Deadline:        time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
 	})
+	if err == nil && isLeasable && identity != "" {
+		if scan.More || scan.Next != nil || len(scan.Hits) > 0 || (scan.Summary != nil && scan.Summary.Count > 0) {
+			leasable.Retain(identity)
+		} else if req.FileIdentity != "" {
+			leasable.Release(identity)
+		}
+	}
+	scan.FileIdentity = identity
+	return scan, err
 }
 
 // Read returns a line range or the tail of a local file.
@@ -267,7 +292,7 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 	if err != nil {
 		return strata.ReadResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
 	}
-	file, reader, err := l.openContent(ctx, req.Source, req.Name)
+	file, reader, err := l.openContent(ctx, req.Source, req.Name, "")
 	if err != nil {
 		return strata.ReadResult{}, err
 	}
@@ -289,8 +314,14 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 	}, nil
 }
 
-func (l *Local) openContent(ctx context.Context, source, name string) (HotFile, *content.Reader, error) {
-	file, err := l.store.Open(ctx, source, name)
+func (l *Local) openContent(ctx context.Context, source, name, identity string) (HotFile, *content.Reader, error) {
+	var file HotFile
+	var err error
+	if opener, ok := l.store.(leasedOpener); ok && identity != "" {
+		file, err = opener.OpenLeased(ctx, source, name, identity)
+	} else {
+		file, err = l.store.Open(ctx, source, name)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -350,18 +381,12 @@ func (n *LocalNodes) Files(
 	req strata.LocalFilesRequest,
 ) (strata.NodeFileListing, error) {
 	if n.check(machineID, req.Source) != nil {
-		if req.Snapshot != "" {
-			return strata.NodeFileListing{}, strata.ErrFileSnapshotExpired
-		}
 		return strata.NodeFileListing{}, nil
 	}
 	if n.lease.MachineID < req.AfterMachine {
 		return strata.NodeFileListing{}, nil
 	}
 	if n.lease.MachineID != req.AfterMachine {
-		if req.Snapshot != "" {
-			return strata.NodeFileListing{}, strata.ErrFileSnapshotExpired
-		}
 		req.After = ""
 	}
 	if req.Limit == 0 {
@@ -369,9 +394,6 @@ func (n *LocalNodes) Files(
 	}
 	page, err := n.local.Files(ctx, req)
 	result := strata.NodeFileListing{Files: page.Files}
-	if len(page.Snapshots) > 0 {
-		result.Snapshots = map[string]map[string]string{n.lease.MachineID: page.Snapshots}
-	}
 	if errors.Is(err, strata.ErrIncompleteFileList) {
 		result.Warnings = []strata.NodeWarning{{MachineID: n.lease.MachineID, Error: err.Error(), IncompleteFileList: true}}
 		return result, nil

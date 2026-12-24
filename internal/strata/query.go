@@ -105,11 +105,12 @@ type ScanSummary struct {
 }
 
 type ScanResult struct {
-	Summary *ScanSummary  `json:"summary,omitzero"`
-	Hits    []Match       `json:"hits"`
-	More    bool          `json:"more,omitzero"`
-	Next    *ScanPosition `json:"next,omitzero"`
-	Scanned int64         `json:"scanned_bytes"`
+	FileIdentity string        `json:"-"`
+	Summary      *ScanSummary  `json:"summary,omitzero"`
+	Hits         []Match       `json:"hits"`
+	More         bool          `json:"more,omitzero"`
+	Next         *ScanPosition `json:"next,omitzero"`
+	Scanned      int64         `json:"scanned_bytes"`
 }
 
 // Names of the built-in query redaction rules.
@@ -153,6 +154,7 @@ type FileInfo struct {
 
 // LocalScanRequest asks an agent to scan one of its local files.
 type LocalScanRequest struct {
+	FileIdentity    string       `json:"-"`
 	SummaryOnly     bool         `json:"summary_only,omitzero"`
 	SkipThroughLine int64        `json:"skip_through_line,omitzero"`
 	Source          string       `json:"source"`
@@ -187,8 +189,6 @@ type ReadResult struct {
 // LocalFilesRequest filters an agent's local file listing.
 type LocalFilesRequest struct {
 	IncludeFingerprint bool
-	TrackSnapshot      bool   // use a stable listing even when no page limit was supplied
-	Snapshot           string // expected version of the source named by After
 	AfterMachine       string // server-side lower bound for Agent fan-out
 	After              string // exclusive source and name key on AfterMachine
 	Limit              int
@@ -198,22 +198,15 @@ type LocalFilesRequest struct {
 	Contains           string `json:"contains,omitzero"`
 }
 
-// LocalFileListing is the result from one Agent. Versions are keyed by source.
+// LocalFileListing is the result from one Agent.
 type LocalFileListing struct {
-	Files     []FileInfo
-	Snapshots map[string]string
+	Files []FileInfo
 }
 
-// NodeFileListing combines Agent results. Snapshot versions are scoped to
-// each machine and source, independently of the number of files returned.
+// NodeFileListing combines Agent results.
 type NodeFileListing struct {
-	Files     []FileInfo
-	Snapshots map[string]map[string]string
-	Warnings  []NodeWarning
-}
-
-func (r NodeFileListing) SnapshotOf(f FileInfo) string {
-	return r.Snapshots[f.MachineID][f.Source]
+	Files    []FileInfo
+	Warnings []NodeWarning
 }
 
 // NodeWarning reports a node that did not answer; results from other nodes

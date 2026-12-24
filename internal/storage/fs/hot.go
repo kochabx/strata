@@ -25,6 +25,7 @@ type HotFiles struct {
 	sourceNames  []string
 	limiter      *ByteLimiter
 	indexes      map[string]*hotIndex
+	leases       *hotLeases
 	now          func() time.Time
 	newDiskIndex func() (*hotDiskIndex, error)
 	baseCtx      context.Context
@@ -53,6 +54,7 @@ func NewHotFiles(sources []strata.SourceConfig, readBytesPerSecond int64) *HotFi
 	}
 	slices.Sort(names)
 	h.sourceNames = names
+	h.leases = newHotLeases(func() time.Time { return h.now() })
 	return h
 }
 
@@ -71,6 +73,7 @@ func (h *HotFiles) Close() error {
 			errs = append(errs, idx.close())
 		}
 	}
+	errs = append(errs, h.leases.close())
 	return errors.Join(errs...)
 }
 
@@ -97,17 +100,9 @@ func (h *HotFiles) openRoot(source string) (*os.Root, string, error) {
 	return root, filepath.Base(config.Path), err
 }
 
-// List iterates regular files in sorted source order and optionally reports the
-// version of each source snapshot before yielding its files.
-func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest, snapshot func(source, version string)) iter.Seq2[strata.FileInfo, error] {
+// List iterates regular files in sorted source order.
+func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
-		if req.Snapshot != "" {
-			source, _, valid := strata.CutFileCursor(req.After)
-			if _, found := h.sources[source]; !valid || !found || req.Source != "" && req.Source != source {
-				yield(strata.FileInfo{}, strata.ErrFileSnapshotExpired)
-				return
-			}
-		}
 		remaining := req.Limit
 		for _, name := range h.sourceNames {
 			if req.Source != "" && name != req.Source {
@@ -126,8 +121,8 @@ func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest, snaps
 					return yield(f, err)
 				}
 			}
-			if req.TrackSnapshot || req.Snapshot != "" || req.Name == "" && req.Limit > 0 {
-				if !h.indexedSource(ctx, name, sourceReq, snapshot, wrappedYield) {
+			if req.Name == "" && req.Limit > 0 {
+				if !h.indexedSource(ctx, name, sourceReq, wrappedYield) {
 					return
 				}
 			} else if !h.listSource(ctx, name, sourceReq, wrappedYield) {

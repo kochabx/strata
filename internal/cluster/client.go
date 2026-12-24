@@ -191,7 +191,7 @@ func (c *Client) callWithTimeout(
 	defer func() {
 		c.calls.Add(1)
 		c.nanos.Add(int64(time.Since(start)))
-		if err != nil && !errors.Is(err, strata.ErrNotFound) && !errors.Is(err, strata.ErrInvalidInput) {
+		if err != nil && !errors.Is(err, strata.ErrNotFound) && !errors.Is(err, strata.ErrInvalidInput) && !errors.Is(err, strata.ErrOnlineFileChanged) {
 			c.failures.Add(1)
 		}
 	}()
@@ -218,7 +218,10 @@ func fromStatus(node strata.NodeLease, err error) error {
 	case codes.NotFound:
 		return fmt.Errorf("%w: %s", strata.ErrNotFound, st.Message())
 	case codes.FailedPrecondition:
-		return strata.ErrFileSnapshotExpired
+		if st.Message() == strata.ErrOnlineFileChanged.Error() {
+			return strata.ErrOnlineFileChanged
+		}
+		return fmt.Errorf("%w: %s", strata.ErrOnlineFileChanged, st.Message())
 	case codes.InvalidArgument:
 		return fmt.Errorf("%w: %s", strata.ErrInvalidInput, st.Message())
 	case codes.DeadlineExceeded:

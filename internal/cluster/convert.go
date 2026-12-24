@@ -109,6 +109,7 @@ func scanRequestToPB(req strata.LocalScanRequest) *pb.ScanRequest {
 		Redact:          rulesToPB(req.Redact),
 		SummaryOnly:     req.SummaryOnly,
 		SkipThroughLine: req.SkipThroughLine,
+		FileIdentity:    req.FileIdentity,
 	}
 }
 
@@ -127,11 +128,12 @@ func scanRequestFromPB(req *pb.ScanRequest) strata.LocalScanRequest {
 		Redact:          rulesFromPB(req.GetRedact()),
 		SummaryOnly:     req.GetSummaryOnly(),
 		SkipThroughLine: req.GetSkipThroughLine(),
+		FileIdentity:    req.GetFileIdentity(),
 	}
 }
 
 func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
-	out := &pb.ScanResponse{More: r.More, ScannedBytes: r.Scanned, Hits: make([]*pb.Match, len(r.Hits))}
+	out := &pb.ScanResponse{FileIdentity: r.FileIdentity, More: r.More, ScannedBytes: r.Scanned, Hits: make([]*pb.Match, len(r.Hits))}
 	for i, m := range r.Hits {
 		out.Hits[i] = &pb.Match{
 			Line:      m.Line,
@@ -151,7 +153,7 @@ func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 }
 
 func scanResultFromPB(r *pb.ScanResponse) strata.ScanResult {
-	out := strata.ScanResult{More: r.GetMore(), Scanned: r.GetScannedBytes(), Hits: make([]strata.Match, len(r.GetHits()))}
+	out := strata.ScanResult{FileIdentity: r.GetFileIdentity(), More: r.GetMore(), Scanned: r.GetScannedBytes(), Hits: make([]strata.Match, len(r.GetHits()))}
 	for i, m := range r.GetHits() {
 		out.Hits[i] = strata.Match{
 			Line:      m.GetLine(),

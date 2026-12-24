@@ -92,15 +92,15 @@ message ListFilesRequest {
   bytes after = 6;
   uint32 page_size = 7;
   bool include_fingerprint = 8;
-  string snapshot = 9;
-  bool track_snapshot = 10;
+  reserved 9, 10;
+  reserved "snapshot", "track_snapshot";
 }
 
 message ListFilesResponse {
   repeated FileInfo files = 1;
   bytes next = 2;
-  // Snapshot versions keyed by source for the files returned by this Agent.
-  map<string, string> source_snapshots = 3;
+  reserved 3;
+  reserved "source_snapshots";
 }
 
 message ScanRequest {
@@ -119,6 +119,7 @@ message ScanRequest {
   repeated RedactRule redact = 11;
   bool summary_only = 12;
   int64 skip_through_line = 13;
+  string file_identity = 14;
 }
 
 message ScanResponse {
@@ -129,6 +130,7 @@ message ScanResponse {
   ScanPosition next = 3;
   int64 scanned_bytes = 4;
   ScanSummary summary = 5;
+  string file_identity = 6;
 }
 
 message ScanSummary {

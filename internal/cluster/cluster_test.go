@@ -64,6 +64,7 @@ func (f *fakeLocal) Scan(_ context.Context, req strata.LocalScanRequest) (strata
 		return strata.ScanResult{Summary: &strata.ScanSummary{Count: 2, FirstLine: 7, LastLine: 10}}, nil
 	}
 	return strata.ScanResult{
+		FileIdentity: req.FileIdentity,
 		Hits: []strata.Match{{
 			Line:   7,
 			Text:   req.Text,
@@ -181,7 +182,7 @@ func TestUnicastScanCarriesRequestAndMapsErrors(t *testing.T) {
 	client := newClient(t, ClientConfig{Token: token}, staticNodes{{MachineID: "m", AdvertiseURL: agent(t, local)}})
 	rules := []strata.RedactRule{{Name: "phone", Searchable: true, Pattern: `\d+`, KeepPrefix: 3, KeepSuffix: 4, Sources: []string{"api"}}}
 	req := strata.LocalScanRequest{
-		Source: "api", Name: "a.log", Text: "ERR", Before: 2, After: 3, MaxMatches: 5,
+		Source: "api", Name: "a.log", Text: "ERR", FileIdentity: "open-file-checkpoint", Before: 2, After: 3, MaxMatches: 5,
 		Redact: rules, TimeoutMS: 30000, MaxBytes: 1 << 20, Start: strata.ScanPosition{Offset: 10, Line: 2},
 	}
 	result, err := client.Scan(t.Context(), "m", req)
@@ -192,12 +193,12 @@ func TestUnicastScanCarriesRequestAndMapsErrors(t *testing.T) {
 	if hit.Line != 7 || hit.Text != "ERR" || hit.Before[0].Text != "before" || !hit.After[0].Truncated {
 		t.Fatalf("hit=%+v", hit)
 	}
-	if !result.More || result.Next == nil || *result.Next != (strata.ScanPosition{Offset: 4096, Line: 90}) || result.Scanned != 4096 {
+	if !result.More || result.Next == nil || *result.Next != (strata.ScanPosition{Offset: 4096, Line: 90}) || result.Scanned != 4096 || result.FileIdentity != req.FileIdentity {
 		t.Fatalf("result=%+v", result)
 	}
 	got := local.scan
 	if got.TimeoutMS != 30000 || got.MaxBytes != 1<<20 || got.Before != 2 || got.After != 3 || got.MaxMatches != 5 ||
-		got.Start != req.Start || len(got.Redact) != 1 || got.Redact[0].Sources[0] != "api" || got.Redact[0].KeepPrefix != 3 || got.Redact[0].KeepSuffix != 4 ||
+		got.Start != req.Start || got.FileIdentity != req.FileIdentity || len(got.Redact) != 1 || got.Redact[0].Sources[0] != "api" || got.Redact[0].KeepPrefix != 3 || got.Redact[0].KeepSuffix != 4 ||
 		!got.Redact[0].Searchable {
 		t.Fatalf("request not delivered intact: %+v", got)
 	}
@@ -421,7 +422,7 @@ func TestNodeSnapshotSharesRegistryLookup(t *testing.T) {
 
 type largeFileStore struct{ query.HotStore }
 
-func (largeFileStore) List(_ context.Context, _ strata.LocalFilesRequest, _ func(string, string)) iter.Seq2[strata.FileInfo, error] {
+func (largeFileStore) List(_ context.Context, _ strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		for i := 10024; i >= 0; i-- {
 			if !yield(strata.FileInfo{Source: "api", Name: fmt.Sprintf("%05d.log", i)}, nil) {
@@ -469,115 +470,61 @@ func TestFileContinuationSkipsEarlierNodesAndBoundsTransfers(t *testing.T) {
 	}
 }
 
-type snapshotAgent struct {
-	fakeLocal
-	version string
+type changedFileAgent struct{ fakeLocal }
+
+func (f *changedFileAgent) Scan(_ context.Context, _ strata.LocalScanRequest) (strata.ScanResult, error) {
+	return strata.ScanResult{}, strata.ErrOnlineFileChanged
 }
 
-func (f *snapshotAgent) Files(_ context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
-	version := cmpOr(f.version, "snapshot-v1")
-	switch req.After {
-	case "":
-		return strata.LocalFileListing{Files: []strata.FileInfo{
-			{Source: "api", Name: "a.log"},
-			{Source: "api", Name: "b.log"},
-		}, Snapshots: map[string]string{"api": version}}, nil
-	case "api\x00a.log":
-		if req.Snapshot == version {
-			return strata.LocalFileListing{}, strata.ErrFileSnapshotExpired
+type pagedKeysetAgent struct{ fakeLocal }
+
+func (f *pagedKeysetAgent) Files(_ context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+	all := []strata.FileInfo{
+		{Source: "api", Name: "a.log"},
+		{Source: "logs", Name: "b.log"},
+		{Source: "logs", Name: "c.log"},
+	}
+	var out []strata.FileInfo
+	for _, file := range all {
+		if strata.LocalFileCursor(file.Source, file.Name) > req.After {
+			out = append(out, file)
 		}
 	}
-	return strata.LocalFileListing{}, fmt.Errorf("unexpected cursor position %q, version %q", req.After, req.Snapshot)
+	return strata.LocalFileListing{Files: out}, nil
 }
 
-func TestFileSnapshotExpirationPropagatesThroughGRPC(t *testing.T) {
-	addr := agent(t, &snapshotAgent{})
+func TestListFilesKeysetAndOnlineFileChangedThroughGRPC(t *testing.T) {
 	client, err := NewClient(ClientConfig{Token: token}, staticNodes{
-		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: addr, Sources: []string{"api"}},
+		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: agent(t, &pagedKeysetAgent{}), Sources: []string{"api", "logs"}},
+		{MachineID: "m2", InstanceID: "i2", AdvertiseURL: agent(t, &changedFileAgent{}), Sources: []string{"api"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{Nodes: client})
-	req := query.FilesRequest{Limit: 1, Filter: strata.Filter{SourceName: "api"}}
+	req := query.FilesRequest{Filter: strata.Filter{MachineID: "m1"}, Limit: 2}
 	first, err := router.Files(t.Context(), req)
-	if err != nil || first.NextCursor == "" {
+	if err != nil || len(first.Files) != 2 || first.Files[0].Name != "a.log" || first.Files[1].Name != "b.log" || first.NextCursor == "" {
 		t.Fatalf("first page: %+v, %v", first, err)
 	}
 	req.Cursor = first.NextCursor
-	if next, err := router.Files(t.Context(), req); !errors.Is(err, strata.ErrFileSnapshotExpired) || len(next.Files) != 0 || len(next.Warnings) != 0 {
-		t.Fatalf("expired snapshot became a partial result: %+v, %v", next, err)
-	}
-}
-
-type sourceSnapshotAgent struct{ fakeLocal }
-
-func (f *sourceSnapshotAgent) Files(_ context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
-	if req.After != "" {
-		if req.After != strata.LocalFileCursor("logs", "a.log") || req.Snapshot != "logs-version" {
-			return strata.LocalFileListing{}, fmt.Errorf("unexpected continuation %q with snapshot %q", req.After, req.Snapshot)
-		}
-		return strata.LocalFileListing{Files: []strata.FileInfo{{Source: "logs", Name: "b.log"}}, Snapshots: map[string]string{"logs": "logs-version"}}, nil
-	}
-	files := make([]strata.FileInfo, 0, fileListPageSize+1)
-	for i := range fileListPageSize - 1 {
-		files = append(files, strata.FileInfo{Source: "api", Name: fmt.Sprintf("%03d.log", i)})
-	}
-	return strata.LocalFileListing{Files: append(files,
-		strata.FileInfo{Source: "logs", Name: "a.log"},
-		strata.FileInfo{Source: "logs", Name: "b.log"},
-	), Snapshots: map[string]string{"api": "api-version", "logs": "logs-version"}}, nil
-}
-
-func TestListFilesSourceSnapshots(t *testing.T) {
-	local := &sourceSnapshotAgent{}
-	svc := agentService{local: local}
-	page, err := svc.ListFiles(t.Context(), &pb.ListFilesRequest{PageSize: fileListPageSize})
-	if err != nil {
-		t.Fatal(err)
-	}
-	versions := page.GetSourceSnapshots()
-	if len(page.GetFiles()) != fileListPageSize || len(versions) != 2 ||
-		versions["api"] != "api-version" || versions["logs"] != "logs-version" {
-		t.Fatalf("files=%d, source snapshots=%v", len(page.GetFiles()), versions)
+	second, err := router.Files(t.Context(), req)
+	if err != nil || len(second.Files) != 1 || second.Files[0].Name != "c.log" || second.NextCursor != "" {
+		t.Fatalf("second page: %+v, %v", second, err)
 	}
 
-	addr := agent(t, local)
-	client, err := NewClient(ClientConfig{Token: token}, staticNodes{
-		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: addr, Sources: []string{"api", "logs"}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	_, err = client.Scan(t.Context(), "m2", strata.LocalScanRequest{Source: "api", Name: "a.log", FileIdentity: "prev"})
+	if !errors.Is(err, strata.ErrOnlineFileChanged) {
+		t.Fatalf("Scan error = %v, want ErrOnlineFileChanged", err)
 	}
-	t.Cleanup(func() { _ = client.Close() })
-	listing, err := client.Files(t.Context(), "m1", strata.LocalFilesRequest{TrackSnapshot: true})
-	files, warnings := listing.Files, listing.Warnings
-	if err != nil || len(warnings) != 0 || len(files) != fileListPageSize+1 {
-		t.Fatalf("files=%d, warnings=%v, error=%v", len(files), warnings, err)
+	if _, failures, _ := client.Stats(); failures != 0 {
+		t.Fatalf("ErrOnlineFileChanged counted as node failure: failures=%d", failures)
 	}
-	for _, f := range files {
-		if listing.SnapshotOf(f) != versions[f.Source] {
-			t.Fatalf("%s/%s snapshot=%q, want %q", f.Source, f.Name, listing.SnapshotOf(f), versions[f.Source])
-		}
-	}
-}
-
-func TestFileSnapshotsAreScopedByAgentAndSource(t *testing.T) {
-	nodes := staticNodes{
-		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: agent(t, &snapshotAgent{version: "v1"}), Sources: []string{"api"}},
-		{MachineID: "m2", InstanceID: "i2", AdvertiseURL: agent(t, &snapshotAgent{version: "v2"}), Sources: []string{"api"}},
-	}
-	client := newClient(t, ClientConfig{Token: token}, nodes)
-	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{TrackSnapshot: true})
-	if err != nil || len(listing.Warnings) != 0 || len(listing.Files) != 4 || len(listing.Snapshots) != 2 {
-		t.Fatalf("listing=%+v err=%v", listing, err)
-	}
-	want := map[string]string{"m1": "v1", "m2": "v2"}
-	for _, f := range listing.Files {
-		if got := listing.SnapshotOf(f); got != want[f.MachineID] {
-			t.Fatalf("%s/%s snapshot %q, want %q", f.MachineID, f.Source, got, want[f.MachineID])
-		}
+	// Node breaker must not trip on ErrOnlineFileChanged.
+	if _, err := client.Read(t.Context(), "m2", strata.LocalReadRequest{Source: "api", Name: "a.log"}); err != nil {
+		t.Fatalf("Read after ErrOnlineFileChanged failed: %v", err)
 	}
 }
 

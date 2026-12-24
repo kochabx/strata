@@ -1,7 +1,9 @@
 package query
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -67,10 +69,15 @@ func (r *Router) runPage(ctx context.Context, jobs []*scanJob, page *pageBudget,
 		}
 		at, scan, scanErr := job.at, job.scan, job.err
 		page.scannedFiles++
+		if at.FileIdentity == "" && len(at.ResumedFiles) > 0 &&
+			slices.Contains(at.ResumedFiles, localRotationKey(at.File, scan.FileIdentity)) {
+			continue
+		}
 		for {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			at.FileIdentity = cmp.Or(at.FileIdentity, scan.FileIdentity)
 			if scanErr == nil && scan.Summary != nil && scan.Summary.Count > page.matches {
 				// A prefetched slice used the budget available when it started.
 				// Repeat it with the exact remaining limit to locate the next match.

@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"os"
@@ -21,6 +23,10 @@ type testHotStore struct{ *fs.HotFiles }
 
 func (s testHotStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
 	return s.HotFiles.Open(ctx, source, name)
+}
+
+func (s testHotStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
+	return s.HotFiles.OpenLeased(ctx, source, name, identity)
 }
 
 type countingFileReader struct {
@@ -241,7 +247,9 @@ func TestFilesOnlyAcrossChunksAndResponsePages(t *testing.T) {
 			t.Fatal("response cursor did not advance")
 		}
 		var result SearchContentResult
-		call(t, session, "search_content", args, &result)
+		if response := call(t, session, "search_content", args, &result); response.IsError {
+			t.Fatalf("page %d: %s", page, errorText(response))
+		}
 		encoded, err := json.Marshal(result)
 		if err != nil || len(encoded) > budget || len(result.Files) == 0 || result.Coverage != coverageComplete {
 			t.Fatalf("page %d: size=%d result=%+v err=%v", page, len(encoded), result, err)
@@ -309,5 +317,133 @@ func BenchmarkMCPOnlineSearch(b *testing.B) {
 			b.ReportMetric(float64(calls)/float64(b.N), "tool-calls/op")
 			b.ReportMetric(float64(size)/float64(b.N), "response-B/op")
 		})
+	}
+}
+
+func TestLiveSearchContinuesAfterRotation(t *testing.T) {
+	for _, mode := range []string{"content", "files_only"} {
+		for _, leased := range []bool{true, false} {
+			for _, replacement := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/leased=%t/replacement=%t", mode, leased, replacement), func(t *testing.T) {
+					dir := t.TempDir()
+					original := filepath.Join(dir, "a.log")
+					for _, name := range []string{original, filepath.Join(dir, "b.log")} {
+						if err := os.WriteFile(name, []byte("needle first\nneedle second\n"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+					t.Cleanup(func() { _ = store.Close() })
+					router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+						Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+					})
+					session := connect(t, New(router, Options{OnlineOnly: true}))
+					args := map[string]any{"source": "api", "text": "needle", "output_mode": mode, "max_matches": 1}
+					var first SearchContentResult
+					if response := call(t, session, "search_content", args, &first); response.IsError ||
+						first.Cursor == nil || first.Coverage != coverageComplete || len(first.Files) != 1 || first.Files[0].Name != "a.log" {
+						t.Fatalf("first page: %+v, %s", first, errorText(response))
+					}
+					if err := os.Rename(original, filepath.Join(t.TempDir(), "rotated.log")); err != nil {
+						t.Fatal(err)
+					}
+					if replacement {
+						if err := os.WriteFile(original, []byte("needle replacement\nneedle replacement again\n"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if !leased {
+						// Simulate lease loss/expiry across pages (e.g. agent restart).
+						_ = store.Close()
+					}
+					args["cursor"] = *first.Cursor
+					var second SearchContentResult
+					response := call(t, session, "search_content", args, &second)
+					if response.IsError || second.Cursor == nil {
+						t.Fatalf("page after rotation: %+v, %s", second, errorText(response))
+					}
+					if leased {
+						if second.Coverage != coverageComplete || len(second.Issues) != 0 ||
+							len(second.Files) != 1 || second.Files[0].Name != "a.log" {
+							t.Fatalf("leased page after rotation: %+v", second)
+						}
+						args["cursor"] = *second.Cursor
+						var third SearchContentResult
+						if response := call(t, session, "search_content", args, &third); response.IsError ||
+							third.Coverage != coverageComplete || len(third.Issues) != 0 ||
+							len(third.Files) != 1 || third.Files[0].Name != "b.log" {
+							t.Fatalf("leased last page: %+v, %s", third, errorText(response))
+						}
+						return
+					}
+					if second.Coverage != coveragePartial || len(second.Issues) != 1 ||
+						second.Issues[0].File != "a.log" || len(second.Files) != 1 || second.Files[0].Name != "b.log" {
+						t.Fatalf("unleased page after rotation: %+v", second)
+					}
+					args["cursor"] = *second.Cursor
+					var third SearchContentResult
+					if response := call(t, session, "search_content", args, &third); response.IsError ||
+						third.Coverage != coveragePartial || len(third.Issues) != 1 || third.Issues[0].Code != "previous_page_incomplete" ||
+						len(third.Files) != 1 || third.Files[0].Name != "b.log" {
+						t.Fatalf("unleased last page: %+v, %s", third, errorText(response))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestLiveSearchLegacyCursorWithoutIdentityReportsPartial(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "a.log")
+	for _, name := range []string{original, filepath.Join(dir, "b.log")} {
+		if err := os.WriteFile(name, []byte("needle first\nneedle second\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+	session := connect(t, New(router, Options{OnlineOnly: true}))
+	args := map[string]any{"source": "api", "text": "needle", "max_matches": 1}
+	var first SearchContentResult
+	if response := call(t, session, "search_content", args, &first); response.IsError || first.Cursor == nil {
+		t.Fatalf("first page: %+v, %s", first, errorText(response))
+	}
+
+	token, err := decodeToolCursor(*first.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.RawURLEncoding.DecodeString(token.Position)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "fi")
+	data, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token.Position = base64.RawURLEncoding.EncodeToString(data)
+	args["cursor"] = token.encode()
+
+	if err := os.Rename(original, filepath.Join(t.TempDir(), "rotated.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("needle replacement\nneedle replacement again\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var second SearchContentResult
+	if response := call(t, session, "search_content", args, &second); response.IsError ||
+		second.Coverage != coveragePartial || len(second.Issues) != 1 || second.Issues[0].File != "a.log" ||
+		!strings.Contains(second.Issues[0].Message, "without its identity") ||
+		len(second.Files) != 1 || second.Files[0].Name != "b.log" {
+		t.Fatalf("legacy continuation: %+v, %s", second, errorText(response))
 	}
 }

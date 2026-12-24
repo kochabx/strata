@@ -77,6 +77,10 @@ func (h hotStore) Open(ctx context.Context, source, name string) (query.HotFile,
 	return h.HotFiles.Open(ctx, source, name)
 }
 
+func (h hotStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
+	return h.HotFiles.OpenLeased(ctx, source, name, identity)
+}
+
 func newLocal(id machineID, sources []config.Source, readBytesPerSecond int64) (*query.Local, func()) {
 	hot := fs.NewHotFiles(archiveSources(sources), readBytesPerSecond)
 	return query.NewLocal(string(id), hotStore{hot}), func() { _ = hot.Close() }

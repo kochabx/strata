@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -34,7 +36,7 @@ func TestHotFilesSandboxAndSnapshot(t *testing.T) {
 	}
 	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
 	var names []string
-	for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{Source: "logs"}, nil) {
+	for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{Source: "logs"}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +98,7 @@ func TestHotSnapshotFingerprintMatchesArchiveSampling(t *testing.T) {
 	}
 	for _, sourcePath := range []string{dir, name} {
 		hot := NewHotFiles([]strata.SourceConfig{{Name: "api", Path: sourcePath}}, 0)
-		for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{}, nil) {
+		for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{}) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,7 +125,7 @@ func TestHotIndexPagingAndRefresh(t *testing.T) {
 	list := func(req strata.LocalFilesRequest) []strata.FileInfo {
 		t.Helper()
 		var files []strata.FileInfo
-		for file, err := range hot.List(t.Context(), req, nil) {
+		for file, err := range hot.List(t.Context(), req) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,7 +177,7 @@ func TestHotSnapshotOverflowContinuesWithoutWalkingSource(t *testing.T) {
 	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
 	now := time.Now()
 	hot.now = func() time.Time { return now }
-	files, disk, _ := hot.snapshot(t.Context(), "logs", 2, false, "")
+	files, disk := hot.snapshot(t.Context(), "logs", 2, false)
 	if files != nil || disk == nil || len(disk.runs) != 3 {
 		t.Fatal("oversized source did not spill into sorted runs")
 	}
@@ -188,7 +190,7 @@ func TestHotSnapshotOverflowContinuesWithoutWalkingSource(t *testing.T) {
 	got := []string{want[0]}
 	for range want[1:] {
 		req := strata.LocalFilesRequest{Source: "logs", Limit: 1, After: strata.LocalFileCursor("logs", got[len(got)-1])}
-		for f, err := range hot.List(t.Context(), req, nil) {
+		for f, err := range hot.List(t.Context(), req) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -210,7 +212,7 @@ func TestHotDiskSnapshotMutationAndExpiry(t *testing.T) {
 	}
 	synctest.Test(t, func(t *testing.T) {
 		hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
-		_, reader, _ := hot.snapshot(t.Context(), "logs", 2, false, "")
+		_, reader := hot.snapshot(t.Context(), "logs", 2, false)
 		if reader == nil {
 			t.Fatal("missing disk snapshot")
 		}
@@ -252,8 +254,8 @@ func TestHotDiskSnapshotMutationAndExpiry(t *testing.T) {
 		if err := reader.file.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if expired, err := router.Files(t.Context(), req); !errors.Is(err, strata.ErrFileSnapshotExpired) || len(expired.Files) != 0 {
-			t.Fatalf("expired cursor returned data: %+v, %v", expired, err)
+		if expired, err := router.Files(t.Context(), req); err != nil || len(expired.Files) != 2 || expired.Files[0].Name != "d.log" || expired.Files[1].Name != "e.log" {
+			t.Fatalf("continuation after disk expiry: %+v, %v", expired, err)
 		}
 		restart := req
 		restart.Cursor = ""
@@ -267,9 +269,6 @@ func TestHotDiskSnapshotMutationAndExpiry(t *testing.T) {
 		}
 		if !slices.Equal(got, []string{"0.log", "a.log", "d.log", "e.log"}) {
 			t.Fatalf("fresh snapshot missed a mutation: %v", got)
-		}
-		if _, err := router.Files(t.Context(), req); !errors.Is(err, strata.ErrFileSnapshotExpired) {
-			t.Fatalf("old cursor accepted against rebuilt snapshot: %v", err)
 		}
 
 	})
@@ -308,7 +307,7 @@ func TestHotDiskSnapshotENOSPCFallsBack(t *testing.T) {
 		disk.file = failed
 		return disk, nil
 	}
-	if files, disk, _ := hot.snapshot(t.Context(), "logs", 2, false, ""); files != nil || disk != nil {
+	if files, disk := hot.snapshot(t.Context(), "logs", 2, false); files != nil || disk != nil {
 		t.Fatal("failed build published an incomplete snapshot")
 	}
 	if failed == nil {
@@ -317,27 +316,42 @@ func TestHotDiskSnapshotENOSPCFallsBack(t *testing.T) {
 	if _, err := failed.Stat(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("failed build leaked descriptor: %v", err)
 	}
-	// The fallback supplies all candidates beyond the cursor. The query
-	// layer orders and limits these candidates to the requested page size.
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("agent", hotQueryStore{hot})),
+	})
+	req := query.FilesRequest{Filter: strata.Filter{SourceName: "logs"}, Limit: 1}
+	first, err := router.Files(t.Context(), req)
+	if err != nil || first.NextCursor == "" {
+		t.Fatalf("streamed first page: %+v, %v", first, err)
+	}
+	req.Cursor = first.NextCursor
+	next, err := router.Files(t.Context(), req)
+	if err != nil || len(next.Files) != 1 || next.Files[0].Name != want[1] {
+		t.Fatalf("streamed second page: %+v, %v", next, err)
+	}
+	local := query.NewLocal("agent", hotQueryStore{hot})
 	for i := range want {
 		req := strata.LocalFilesRequest{Source: "logs", Limit: 1}
 		if i > 0 {
 			req.After = strata.LocalFileCursor("logs", want[i-1])
 		}
-		var got []string
-		for f, err := range hot.List(t.Context(), req, nil) {
-			if err != nil {
-				t.Fatal(err)
-			}
-			got = append(got, f.Name)
+		page, err := local.Files(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
 		}
-		slices.Sort(got)
-		if !slices.Equal(got, want[i:]) {
-			t.Fatalf("fallback page %d candidates=%v want=%v", i, got, want[i:])
+		if len(page.Files) != 1 || page.Files[0].Name != want[i] {
+			t.Fatalf("page %d files=%+v want=%q", i, page.Files, want[i])
 		}
 	}
 	if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {
 		t.Fatalf("temporary index files remain: %v, %v", entries, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.log"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := router.Files(t.Context(), req)
+	if err != nil || len(resumed.Files) != 1 || resumed.Files[0].Name != want[1] {
+		t.Fatalf("keyset continuation after mutation: %+v, %v", resumed, err)
 	}
 }
 
@@ -386,7 +400,7 @@ func TestHotDiskSnapshotExhaustsScratchFilesystem(t *testing.T) {
 		}
 		return disk, err
 	}
-	if files, disk, _ := hot.snapshot(t.Context(), "logs", len(first), false, ""); files != nil || disk != nil {
+	if files, disk := hot.snapshot(t.Context(), "logs", len(first), false); files != nil || disk != nil {
 		t.Fatal("partial disk snapshot was published")
 	}
 	if owner == nil {
@@ -434,7 +448,46 @@ func (s hotQueryStore) Open(ctx context.Context, source, name string) (query.Hot
 	return s.HotFiles.Open(ctx, source, name)
 }
 
-func TestHotMemorySearchCursorExpiresInsideFile(t *testing.T) {
+func (s hotQueryStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
+	return s.HotFiles.OpenLeased(ctx, source, name, identity)
+}
+
+func TestHotMemorySearchContinuesAcrossCandidateBatches(t *testing.T) {
+	dir := t.TempDir()
+	const fileCount = 65
+	for i := range fileCount {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%03d.log", i)), []byte("match\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	t.Cleanup(func() { _ = hot.Close() })
+	var nowMu sync.Mutex
+	now := time.Now()
+	hot.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("agent", hotQueryStore{hot})),
+	})
+	result, err := router.Search(t.Context(), query.SearchRequest{
+		Text: "match",
+		OnProgress: func(_, matches int) {
+			if matches == 1 {
+				nowMu.Lock()
+				now = now.Add(hotIndexTTL + time.Second)
+				nowMu.Unlock()
+			}
+		},
+	})
+	if err != nil || len(result.Files) != fileCount || result.NextCursor != "" {
+		t.Fatalf("search returned %d files, cursor %q, error %v", len(result.Files), result.NextCursor, err)
+	}
+}
+
+func TestHotSearchCursorSurvivesDirectoryRefreshAndExpiry(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "a.log"), []byte("match\nmatch\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -450,13 +503,36 @@ func TestHotMemorySearchCursorExpiresInsideFile(t *testing.T) {
 	if err != nil || page.NextCursor == "" {
 		t.Fatalf("first search page: %+v, %v", page, err)
 	}
+	now = now.Add(hotIndexTTL + time.Second)
+	if err := os.WriteFile(filepath.Join(dir, "0.log"), []byte("match\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := router.Search(t.Context(), req); err != nil || len(fresh.Files) != 1 || fresh.Files[0].Name != "0.log" {
+		t.Fatalf("fresh search after directory change: %+v, %v", fresh, err)
+	}
 	req.Cursor = page.NextCursor
-	if page, err := router.Search(t.Context(), req); err != nil || len(page.Files) != 1 {
-		t.Fatalf("search continuation while snapshot is current: %+v, %v", page, err)
+	if page, err := router.Search(t.Context(), req); err != nil || len(page.Files) != 1 ||
+		page.Files[0].Name != "a.log" || len(page.Files[0].Matches) != 1 || page.Files[0].Matches[0].Line != 2 {
+		t.Fatalf("search continuation after refresh: %+v, %v", page, err)
+	}
+	now = now.Add(5*time.Minute + time.Second)
+	if page, err := router.Search(t.Context(), req); err != nil || len(page.Files) != 1 ||
+		page.Files[0].Name != "a.log" || len(page.Files[0].Matches) != 1 || page.Files[0].Matches[0].Line != 2 {
+		t.Fatalf("search continuation after expiry: %+v, %v", page, err)
+	}
+	listReq := query.FilesRequest{Filter: strata.Filter{SourceName: "logs"}, Limit: 1}
+	listFirst, err := router.Files(t.Context(), listReq)
+	if err != nil || len(listFirst.Files) != 1 || listFirst.Files[0].Name != "0.log" || listFirst.NextCursor == "" {
+		t.Fatalf("first list page: %+v, %v", listFirst, err)
 	}
 	now = now.Add(hotIndexTTL + time.Second)
-	if _, err := router.Search(t.Context(), req); !errors.Is(err, strata.ErrFileSnapshotExpired) {
-		t.Fatalf("search resumed inside a file after snapshot expiration: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, "b.log"), []byte("match\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	listReq.Cursor = listFirst.NextCursor
+	listNext, err := router.Files(t.Context(), listReq)
+	if err != nil || len(listNext.Files) != 1 || listNext.Files[0].Name != "a.log" {
+		t.Fatalf("list continuation after refresh: %+v, %v", listNext, err)
 	}
 }
 
@@ -478,12 +554,263 @@ func TestHotSnapshotFingerprintSameNameAsDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	hot := NewHotFiles([]strata.SourceConfig{{Name: "app", Path: dir}}, 0)
-	for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{}, nil) {
+	for file, err := range hot.List(t.Context(), strata.LocalFilesRequest{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := hot.SnapshotFingerprint(t.Context(), file); got != want {
 			t.Fatalf("fingerprint = %q, want %q", got, want)
 		}
+	}
+}
+
+func TestHotSearchContinuationChecksFile(t *testing.T) {
+	for _, operation := range []string{"append", "rename", "unlink", "rename_expired", "copytruncate"} {
+		t.Run(operation, func(t *testing.T) {
+			dir := t.TempDir()
+			name := filepath.Join(dir, "a.log")
+			if err := os.WriteFile(name, []byte("match old1\nmatch old2\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+			t.Cleanup(func() { _ = hot.Close() })
+			now := time.Now()
+			hot.now = func() time.Time { return now }
+			router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+				Nodes: query.NewLocalNodes(query.NewLocal("agent", hotQueryStore{hot})),
+			})
+			req := query.SearchRequest{Text: "match", MaxMatches: 1}
+			first, err := router.Search(t.Context(), req)
+			if err != nil || first.NextCursor == "" {
+				t.Fatalf("first page: %+v, %v", first, err)
+			}
+			switch operation {
+			case "append":
+				appendFile(t, name, "match added\n")
+			case "rename":
+				if err := os.Rename(name, filepath.Join(dir, "rotated.log")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("match new1\nmatch new2\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "unlink":
+				if err := os.Remove(name); err != nil {
+					t.Fatal(err)
+				}
+			case "rename_expired":
+				if err := os.Rename(name, filepath.Join(t.TempDir(), "rotated.log")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name, []byte("match new1\nmatch new2\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(hotLeaseTTL + time.Second)
+				hot.leases.expire()
+			case "copytruncate":
+				if err := os.WriteFile(name, []byte("match new1\nmatch new2\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req.Cursor = first.NextCursor
+			next, err := router.Search(t.Context(), req)
+			if err != nil || len(next.Files) != 1 {
+				t.Fatalf("second page: %+v, %v", next, err)
+			}
+			file := next.Files[0]
+			switch operation {
+			case "append", "rename", "unlink":
+				if len(file.Matches) != 1 || file.Matches[0].Text != "match old2" || file.Error != "" {
+					t.Fatalf("%s interrupted continuation: %+v", operation, file)
+				}
+			case "rename_expired", "copytruncate":
+				if len(file.Matches) != 0 || !strings.Contains(file.Error, "changed since the search started") {
+					t.Fatalf("%s mixed file contents: %+v", operation, file)
+				}
+			}
+		})
+	}
+}
+
+func TestHotFileLeaseExpiryAndLRU(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.log", "b.log", "c.log"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("hello\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	now := time.Now()
+	hot.now = func() time.Time { return now }
+	hot.leases.maxOpen = 2
+
+	openAndRetain := func(name string) (*HotFile, string, *os.File) {
+		t.Helper()
+		f, err := hot.Open(t.Context(), "logs", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := f.FileIdentity("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := f.file
+		f.Retain(id)
+		return f, id, raw
+	}
+
+	fa, idA, rawA := openAndRetain("a.log")
+	now = now.Add(time.Second)
+	fb, _, rawB := openAndRetain("b.log")
+	// Borrow a.log while open to advance its LRU timestamp ahead of b.log.
+	now = now.Add(time.Second)
+	borrowedA, ok := hot.leases.borrow(t.Context(), "logs", "a.log", idA, nil)
+	if !ok {
+		t.Fatal("expected active lease for a.log")
+	}
+	if err := fa.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retaining c.log evicts b.log (oldest lastUsed) while keeping a.log open.
+	now = now.Add(time.Second)
+	fc, _, rawC := openAndRetain("c.log")
+	if err := fc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawB.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("evicted LRU descriptor still open: %v", err)
+	}
+	if _, err := rawA.Stat(); err != nil {
+		t.Fatalf("recently used descriptor was evicted: %v", err)
+	}
+
+	// Advance past TTL while borrowedA is still open: expire must defer closing rawA until borrowedA.Close().
+	now = now.Add(hotLeaseTTL + time.Second)
+	hot.leases.expire()
+	if _, err := rawC.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("expired descriptor rawC still open: %v", err)
+	}
+	if _, err := rawA.Stat(); err != nil {
+		t.Fatalf("in-use descriptor rawA closed before releaseRef: %v", err)
+	}
+	if err := borrowedA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent second close must not fail or underflow refs.
+	if err := borrowedA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawA.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("released expired descriptor rawA still open: %v", err)
+	}
+
+	if err := hot.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hot.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHotSearchContinuationSurvivesDirectoryChurn(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.log"), []byte("match\nmatch\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	t.Cleanup(func() { _ = hot.Close() })
+	now := time.Now()
+	hot.now = func() time.Time { return now }
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("agent", hotQueryStore{hot})),
+	})
+	req := query.SearchRequest{Text: "match", MaxMatches: 1}
+	oldest, err := router.Search(t.Context(), req)
+	if err != nil || oldest.NextCursor == "" {
+		t.Fatalf("first page: %+v, %v", oldest, err)
+	}
+	const snapshotChurnRounds = 10
+	for range snapshotChurnRounds {
+		now = now.Add(hotIndexTTL)
+		if _, err := router.Search(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var fresh query.SearchResult
+	for i := range snapshotChurnRounds {
+		now = now.Add(hotIndexTTL)
+		name := fmt.Sprintf("%03d.log", snapshotChurnRounds-1-i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("match\nmatch\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err = router.Search(t.Context(), req)
+		if err != nil || len(fresh.Files) != 1 || fresh.Files[0].Name != name {
+			t.Fatalf("new search missed %s: %+v, %v", name, fresh, err)
+		}
+	}
+	for _, page := range []query.SearchResult{oldest, fresh} {
+		req.Cursor = page.NextCursor
+		next, err := router.Search(t.Context(), req)
+		if err != nil || len(next.Files) != 1 || next.Files[0].Name != page.Files[0].Name ||
+			len(next.Files[0].Matches) != 1 || next.Files[0].Matches[0].Line != 2 {
+			t.Fatalf("pagination after cache filled: %+v, %v", next, err)
+		}
+	}
+}
+
+func TestHotSearchSkipsRenamedFileAcrossPages(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "a.log")
+	for name, body := range map[string]string{
+		original:                    "match old1\nmatch old2\n",
+		filepath.Join(dir, "b.log"): "match other\n",
+	} {
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hot := NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	t.Cleanup(func() { _ = hot.Close() })
+	now := time.Now()
+	hot.now = func() time.Time { return now }
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("agent", hotQueryStore{hot})),
+	})
+	req := query.SearchRequest{Text: "match", MaxMatches: 1, CompactPage: true}
+	var found []string
+	for i := range 4 {
+		page, err := router.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range page.Files {
+			if file.Error != "" {
+				t.Fatal(file.Error)
+			}
+			for _, match := range file.Matches {
+				found = append(found, file.Name+":"+match.Text)
+			}
+		}
+		if i == 0 {
+			if err := os.Rename(original, original+".1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(original, []byte("match replacement\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(hotIndexTTL + time.Second)
+		}
+		req.Cursor = page.NextCursor
+		if req.Cursor == "" {
+			break
+		}
+	}
+	want := []string{"a.log:match old1", "a.log:match old2", "b.log:match other"}
+	if req.Cursor != "" || !slices.Equal(found, want) {
+		t.Fatalf("matches=%v, want %v, remaining cursor=%q", found, want, req.Cursor)
 	}
 }

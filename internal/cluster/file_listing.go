@@ -2,9 +2,6 @@ package cluster
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -24,40 +21,26 @@ func (c *Client) Files(
 	if err != nil {
 		return strata.NodeFileListing{}, err
 	}
-	if req.Snapshot != "" && !slices.ContainsFunc(nodes, func(node strata.NodeLease) bool {
-		return node.MachineID == req.AfterMachine
-	}) {
-		return strata.NodeFileListing{}, strata.ErrFileSnapshotExpired
-	}
 	type answer struct {
-		err       error
-		files     []strata.FileInfo
-		snapshots map[string]string
-		warn      *strata.NodeWarning
+		files []strata.FileInfo
+		warn  *strata.NodeWarning
 	}
 	answers := make([]answer, len(nodes))
-	filesCtx, cancelFiles := context.WithCancel(ctx)
-	defer cancelFiles()
 	var wg sync.WaitGroup
 	var nextNode atomic.Int64
 	fetch := func(i int, node strata.NodeLease) {
-		if err := filesCtx.Err(); err != nil {
-			if req.Snapshot != "" && node.MachineID == req.AfterMachine {
-				answers[i].err = err
-				return
-			}
+		if err := ctx.Err(); err != nil {
 			answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error()}
 			return
 		}
 		request := &pb.ListFilesRequest{
 			Source: req.Source, Name: req.Name, Contains: req.Contains,
 			StartUnix: req.TimeRange.Start, EndUnix: req.TimeRange.End,
-			PageSize: fileListPageSize, IncludeFingerprint: req.IncludeFingerprint, TrackSnapshot: req.TrackSnapshot,
+			PageSize: fileListPageSize, IncludeFingerprint: req.IncludeFingerprint,
 		}
 		after := ""
 		if node.MachineID == req.AfterMachine {
 			after = req.After
-			request.Snapshot = req.Snapshot
 		}
 		for {
 			if req.Limit > 0 {
@@ -65,17 +48,12 @@ func (c *Client) Files(
 			}
 			var resp *pb.ListFilesResponse
 			var trailer metadata.MD
-			err := c.call(filesCtx, node, func(ctx context.Context, agent pb.AgentServiceClient) (err error) {
+			err := c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) (err error) {
 				request.After = []byte(after)
 				resp, err = agent.ListFiles(ctx, request, grpc.Trailer(&trailer))
 				return err
 			})
 			if err != nil {
-				if request.Snapshot != "" || errors.Is(err, strata.ErrFileSnapshotExpired) {
-					answers[i].err = err
-					cancelFiles()
-					return
-				}
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error(), IncompleteFileList: after != ""}
 				return
 			}
@@ -86,25 +64,7 @@ func (c *Client) Files(
 				if strata.LocalFileCursor(f.GetSource(), f.GetName()) <= after {
 					continue
 				}
-				file := fileFromPB(f, node.MachineID)
-				version := resp.GetSourceSnapshots()[file.Source]
-				if version == "" && (req.TrackSnapshot || request.Snapshot != "") {
-					answers[i].err = fmt.Errorf("node %s: file listing for source %q has no snapshot version", node.MachineID, file.Source)
-					cancelFiles()
-					return
-				}
-				if previous := answers[i].snapshots[file.Source]; previous != "" && previous != version {
-					answers[i].err = strata.ErrFileSnapshotExpired
-					cancelFiles()
-					return
-				}
-				if version != "" {
-					if answers[i].snapshots == nil {
-						answers[i].snapshots = make(map[string]string)
-					}
-					answers[i].snapshots[file.Source] = version
-				}
-				answers[i].files = append(answers[i].files, file)
+				answers[i].files = append(answers[i].files, fileFromPB(f, node.MachineID))
 				if req.Limit > 0 && len(answers[i].files) == req.Limit {
 					return
 				}
@@ -118,13 +78,6 @@ func (c *Client) Files(
 				return
 			}
 			after = next
-			source, _, valid := strata.CutFileCursor(next)
-			if !valid || len(resp.GetFiles()) == 0 {
-				answers[i].err = strata.ErrFileSnapshotExpired
-				cancelFiles()
-				return
-			}
-			request.Snapshot = resp.GetSourceSnapshots()[source]
 		}
 	}
 	for range min(c.cfg.Concurrency, len(nodes)) {
@@ -144,23 +97,14 @@ func (c *Client) Files(
 	wg.Wait()
 	total := 0
 	for _, a := range answers {
-		if a.err != nil {
-			return strata.NodeFileListing{}, a.err
-		}
 		total += len(a.files)
 	}
 	var result strata.NodeFileListing
 	if total > 0 {
 		result.Files = make([]strata.FileInfo, 0, total)
 	}
-	for i, a := range answers {
+	for _, a := range answers {
 		result.Files = append(result.Files, a.files...)
-		if len(a.snapshots) > 0 {
-			if result.Snapshots == nil {
-				result.Snapshots = make(map[string]map[string]string)
-			}
-			result.Snapshots[nodes[i].MachineID] = a.snapshots
-		}
 		if a.warn != nil {
 			result.Warnings = append(result.Warnings, *a.warn)
 		}

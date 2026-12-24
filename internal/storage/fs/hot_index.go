@@ -2,7 +2,6 @@ package fs
 
 import (
 	"context"
-	"crypto/rand"
 	"slices"
 	"strings"
 	"sync"
@@ -18,8 +17,8 @@ const (
 	hotBuildTimeout      = 30 * time.Second
 )
 
-// Each source retains one complete, immutable snapshot. An unsuccessful
-// refresh falls back to walking the source and is never published as complete.
+// hotIndex caches a source's directory listing for hotIndexTTL. An unsuccessful
+// refresh falls back to walking the source and is never published.
 type hotIndex struct {
 	mu         sync.Mutex
 	now        func() time.Time
@@ -29,7 +28,6 @@ type hotIndex struct {
 	refreshing chan struct{}
 	diskTimer  *time.Timer
 	diskUntil  time.Time
-	version    string
 }
 
 type hotIndexEntry struct {
@@ -60,11 +58,10 @@ func (i *hotIndex) close() error {
 	i.files = nil
 	i.expires = time.Time{}
 	i.diskUntil = time.Time{}
-	i.version = ""
 	return err
 }
 
-func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.LocalFilesRequest, snapshot func(source, version string), yield func(strata.FileInfo, error) bool) bool {
+func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.LocalFilesRequest, yield func(strata.FileInfo, error) bool) bool {
 	prefix := strata.LocalFileCursor(source, "")
 	after, sameSource := strings.CutPrefix(req.After, prefix)
 	if !sameSource {
@@ -73,28 +70,9 @@ func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.
 		}
 		after = ""
 	}
-	expected := ""
-	if sameSource {
-		expected = req.Snapshot
-	}
-	files, disk, version := h.snapshot(ctx, source, hotIndexMaxFiles, req.After != "", expected)
-	if expected != "" && expected != version {
-		if ctx.Err() != nil {
-			return yield(strata.FileInfo{}, ctx.Err())
-		}
-		return yield(strata.FileInfo{}, strata.ErrFileSnapshotExpired)
-	}
+	files, disk := h.snapshot(ctx, source, hotIndexMaxFiles, req.After != "")
 	if files == nil && disk == nil {
-		// The query layer selects the page from these candidates. Use the
-		// same bounded directory enumeration if the disk cannot cache them.
-		if req.TrackSnapshot && snapshot != nil {
-			// A streaming fallback has no retained version to resume.
-			snapshot(source, rand.Text())
-		}
 		return h.listSourceWithWalk(ctx, source, req, yield, walkHotIndex)
-	}
-	if snapshot != nil {
-		snapshot(source, version)
 	}
 	remaining := req.Limit
 	keepGoing := true
@@ -159,41 +137,29 @@ func (i *hotIndex) expireDisk() {
 	}
 }
 
-func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, continuing bool, expected string) ([]hotIndexEntry, *hotDiskIndex, string) {
+func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, continuing bool) ([]hotIndexEntry, *hotDiskIndex) {
 	index := h.indexes[source]
 	for ctx.Err() == nil {
 		index.mu.Lock()
 		now := h.now()
 		fresh := now.Before(index.expires)
 		diskFresh := index.disk != nil && now.Before(index.diskUntil)
-		version := index.version
-		if expected != "" && (version != expected || !diskFresh && (!fresh || index.files == nil)) {
-			index.mu.Unlock()
-			return nil, nil, ""
-		}
-		if diskFresh {
+		if diskFresh && (fresh || continuing) {
 			disk, err := index.disk.borrow()
 			if err != nil {
 				index.mu.Unlock()
-				return nil, nil, ""
+				return nil, nil
 			}
 			if continuing {
 				index.retainDisk()
 			}
 			index.mu.Unlock()
-			return nil, disk, version
+			return nil, disk
 		}
-		if fresh && (expected == "" || index.files != nil) {
+		if fresh && index.files != nil {
 			files := index.files
-			if expected != "" {
-				index.expires = now.Add(hotIndexTTL)
-			}
 			index.mu.Unlock()
-			return files, nil, version
-		}
-		if expected != "" {
-			index.mu.Unlock()
-			return nil, nil, ""
+			return files, nil
 		}
 		if pending := index.refreshing; pending != nil {
 			index.mu.Unlock()
@@ -201,7 +167,7 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			case <-pending:
 				continue
 			case <-ctx.Done():
-				return nil, nil, ""
+				return nil, nil
 			}
 		}
 		done := make(chan struct{})
@@ -218,7 +184,6 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		cancelBuild()
 
 		index.mu.Lock()
-		version = ""
 		var reader *hotDiskIndex
 		if valid && disk != nil {
 			var borrowErr error
@@ -230,16 +195,13 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			}
 		}
 		if valid {
-			if files != nil || disk != nil {
-				version = rand.Text()
-			}
-			index.version = version
+			now := h.now()
 			if index.disk != nil {
 				_ = index.disk.file.Close()
 			}
 			index.disk = disk
 			index.files = files
-			index.expires = h.now().Add(hotIndexTTL)
+			index.expires = now.Add(hotIndexTTL)
 			if disk != nil {
 				index.retainDisk()
 			} else {
@@ -255,9 +217,9 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		index.refreshing = nil
 		close(done)
 		index.mu.Unlock()
-		return files, reader, version
+		return files, reader
 	}
-	return nil, nil, ""
+	return nil, nil
 }
 
 func (h *HotFiles) buildSnapshot(ctx context.Context, source string, maxFiles int) ([]hotIndexEntry, *hotDiskIndex) {

@@ -103,8 +103,8 @@ func (r *Router) withNodeSnapshot(ctx context.Context) context.Context {
 }
 
 // localFiles lists live files sorted by (machine, source, name).
-func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope strata.Scope, after, snapshot string, limit int) (strata.NodeFileListing, error) {
-	req := strata.LocalFilesRequest{TrackSnapshot: true, Snapshot: snapshot, Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
+func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope strata.Scope, after string, limit int) (strata.NodeFileListing, error) {
+	req := strata.LocalFilesRequest{Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
 	req.AfterMachine, req.After, _ = strata.CutFileCursor(after)
 	req.Limit = limit
 	listing, err := r.deps.Nodes.Files(ctx, filter.MachineID, req)
@@ -122,8 +122,8 @@ const localCandidateBatch = 64
 
 // localCandidates reads a bounded batch, leaving one lookahead entry to
 // distinguish a full final batch from one that needs another listing.
-func (r *Router) localCandidates(ctx context.Context, filter strata.Filter, scope strata.Scope, c cursor, warnings *[]strata.NodeWarning) (strata.NodeFileListing, bool, error) {
-	listing, err := r.localFiles(ctx, filter, scope, c.After, c.Snapshot, localCandidateBatch+1)
+func (r *Router) localCandidates(ctx context.Context, filter strata.Filter, scope strata.Scope, after string, warnings *[]strata.NodeWarning) (strata.NodeFileListing, bool, error) {
+	listing, err := r.localFiles(ctx, filter, scope, after, localCandidateBatch+1)
 	if err != nil {
 		return listing, false, err
 	}
@@ -132,19 +132,19 @@ func (r *Router) localCandidates(ctx context.Context, filter strata.Filter, scop
 			*warnings = append(*warnings, warning)
 		}
 	}
-	listing.Files = listing.Files[skipLocal(listing.Files, c):]
+	listing.Files = listing.Files[skipLocal(listing.Files, after):]
 	more := len(listing.Files) > localCandidateBatch
 	listing.Files = listing.Files[:min(len(listing.Files), localCandidateBatch)]
 	return listing, more, nil
 }
 
 // skipLocal returns the index of the first local file after the cursor.
-func skipLocal(files []strata.FileInfo, c cursor) int {
-	if c.After == "" {
+func skipLocal(files []strata.FileInfo, after string) int {
+	if after == "" {
 		return 0
 	}
-	i, _ := slices.BinarySearchFunc(files, c.After, compareLocalCursor)
-	if i < len(files) && compareLocalCursor(files[i], c.After) == 0 {
+	i, _ := slices.BinarySearchFunc(files, after, compareLocalCursor)
+	if i < len(files) && compareLocalCursor(files[i], after) == 0 {
 		i++
 	}
 	return i

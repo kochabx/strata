@@ -199,8 +199,6 @@ func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (
 		TimeRange: strata.TimeRange{Start: req.GetStartUnix(), End: req.GetEndUnix()},
 	}
 	request.After = string(req.GetAfter())
-	request.Snapshot = req.GetSnapshot()
-	request.TrackSnapshot = req.GetTrackSnapshot()
 	request.IncludeFingerprint = req.GetIncludeFingerprint()
 	pageSize := int(min(req.GetPageSize(), fileListPageSize))
 	if pageSize > 0 {
@@ -222,12 +220,6 @@ func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (
 	out := &pb.ListFilesResponse{Files: make([]*pb.FileInfo, len(files)), Next: next}
 	for i, f := range files {
 		out.Files[i] = fileToPB(f)
-		if version := page.Snapshots[f.Source]; version != "" {
-			if out.SourceSnapshots == nil {
-				out.SourceSnapshots = make(map[string]string)
-			}
-			out.SourceSnapshots[f.Source] = version
-		}
 	}
 	return out, nil
 }
@@ -263,7 +255,7 @@ func toFault(err error) error {
 	switch {
 	case errors.Is(err, strata.ErrNotFound):
 		return fault.NotFound(message)
-	case errors.Is(err, strata.ErrFileSnapshotExpired):
+	case errors.Is(err, strata.ErrOnlineFileChanged):
 		return status.Error(codes.FailedPrecondition, message)
 	case errors.Is(err, strata.ErrInvalidInput):
 		return fault.InvalidArgument(message)

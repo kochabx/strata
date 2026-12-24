@@ -3,10 +3,14 @@ package query
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/kochabx/strata/internal/content"
 	"github.com/kochabx/strata/internal/strata"
 )
@@ -68,24 +72,32 @@ func skipped(scan strata.ScanResult, err error, skip int64) (strata.ScanResult, 
 	return scan, err
 }
 
-// searchLocal scans stable candidate batches in machine, source and file order.
+// searchLocal enumerates live paths in machine, source and file order.
 func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, page *pageBudget, result *SearchResult) (*cursor, error) {
 	if r.deps.Nodes == nil {
 		return nil, errLocalUnavailable
 	}
 	ctx = r.withNodeSnapshot(ctx)
+	if c.File != "" && (c.FileIdentity != "" || c.Pos != (strata.ScanPosition{}) || c.Skip > 0) {
+		next, err := r.resumeLocalFile(ctx, req, c, page, result)
+		if next != nil || err != nil {
+			return next, err
+		}
+		history := c.ResumedFiles
+		if c.FileIdentity != "" {
+			history = appendResumedFile(history, localRotationKey(c.File, c.FileIdentity))
+		}
+		c = cursor{Phase: strata.LocationLocal, After: c.File, ResumedFiles: history}
+	}
 	for {
-		listing, more, err := r.localCandidates(ctx, req.Filter, req.Scope, c, &result.Warnings)
+		listing, more, err := r.localCandidates(ctx, req.Filter, req.Scope, c.After, &result.Warnings)
 		if err != nil {
 			return nil, err
 		}
-		files := listing.Files
-		if c.FileSnapshot != "" && !slices.ContainsFunc(files, func(f strata.FileInfo) bool {
-			return localKey(f) == c.File && listing.SnapshotOf(f) == c.FileSnapshot
-		}) {
-			return nil, strata.ErrFileSnapshotExpired
+		if len(listing.Files) > 0 && page.exhausted() {
+			return &cursor{Phase: strata.LocationLocal, After: c.After, ResumedFiles: c.ResumedFiles}, nil
 		}
-		jobs, after := r.localScanJobs(ctx, req, c, files, listing, &result.Warnings)
+		jobs, after := r.localScanJobs(ctx, req, c, listing.Files, &result.Warnings)
 		if len(jobs) > 0 {
 			resume, err := r.runPage(ctx, jobs, page, result)
 			if err != nil || resume != nil {
@@ -102,29 +114,84 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 	}
 }
 
-func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor, files []strata.FileInfo, listing strata.NodeFileListing, warnings *[]strata.NodeWarning) ([]*scanJob, cursor) {
+// Resolve the path separately so directory churn and the candidate batch limit
+// cannot displace the unfinished file. The scan verifies the opened identity.
+func (r *Router) resumeLocalFile(ctx context.Context, req SearchRequest, c cursor, page *pageBudget, result *SearchResult) (*cursor, error) {
+	machine, relative, machineOK := strata.CutFileCursor(c.File)
+	source, name, fileOK := strata.CutFileCursor(relative)
+	if !machineOK || !fileOK || machine == "" || source == "" || name == "" ||
+		(req.Filter.MachineID != "" && req.Filter.MachineID != machine) ||
+		(req.Filter.SourceName != "" && req.Filter.SourceName != source) ||
+		(req.Filter.Name != "" && req.Filter.Name != name) || !strings.Contains(name, req.Filter.Contains) {
+		return nil, fmt.Errorf("%w: invalid local search cursor", strata.ErrInvalidInput)
+	}
+	if err := strata.PrincipalFrom(ctx).CheckSource(source); err != nil {
+		return nil, err
+	}
+	file := strata.FileInfo{Location: strata.LocationLocal, MachineID: machine, Source: source, Name: name}
+	if c.FileIdentity != "" {
+		return r.runPage(ctx, []*scanJob{r.localScanJob(req, file, c)}, page, result)
+	}
+	err := errors.New("cannot resume online file without its identity; restart the search for this file")
+	page.append(result, searched(file, strata.ScanResult{}, err), c)
+	return nil, nil
+}
+
+const maxResumedFiles = 16
+
+func appendResumedFile(history []string, key string) []string {
+	if key == "" || slices.Contains(history, key) {
+		return history
+	}
+	if len(history) >= maxResumedFiles {
+		history = history[len(history)-maxResumedFiles+1:]
+	}
+	return append(slices.Clone(history), key)
+}
+
+// Use the opened inode identity without the size-dependent prefix checkpoint.
+// Include the directory so aliases in other sources or directories stay visible.
+func localRotationKey(fileKey, identity string) string {
+	inode, _, ok := strings.Cut(identity, "/")
+	if !ok || inode == "" {
+		return ""
+	}
+	machine, relative, _ := strata.CutFileCursor(fileKey)
+	source, name, _ := strata.CutFileCursor(relative)
+	directory := strata.LocalFileCursor(machine, strata.LocalFileCursor(source, path.Dir(name)))
+	return strconv.FormatUint(xxhash.Sum64String(strata.LocalFileCursor(directory, inode)), 36)
+}
+
+func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor, files []strata.FileInfo, warnings *[]strata.NodeWarning) ([]*scanJob, cursor) {
 	copies := r.archivedCopies(ctx, req.Scope, req.Filter, files, warnings)
 	var jobs []*scanJob
+	after := c.After
 	for _, f := range files {
-		key, snapshot := localKey(f), listing.SnapshotOf(f)
-		at := cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot, File: key, FileSnapshot: snapshot}
-		if key == c.File {
-			at.Pos, at.Skip = c.Pos, c.Skip
-		}
-		c.After, c.Snapshot = key, snapshot
-		if copies[archiveIdentity(f)] || (f.Size == 0 && key != c.File) {
+		key := localKey(f)
+		at := cursor{Phase: strata.LocationLocal, After: after, File: key, ResumedFiles: c.ResumedFiles}
+		after = key
+		if copies[archiveIdentity(f)] || f.Size == 0 {
 			continue
 		}
-		jobs = append(jobs, &scanJob{
-			file: f,
-			at:   at,
-			run: func(ctx context.Context, limit int, at cursor) (strata.ScanResult, error) {
-				scan, err := r.deps.Nodes.Scan(ctx, f.MachineID, r.localScan(scanLimit(req, limit, at.Skip), f, at.Pos, at.Skip))
-				return skipped(scan, err, at.Skip)
-			},
-		})
+		jobs = append(jobs, r.localScanJob(req, f, at))
 	}
-	return jobs, cursor{Phase: strata.LocationLocal, After: c.After, Snapshot: c.Snapshot}
+	return jobs, cursor{Phase: strata.LocationLocal, After: after, ResumedFiles: c.ResumedFiles}
+}
+
+func (r *Router) localScanJob(req SearchRequest, f strata.FileInfo, at cursor) *scanJob {
+	return &scanJob{
+		file: f,
+		at:   at,
+		run: func(ctx context.Context, limit int, at cursor) (strata.ScanResult, error) {
+			request := r.localScan(scanLimit(req, limit, at.Skip), f, at.Pos, at.Skip)
+			request.FileIdentity = at.FileIdentity
+			scan, err := r.deps.Nodes.Scan(ctx, f.MachineID, request)
+			if err == nil && at.FileIdentity != "" && scan.FileIdentity != at.FileIdentity {
+				return strata.ScanResult{}, strata.ErrOnlineFileChanged
+			}
+			return skipped(scan, err, at.Skip)
+		},
+	}
 }
 
 // searchArchived scans archives from c in batches until none are left or

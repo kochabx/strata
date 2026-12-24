@@ -15,8 +15,8 @@ import (
 // it freezes the time window and binds the query by hash.
 type cursor struct {
 	Version      int                 `json:"v"`
-	Snapshot     string              `json:"s,omitzero"`
-	FileSnapshot string              `json:"fs,omitzero"`
+	FileIdentity string              `json:"fi,omitzero"`
+	ResumedFiles []string            `json:"rf,omitzero"`
 	Phase        strata.Location     `json:"p"`
 	After        string              `json:"k,omitzero"` // local: key of the last finished file
 	Archive      string              `json:"a,omitzero"` // archived: page cursor after the last finished file
@@ -33,7 +33,16 @@ const cursorVersion = 1
 
 func (c cursor) encode() string {
 	c.Version = cursorVersion
+	// A local in-file continuation advances from File after it finishes.
+	if c.Phase == strata.LocationLocal && c.File != "" &&
+		(c.FileIdentity != "" || c.Pos != (strata.ScanPosition{}) || c.Skip > 0) {
+		c.After = ""
+	}
 	data, _ := json.Marshal(c)
+	for base64.RawURLEncoding.EncodedLen(len(data)) > maxCursorBytes && len(c.ResumedFiles) != 0 {
+		c.ResumedFiles = c.ResumedFiles[1:]
+		data, _ = json.Marshal(c)
+	}
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
@@ -51,7 +60,7 @@ func decodeCursor(value string) (cursor, error) {
 		return c, invalid
 	}
 	if c.Version != cursorVersion {
-		return c, strata.ErrFileSnapshotExpired
+		return c, invalid
 	}
 	switch c.Phase {
 	case strata.LocationLocal, strata.LocationArchived:
