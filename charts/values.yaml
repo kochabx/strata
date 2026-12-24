@@ -6,7 +6,7 @@ mode: hybrid
 image:
   repository: docker.io/kochabx/strata
   tag: latest
-  pullPolicy: IfNotPresent
+  pullPolicy: Always
 imagePullSecrets: []
 existingSecret: strata
 service:
