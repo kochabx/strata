@@ -64,6 +64,7 @@ const serverInstructions = `Strata provides read-only access to live and archive
 Tool selection:
 - list_sources (or strata://sources): discover allowed sources and live nodes first when source names are unknown.
 - list_files: locate files by name, path fragment, source, or time window.
+- inspect_schema: sample a file's trailing lines to discover JSON field names and candidate timestamp fields before calling aggregate_content.
 - aggregate_content: compute distributions, Top-N rankings, error counts, and time-bucketed trends server-side. ALWAYS use aggregate_content instead of paging raw lines when the user asks for counts, breakdowns, or statistics.
 - search_content: inspect matching lines across files. Use output_mode="files_only" on broad searches to gauge file spread and match volume first; pass fields=[...] on JSON logs to drop irrelevant fields and reduce payload size.
 - read_file: read a known file by range (from/count) or end (tail). Responses are byte-budgeted; follow next_from to continue reading forward, and note tail returns the newest lines that fit the budget.
@@ -90,6 +91,7 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	}
 	t.registerSourceTools(server)
 	t.registerFileTools(server)
+	t.registerInspectTool(server)
 	t.registerAggregateTool(server, opts.OnlineOnly)
 	searchTool := &mcpsdk.Tool{
 		Name: toolSearchContent,

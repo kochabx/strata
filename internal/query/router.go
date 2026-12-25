@@ -22,6 +22,8 @@ type Config struct {
 	Redactor         *content.Redactor
 	// SearchConcurrency bounds files scanned at once in one search page.
 	SearchConcurrency int
+	// SourceTime configures per-source default timestamp fields and layouts.
+	SourceTime map[string]strata.TimeConfig
 }
 
 // Deps are the router's adapters; Objects, Nodes, Thaw and Jobs may be nil

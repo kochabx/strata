@@ -1106,4 +1106,43 @@ func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 	if len(aggRes.Buckets) != 4 || aggRes.Buckets[0].Count != 2 || aggRes.Buckets[0].Key["url"] != "/api/order" {
 		t.Fatalf("unexpected aggregate buckets: %+v", aggRes.Buckets)
 	}
+
+	// 3. Aggregate with time_bucket and no time_field fails fast when neither request nor source sets it.
+	if _, err := router.Aggregate(t.Context(), AggregateRequest{
+		Scope:  strata.ScopeLocal,
+		Filter: strata.Filter{SourceName: "logs"},
+		Spec: strata.AggregateSpec{
+			GroupBy:    []string{"url"},
+			TimeBucket: "1h",
+		},
+	}); !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput without time_field, got %v", err)
+	}
+
+	// 4. Aggregate with Config.SourceTime resolves time_field without passing it in the request.
+	configuredRouter := NewRouter(Config{
+		Mode: strata.ModeHybrid,
+		SourceTime: map[string]strata.TimeConfig{
+			"logs": {Field: "ts", Layout: time.RFC3339},
+		},
+	}, Deps{
+		Archives: arch,
+		Objects:  objs,
+		Nodes:    NewLocalNodes(local),
+	})
+	configuredRes, err := configuredRouter.Aggregate(t.Context(), AggregateRequest{
+		Scope:  strata.ScopeAll,
+		Filter: strata.Filter{SourceName: "logs", TimeRange: strata.TimeRange{Start: 1}},
+		Spec: strata.AggregateSpec{
+			GroupBy:    []string{"url", "errno"},
+			TimeBucket: "1h",
+			TopN:       10,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configuredRes.TotalMatched != 5 || len(configuredRes.Buckets) != 4 {
+		t.Fatalf("unexpected source-configured aggregate result: %+v", configuredRes)
+	}
 }

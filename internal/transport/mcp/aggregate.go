@@ -18,7 +18,7 @@ type aggregateArgs struct {
 	GroupBy       []string `json:"group_by,omitzero" jsonschema:"JSON field paths (e.g. [\"url\", \"errno\", \"method\"]) or virtual fields ($source, $machine, $file) to group by. Supply either group_by or extract_regex"`
 	ExtractRegex  string   `json:"extract_regex,omitzero" jsonschema:"RE2 regex with named capture groups (?P<name>...) for non-JSON text logs. Supply either extract_regex or group_by"`
 	TimeBucket    string   `json:"time_bucket,omitzero" jsonschema:"Optional time bucket duration (e.g. 1m, 5m, 15m, 1h, 6h, 1d) to add $time_bucket dimension"`
-	TimeField     string   `json:"time_field,omitzero" jsonschema:"Optional JSON timestamp field name for time_bucket (defaults to ts/timestamp/time or leading line timestamp)"`
+	TimeField     string   `json:"time_field,omitzero" jsonschema:"JSON timestamp field path (or extract_regex named group) for time_bucket. Required when time_bucket is set unless configured on the source; use inspect_schema or read_file to discover field names"`
 	TopN          int      `json:"top_n,omitzero"`
 	IncludeSample bool     `json:"include_sample,omitzero" jsonschema:"Include one redacted sample line per bucket"`
 }

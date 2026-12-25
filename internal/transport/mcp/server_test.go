@@ -146,7 +146,7 @@ func TestToolSetIsReadOnlyByDefault(t *testing.T) {
 		}
 	}
 	// Status and thaw are CLI operations, never agent tools.
-	if got := strings.Join(names, ","); got != "aggregate_content,list_files,list_sources,read_file,search_content" {
+	if got := strings.Join(names, ","); got != "aggregate_content,inspect_schema,list_files,list_sources,read_file,search_content" {
 		t.Fatalf("tools=%s", got)
 	}
 }

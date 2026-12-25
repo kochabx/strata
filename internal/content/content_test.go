@@ -669,34 +669,41 @@ func TestAggregateTimeBucketAndParseTimestamp(t *testing.T) {
 		t.Fatalf("explicit REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
 	}
 
-	// 2. Auto-detected REQUEST_DATE without time_field, even when "time" is a numeric latency.
-	extAuto, err := CompileExtractor(strata.AggregateSpec{
+	// 2. time_bucket without time_field or source config fails fast with ErrInvalidInput.
+	if _, err := CompileExtractor(strata.AggregateSpec{
 		GroupBy:    []string{"URL"},
 		TimeBucket: "1h",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	vals, ok = extAuto.Extract(`{"URL":"/b","time":0.045,"REQUEST_DATE":"2026-12-25 16:45:10"}`, ExtractMeta{})
-	if !ok || !reflect.DeepEqual(vals, []string{"/b", "2026-12-25T16:00:00Z"}) {
-		t.Fatalf("auto-detected REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
+	}); !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput without time_field, got %v", err)
 	}
 
-	// 3. extract_regex with JSON REQUEST_DATE and plain-text 2-token timestamp.
-	reExt, err := CompileExtractor(strata.AggregateSpec{
-		ExtractRegex: `URL=(?P<url>\S+)`,
-		TimeBucket:   "15m",
+	// 3. Per-source TimeConfig resolves REQUEST_DATE + layout and ignores numeric "time": 0.045.
+	extSource, err := CompileExtractorWithSources(strata.AggregateSpec{
+		GroupBy:    []string{"URL"},
+		TimeBucket: "1h",
+	}, map[string]strata.TimeConfig{
+		"gateway": {Field: "REQUEST_DATE", Layout: "2006-01-02 15:04:05"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	vals, ok = reExt.Extract(`{"msg":"URL=/c ok","REQUEST_DATE":"2026-12-25T16:22:00Z"}`, ExtractMeta{})
-	if !ok || !reflect.DeepEqual(vals, []string{"/c", "2026-12-25T16:15:00Z"}) {
-		t.Fatalf("extract_regex with JSON REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
+	vals, ok = extSource.Extract(`{"URL":"/b","time":0.045,"REQUEST_DATE":"2026-12-25 16:45:10"}`, ExtractMeta{Source: "gateway"})
+	if !ok || !reflect.DeepEqual(vals, []string{"/b", "2026-12-25T16:00:00Z"}) {
+		t.Fatalf("source-configured REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
+	}
+
+	// 4. extract_regex with named capture group (?P<ts>...) and explicit TimeField.
+	reExt, err := CompileExtractor(strata.AggregateSpec{
+		ExtractRegex: `^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \S+ URL=(?P<url>\S+)`,
+		TimeBucket:   "15m",
+		TimeField:    "ts",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	vals, ok = reExt.Extract(`2026-12-25 16:22:00 INFO URL=/d`, ExtractMeta{})
-	if !ok || !reflect.DeepEqual(vals, []string{"/d", "2026-12-25T16:15:00Z"}) {
-		t.Fatalf("extract_regex with 2-token leading timestamp failed: ok=%v vals=%v", ok, vals)
+	if !ok || !reflect.DeepEqual(vals, []string{"2026-12-25 16:22:00", "/d", "2026-12-25T16:15:00Z"}) {
+		t.Fatalf("extract_regex with named ts group failed: ok=%v vals=%v", ok, vals)
 	}
 
 	// 4. parseTimestamp formats
@@ -765,5 +772,21 @@ func TestScanFieldsWithRedactorPrefixedAndTruncatedJSON(t *testing.T) {
 	}
 	if res.Hits[2].Fields["URL"] != "/api/huge" {
 		t.Fatalf("truncated JSON hit missing URL: %+v", res.Hits[2].Fields)
+	}
+}
+
+func TestInspectSample(t *testing.T) {
+	summary := InspectSample([]string{
+		`{"URL":"/api/a","time":0.045,"REQUEST_DATE":"2026-12-25 16:45:10","errno":200}`,
+		`{"URL":"/api/b","time":0.012,"REQUEST_DATE":"2026-12-25 16:46:10","errno":500}`,
+	})
+	if summary.Format != "json" || summary.SampledLines != 2 || summary.JSONLines != 2 {
+		t.Fatalf("unexpected format/counts: %+v", summary)
+	}
+	if len(summary.TimeCandidates) != 1 || summary.TimeCandidates[0].Field != "REQUEST_DATE" || summary.TimeCandidates[0].Matches != 2 {
+		t.Fatalf("expected only REQUEST_DATE as time candidate (numeric time excluded), got %+v", summary.TimeCandidates)
+	}
+	if len(summary.Fields) != 4 {
+		t.Fatalf("expected 4 fields, got %+v", summary.Fields)
 	}
 }

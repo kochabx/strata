@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,9 +70,36 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 	if err := req.Filter.Validate(); err != nil {
 		return AggregateResult{}, err
 	}
-	extractor, err := content.CompileExtractor(req.Spec)
-	if err != nil {
-		return AggregateResult{}, err
+	if strings.TrimSpace(req.Spec.TimeBucket) != "" && strings.TrimSpace(req.Spec.TimeField) == "" && req.Filter.SourceName != "" {
+		if tc := r.cfg.SourceTime[req.Filter.SourceName]; tc.Field != "" {
+			req.Spec.TimeField = tc.Field
+		}
+	}
+	var extractor *content.Extractor
+	var aggKeys []string
+	if strings.TrimSpace(req.Spec.TimeBucket) != "" && strings.TrimSpace(req.Spec.TimeField) == "" && len(r.cfg.SourceTime) == 0 {
+		localNodes, isLocal := r.deps.Nodes.(*LocalNodes)
+		hasLocalSourceTime := false
+		if isLocal {
+			if stp, ok := localNodes.local.store.(sourceTimeProvider); ok && len(stp.SourceTimes()) > 0 {
+				hasLocalSourceTime = true
+			}
+		}
+		if r.deps.Nodes == nil || (isLocal && !hasLocalSourceTime) || req.Scope.Includes(strata.LocationArchived) {
+			return AggregateResult{}, fmt.Errorf("%w: time_bucket requires time_field (specify time_field or configure time.field on the source)", strata.ErrInvalidInput)
+		}
+		var err error
+		aggKeys, err = content.AggregateKeys(req.Spec)
+		if err != nil {
+			return AggregateResult{}, err
+		}
+	} else {
+		var err error
+		extractor, err = content.CompileExtractorWithSources(req.Spec, r.cfg.SourceTime)
+		if err != nil {
+			return AggregateResult{}, err
+		}
+		aggKeys = extractor.Keys()
 	}
 	req.Spec.MaxGroups = cmp.Or(req.Spec.MaxGroups, strata.DefaultMaxGroups)
 	if req.Spec.MaxGroups < 1 || req.Spec.MaxGroups > strata.MaxGroupsLimit {
@@ -105,7 +133,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 
 	softDeadline := aggregateDeadline(ctx)
 
-	agg := content.NewAggregator(extractor.Keys(), req.Spec.MaxGroups, req.Spec.IncludeSample)
+	agg := content.NewAggregator(aggKeys, req.Spec.MaxGroups, req.Spec.IncludeSample)
 	var stats strata.QueryStats
 	var warnings []strata.NodeWarning
 	var seenFingerprints map[strata.ArchiveIdentity]struct{}

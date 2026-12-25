@@ -82,6 +82,31 @@ func (h *HotFiles) Sources() []string {
 	return slices.Clone(h.sourceNames)
 }
 
+// SourceTime returns the configured time schema for source, if any.
+func (h *HotFiles) SourceTime(source string) strata.TimeConfig {
+	cfg, ok := h.sources[source]
+	if !ok {
+		return strata.TimeConfig{}
+	}
+	return cfg.Time
+}
+
+// SourceTimes returns the configured time schemas keyed by source name for all
+// sources with a non-empty time field.
+func (h *HotFiles) SourceTimes() map[string]strata.TimeConfig {
+	var out map[string]strata.TimeConfig
+	for name, cfg := range h.sources {
+		if cfg.Time.Field == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]strata.TimeConfig)
+		}
+		out[name] = cfg.Time
+	}
+	return out
+}
+
 // openRoot returns the sandbox root and, for single-file sources, the file name.
 func (h *HotFiles) openRoot(source string) (*os.Root, string, error) {
 	config, ok := h.sources[source]

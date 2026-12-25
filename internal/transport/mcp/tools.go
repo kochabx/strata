@@ -21,6 +21,7 @@ const (
 	toolListSources      = "list_sources"
 	toolListFiles        = "list_files"
 	toolReadFile         = "read_file"
+	toolInspectSchema    = "inspect_schema"
 	toolSearchContent    = "search_content"
 	toolAggregateContent = "aggregate_content"
 

@@ -221,27 +221,6 @@ type rawJSONField struct {
 	strValue string
 }
 
-var defaultTimeKeys = []string{
-	"ts",
-	"timestamp",
-	"@timestamp",
-	"time",
-	"datetime",
-	"request_date",
-	"time_local",
-	"date",
-	"created_at",
-}
-
-func canonicalTimeKey(key string) (string, bool) {
-	for _, candidate := range defaultTimeKeys {
-		if strings.EqualFold(key, candidate) {
-			return candidate, true
-		}
-	}
-	return "", false
-}
-
 // Extractor extracts grouping dimensions from matching log lines.
 type Extractor struct {
 	keys       []string
@@ -250,14 +229,65 @@ type Extractor struct {
 	namedIdx   []int
 	timeBucket time.Duration
 	timeField  string
+	timeLayout string
 	needsJSON  bool
 	fieldTree  *fieldNode
 	timeTree   *fieldNode
-	detectTime bool
+	bySource   map[string]*Extractor
+}
+
+// AggregateKeys validates the grouping and time_bucket parts of spec and
+// returns the ordered dimension names without requiring time_field.
+func AggregateKeys(spec strata.AggregateSpec) ([]string, error) {
+	ext, err := compileBaseExtractor(spec, strings.TrimSpace(spec.TimeField), "")
+	if err != nil {
+		return nil, err
+	}
+	return ext.keys, nil
 }
 
 // CompileExtractor validates spec and builds a reusable line Extractor.
 func CompileExtractor(spec strata.AggregateSpec) (*Extractor, error) {
+	return CompileExtractorWithSources(spec, nil)
+}
+
+// CompileExtractorWithSources validates spec and builds a reusable line Extractor,
+// resolving per-source time schemas when spec.TimeField is empty.
+func CompileExtractorWithSources(spec strata.AggregateSpec, sourceTime map[string]strata.TimeConfig) (*Extractor, error) {
+	timeField := strings.TrimSpace(spec.TimeField)
+	ext, err := compileBaseExtractor(spec, timeField, "")
+	if err != nil {
+		return nil, err
+	}
+	if ext.timeBucket > 0 && timeField == "" {
+		var valid map[string]strata.TimeConfig
+		for src, tc := range sourceTime {
+			if field := strings.TrimSpace(tc.Field); field != "" {
+				if valid == nil {
+					valid = make(map[string]strata.TimeConfig)
+				}
+				valid[src] = strata.TimeConfig{
+					Field:  field,
+					Layout: strings.TrimSpace(tc.Layout),
+				}
+			}
+		}
+		if len(valid) == 0 {
+			return nil, fmt.Errorf("%w: time_bucket requires time_field (specify time_field or configure time.field on the source)", strata.ErrInvalidInput)
+		}
+		ext.bySource = make(map[string]*Extractor, len(valid))
+		for src, tc := range valid {
+			sub, err := compileBaseExtractor(spec, tc.Field, tc.Layout)
+			if err != nil {
+				return nil, err
+			}
+			ext.bySource[src] = sub
+		}
+	}
+	return ext, nil
+}
+
+func compileBaseExtractor(spec strata.AggregateSpec, timeField, timeLayout string) (*Extractor, error) {
 	hasGroup := len(spec.GroupBy) > 0
 	hasRegex := strings.TrimSpace(spec.ExtractRegex) != ""
 	if hasGroup == hasRegex {
@@ -268,7 +298,8 @@ func CompileExtractor(spec strata.AggregateSpec) (*Extractor, error) {
 	}
 
 	ext := &Extractor{
-		timeField: strings.TrimSpace(spec.TimeField),
+		timeField:  timeField,
+		timeLayout: timeLayout,
 	}
 	if tb := strings.TrimSpace(spec.TimeBucket); tb != "" {
 		dur, err := parseTimeBucket(tb)
@@ -306,7 +337,6 @@ func CompileExtractor(spec strata.AggregateSpec) (*Extractor, error) {
 		if len(jsonWanted) > 0 {
 			ext.fieldTree = buildFieldTree(jsonWanted)
 		}
-		ext.detectTime = ext.timeBucket > 0 && ext.timeField == ""
 	} else {
 		re, err := regexp.Compile(spec.ExtractRegex)
 		if err != nil {
@@ -326,12 +356,8 @@ func CompileExtractor(spec strata.AggregateSpec) (*Extractor, error) {
 			return nil, fmt.Errorf("%w: extract_regex supports at most %d named groups", strata.ErrInvalidInput, strata.MaxGroupByFields)
 		}
 		ext.re = re
-		if ext.timeBucket > 0 {
-			if ext.timeField != "" {
-				ext.timeTree = buildFieldTree([]string{ext.timeField})
-			} else {
-				ext.detectTime = true
-			}
+		if ext.timeBucket > 0 && ext.timeField != "" {
+			ext.timeTree = buildFieldTree([]string{ext.timeField})
 		}
 	}
 
@@ -372,6 +398,11 @@ func (e *Extractor) Extract(line string, meta ExtractMeta) ([]string, bool) {
 }
 
 func (e *Extractor) extractWithRedactor(out, rawText string, meta ExtractMeta, redactor *Redactor, source string) ([]string, bool) {
+	if e.bySource != nil {
+		if sub := e.bySource[meta.Source]; sub != nil {
+			return sub.extractWithRedactor(out, rawText, meta, redactor, source)
+		}
+	}
 	values := make([]string, len(e.keys))
 	if e.re != nil {
 		m := e.re.FindStringSubmatch(out)
@@ -381,24 +412,19 @@ func (e *Extractor) extractWithRedactor(out, rawText string, meta ExtractMeta, r
 		for i, idx := range e.namedIdx {
 			values[i] = m[idx]
 		}
-		if e.timeBucket > 0 {
+		if e.timeBucket > 0 && e.timeField != "" {
 			var bucket string
-			if e.timeField != "" {
-				for i := range e.namedIdx {
-					if e.keys[i] == e.timeField {
-						if t, ok := parseTimestamp(values[i]); ok {
-							bucket = t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
-						}
-						break
+			for i := range e.namedIdx {
+				if e.keys[i] == e.timeField {
+					if t, ok := parseTimestampWithLayout(values[i], e.timeLayout); ok {
+						bucket = t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
 					}
+					break
 				}
 			}
-			if bucket == "" {
-				var jsonFields map[string]string
-				if strings.IndexByte(out, '{') >= 0 || (redactor != nil && strings.IndexByte(rawText, '{') >= 0) {
-					jsonFields, _ = e.extractFieldsWithFallback(out, rawText, e.timeTree, e.detectTime, redactor, source)
-				}
-				bucket = e.extractTimeBucket(out, jsonFields)
+			if bucket == "" && e.timeTree != nil && (strings.IndexByte(out, '{') >= 0 || (redactor != nil && strings.IndexByte(rawText, '{') >= 0)) {
+				jsonFields, _ := e.extractFieldsWithFallback(out, rawText, e.timeTree, redactor, source)
+				bucket = e.extractTimeBucket(jsonFields)
 			}
 			values[len(values)-1] = bucket
 		}
@@ -406,10 +432,10 @@ func (e *Extractor) extractWithRedactor(out, rawText string, meta ExtractMeta, r
 	}
 
 	var jsonFields map[string]string
-	if e.needsJSON || (e.timeBucket > 0 && (strings.IndexByte(out, '{') >= 0 || (redactor != nil && strings.IndexByte(rawText, '{') >= 0))) {
+	if e.needsJSON {
 		var status jsonParseStatus
-		jsonFields, status = e.extractFieldsWithFallback(out, rawText, e.fieldTree, e.detectTime, redactor, source)
-		if e.needsJSON && status == jsonParseFailed {
+		jsonFields, status = e.extractFieldsWithFallback(out, rawText, e.fieldTree, redactor, source)
+		if status == jsonParseFailed {
 			return nil, false
 		}
 	}
@@ -427,15 +453,15 @@ func (e *Extractor) extractWithRedactor(out, rawText string, meta ExtractMeta, r
 		}
 	}
 	if e.timeBucket > 0 {
-		values[len(values)-1] = e.extractTimeBucket(out, jsonFields)
+		values[len(values)-1] = e.extractTimeBucket(jsonFields)
 	}
 	return values, true
 }
 
-func (e *Extractor) extractFieldsWithFallback(out, rawText string, tree *fieldNode, detectTime bool, redactor *Redactor, source string) (map[string]string, jsonParseStatus) {
-	jsonFields, status := extractJSONStringsWithTree(out, tree, detectTime)
+func (e *Extractor) extractFieldsWithFallback(out, rawText string, tree *fieldNode, redactor *Redactor, source string) (map[string]string, jsonParseStatus) {
+	jsonFields, status := extractJSONStringsWithTree(out, tree)
 	if status != jsonParseComplete && redactor != nil && rawText != "" && rawText != out {
-		rawFields, rawStatus := extractJSONRawWithTree(rawText, tree, detectTime)
+		rawFields, rawStatus := extractJSONRawWithTree(rawText, tree)
 		if rawStatus > status || (rawStatus == status && len(rawFields) > len(jsonFields)) {
 			redacted := make(map[string]string, len(rawFields))
 			for k, rf := range rawFields {
@@ -470,46 +496,19 @@ func redactJSONField(redactor *Redactor, source, leafKey, rawVal, strVal string)
 	return redactor.Output(source, strVal)
 }
 
-func (e *Extractor) extractTimeBucket(line string, jsonFields map[string]string) string {
-	if e.timeField != "" {
-		if jsonFields == nil {
-			return ""
-		}
-		raw := jsonFields[e.timeField]
-		if raw == "" {
-			return ""
-		}
-		t, ok := parseTimestamp(raw)
-		if !ok {
-			return ""
-		}
-		return t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
+func (e *Extractor) extractTimeBucket(jsonFields map[string]string) string {
+	if e.timeField == "" || jsonFields == nil {
+		return ""
 	}
-	if jsonFields != nil {
-		for _, candidate := range defaultTimeKeys {
-			if v := jsonFields[candidate]; v != "" {
-				if t, ok := parseTimestamp(v); ok {
-					return t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
-				}
-			}
-		}
+	raw := jsonFields[e.timeField]
+	if raw == "" {
+		return ""
 	}
-	// Try leading whitespace-delimited timestamp token(s) on plain-text lines.
-	trimmed := strings.TrimSpace(line)
-	if first, rest, hasRest := strings.Cut(trimmed, " "); first != "" {
-		if t, ok := parseTimestamp(first); ok {
-			return t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
-		}
-		if hasRest {
-			second, _, _ := strings.Cut(strings.TrimLeft(rest, " \t"), " ")
-			if second != "" {
-				if t, ok := parseTimestamp(first + " " + second); ok {
-					return t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
-				}
-			}
-		}
+	t, ok := parseTimestampWithLayout(raw, e.timeLayout)
+	if !ok {
+		return ""
 	}
-	return ""
+	return t.UTC().Truncate(e.timeBucket).Format(time.RFC3339)
 }
 
 var extraTimestampLayouts = []string{
@@ -525,14 +524,30 @@ var extraTimestampLayouts = []string{
 	time.RFC1123,
 }
 
-func parseTimestamp(raw string) (time.Time, bool) {
-	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return t, true
-	}
-	for _, layout := range extraTimestampLayouts {
+func parseTimestampWithLayout(raw, layout string) (time.Time, bool) {
+	if layout != "" {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t, true
 		}
+	}
+	return parseTimestamp(raw)
+}
+
+func parseFormattedTimestamp(raw string) (time.Time, string, bool) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, time.RFC3339Nano, true
+	}
+	for _, layout := range extraTimestampLayouts {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, layout, true
+		}
+	}
+	return time.Time{}, "", false
+}
+
+func parseTimestamp(raw string) (time.Time, bool) {
+	if t, _, ok := parseFormattedTimestamp(raw); ok {
+		return t, true
 	}
 	if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 1_000_000_000 {
 		switch {
@@ -554,7 +569,7 @@ func parseTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func extractJSONStringsWithTree(line string, tree *fieldNode, detectTime bool) (map[string]string, jsonParseStatus) {
+func extractJSONStringsWithTree(line string, tree *fieldNode) (map[string]string, jsonParseStatus) {
 	trimmed := strings.TrimSpace(line)
 	idx := strings.IndexByte(trimmed, '{')
 	if idx < 0 {
@@ -562,7 +577,7 @@ func extractJSONStringsWithTree(line string, tree *fieldNode, detectTime bool) (
 	}
 	dec := jsontext.NewDecoder(strings.NewReader(trimmed[idx:]))
 	out := make(map[string]string)
-	err := extractObjectWith(dec, tree, "", detectTime, false, func(fullKey, _, _, strVal string) {
+	err := extractObjectWith(dec, tree, "", false, func(fullKey, _, _, strVal string) {
 		out[fullKey] = strVal
 	})
 	if err == nil {
@@ -574,7 +589,7 @@ func extractJSONStringsWithTree(line string, tree *fieldNode, detectTime bool) (
 	return nil, jsonParseFailed
 }
 
-func extractJSONRawWithTree(line string, tree *fieldNode, detectTime bool) (map[string]rawJSONField, jsonParseStatus) {
+func extractJSONRawWithTree(line string, tree *fieldNode) (map[string]rawJSONField, jsonParseStatus) {
 	trimmed := strings.TrimSpace(line)
 	idx := strings.IndexByte(trimmed, '{')
 	if idx < 0 {
@@ -582,7 +597,7 @@ func extractJSONRawWithTree(line string, tree *fieldNode, detectTime bool) (map[
 	}
 	dec := jsontext.NewDecoder(strings.NewReader(trimmed[idx:]))
 	out := make(map[string]rawJSONField)
-	err := extractObjectWith(dec, tree, "", detectTime, true, func(fullKey, leafKey, rawVal, strVal string) {
+	err := extractObjectWith(dec, tree, "", true, func(fullKey, leafKey, rawVal, strVal string) {
 		out[fullKey] = rawJSONField{
 			leafKey:  leafKey,
 			rawValue: rawVal,
@@ -602,7 +617,6 @@ func extractObjectWith(
 	dec *jsontext.Decoder,
 	node *fieldNode,
 	prefix string,
-	detectTime bool,
 	wantRaw bool,
 	emit func(fullKey, leafKey, rawVal, strVal string),
 ) error {
@@ -620,12 +634,7 @@ func extractObjectWith(
 		if node != nil {
 			child = node.children[key]
 		}
-		var timeCanonical string
-		var isTime bool
-		if detectTime && prefix == "" {
-			timeCanonical, isTime = canonicalTimeKey(key)
-		}
-		if child == nil && !isTime {
+		if child == nil {
 			if err := dec.SkipValue(); err != nil {
 				return err
 			}
@@ -635,24 +644,21 @@ func extractObjectWith(
 		if prefix != "" {
 			fullKey = prefix + "." + key
 		}
-		if child != nil && len(child.children) > 0 && dec.PeekKind() == '{' {
-			if err := extractObjectWith(dec, child, fullKey, false, wantRaw, emit); err != nil {
+		if len(child.children) > 0 && dec.PeekKind() == '{' {
+			if err := extractObjectWith(dec, child, fullKey, wantRaw, emit); err != nil {
 				return err
 			}
 			continue
 		}
-		wantField := (child != nil && child.exact) || isTime
-		if wantField {
+		if child.exact {
 			kind := dec.PeekKind()
 			if kind == '{' || kind == '[' {
 				val, err := dec.ReadValue()
 				if err != nil {
 					return err
 				}
-				if child != nil && child.exact {
-					s := string(val)
-					emit(fullKey, key, s, s)
-				}
+				s := string(val)
+				emit(fullKey, key, s, s)
 				continue
 			}
 			var rawVal, strVal string
@@ -670,12 +676,7 @@ func extractObjectWith(
 				}
 				strVal = tokenAsString(valTok)
 			}
-			if child != nil && child.exact {
-				emit(fullKey, key, rawVal, strVal)
-			}
-			if isTime && (child == nil || !child.exact || timeCanonical != fullKey) {
-				emit(timeCanonical, key, rawVal, strVal)
-			}
+			emit(fullKey, key, rawVal, strVal)
 			continue
 		}
 		if err := dec.SkipValue(); err != nil {

@@ -36,6 +36,12 @@ type ArchivePlan struct {
 	ExcludedRetention time.Duration
 }
 
+// TimeConfig declares how timestamps are extracted from log lines in a source.
+type TimeConfig struct {
+	Field  string `json:"field,omitzero"`
+	Layout string `json:"layout,omitzero"`
+}
+
 // SourceConfig is the validated runtime definition of a log source.
 type SourceConfig struct {
 	Name         string
@@ -47,6 +53,7 @@ type SourceConfig struct {
 	MinAge       time.Duration
 	MinIdle      time.Duration
 	Policy       SourcePolicy
+	Time         TimeConfig
 }
 
 // WithMappingDefaults makes the implicit mappings explicit without changing
@@ -120,6 +127,14 @@ func ValidateReady(minAge, minIdle time.Duration) error {
 	return nil
 }
 
+// ValidateTime checks that time.layout is only set when time.field is present.
+func ValidateTime(tc TimeConfig) error {
+	if strings.TrimSpace(tc.Layout) != "" && strings.TrimSpace(tc.Field) == "" {
+		return fmt.Errorf("%w: time.layout requires time.field", ErrInvalidInput)
+	}
+	return nil
+}
+
 func (p SourcePolicy) Validate() error {
 	if p.Compressed && p.CompressionLevel != nil && (*p.CompressionLevel < MinCompressionLevel || *p.CompressionLevel > MaxCompressionLevel) {
 		return fmt.Errorf("%w: invalid zstd level", ErrInvalidInput)
@@ -157,6 +172,7 @@ func ValidateSources(sources []SourceConfig) error {
 			ValidateDisplay(source.DisplayGroup, source.DisplayMatch),
 			ValidateStore(source.StoreGroup, source.StoreMatch),
 			ValidateReady(source.MinAge, source.MinIdle),
+			ValidateTime(source.Time),
 			source.Policy.Validate(),
 		); err != nil {
 			return fmt.Errorf("sources[%d] (%s): %w", i, source.Name, err)

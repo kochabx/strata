@@ -37,6 +37,10 @@ type HotStore interface {
 	Sources() []string
 }
 
+type sourceTimeProvider interface {
+	SourceTimes() map[string]strata.TimeConfig
+}
+
 // Local defaults bound one hot scan slice when the caller sends none.
 const (
 	defaultScanBytes   = 256 << 20
@@ -447,7 +451,16 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 	if err != nil {
 		return strata.NodeAggregateResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
 	}
-	extractor, err := content.CompileExtractor(req.Spec)
+	var sourceTime map[string]strata.TimeConfig
+	if stp, ok := l.store.(sourceTimeProvider); ok {
+		sourceTime = stp.SourceTimes()
+	}
+	if strings.TrimSpace(req.Spec.TimeBucket) != "" && strings.TrimSpace(req.Spec.TimeField) == "" && req.Source != "" {
+		if sourceTime[req.Source].Field == "" {
+			return strata.NodeAggregateResult{}, fmt.Errorf("%w: time_bucket requires time_field (specify time_field or configure time.field on source %q)", strata.ErrInvalidInput, req.Source)
+		}
+	}
+	extractor, err := content.CompileExtractorWithSources(req.Spec, sourceTime)
 	if err != nil {
 		return strata.NodeAggregateResult{}, err
 	}

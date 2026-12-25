@@ -581,3 +581,20 @@ func TestRemovedMCPSettingsRejected(t *testing.T) {
 		t.Fatalf("removed MCP config: %v", err)
 	}
 }
+
+func TestSourceTimeConfiguration(t *testing.T) {
+	path := writeConfig(t, "mode: online\nsources:\n  - name: gateway\n    path: /tmp\n    time:\n      field: REQUEST_DATE\n      layout: '2006-01-02 15:04:05'\n")
+	cfg, err := Load(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Sources[0].Domain().Time
+	if got.Field != "REQUEST_DATE" || got.Layout != "2006-01-02 15:04:05" {
+		t.Fatalf("unexpected source time config: %+v", got)
+	}
+
+	invalidPath := writeConfig(t, "mode: online\nsources:\n  - name: gateway\n    path: /tmp\n    time:\n      layout: '2006-01-02 15:04:05'\n")
+	if _, err := Load(t.Context(), invalidPath); err == nil {
+		t.Fatal("expected error when time.layout is set without time.field")
+	}
+}

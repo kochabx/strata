@@ -665,3 +665,46 @@ func TestMCPListFilesSinceAndBudgetFallbacks(t *testing.T) {
 		t.Fatalf("expected TotalMatched=21 and bucketSum+OtherCount=21, got %+v", aggRes)
 	}
 }
+
+func TestMCPInspectSchemaAndFailFastTimeBucket(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "gateway.log")
+	body := strings.Join([]string{
+		`{"URL":"/api/a","time":0.021,"REQUEST_DATE":"2026-12-25 16:10:00","errno":200}`,
+		`{"URL":"/api/b","time":0.035,"REQUEST_DATE":"2026-12-25 16:20:00","errno":500}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logPath, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+	session := connect(t, New(router, Options{OnlineOnly: true}))
+
+	// 1. inspect_schema discovers fields and REQUEST_DATE without mistaking numeric "time" for a timestamp.
+	var inspected InspectSchemaResult
+	if resp := call(t, session, "inspect_schema", map[string]any{
+		"source": "api",
+		"name":   "gateway.log",
+	}, &inspected); resp.IsError {
+		t.Fatalf("inspect_schema error: %s", errorText(resp))
+	}
+	if inspected.Schema.Format != "json" || inspected.Schema.JSONLines != 2 {
+		t.Fatalf("unexpected inspect schema: %+v", inspected.Schema)
+	}
+	if len(inspected.Schema.TimeCandidates) != 1 || inspected.Schema.TimeCandidates[0].Field != "REQUEST_DATE" {
+		t.Fatalf("expected REQUEST_DATE candidate, got %+v", inspected.Schema.TimeCandidates)
+	}
+
+	// 2. aggregate_content with time_bucket and no time_field fails fast.
+	if resp := call(t, session, "aggregate_content", map[string]any{
+		"source":      "api",
+		"group_by":    []string{"URL"},
+		"time_bucket": "1h",
+	}, nil); !resp.IsError {
+		t.Fatalf("expected aggregate_content without time_field to fail")
+	}
+}

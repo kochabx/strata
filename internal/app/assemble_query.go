@@ -25,7 +25,7 @@ func initializeQueryRuntime(ctx context.Context, path string) (*query.Router, co
 			return archiveBackend{}, func() {}, nil
 		},
 		func(backend archiveBackend) (*query.Router, func(), error) {
-			return provideCLIRouter(provideQueryConfig(cfg.Query, redactor), cfg.Mode, cfg.Cluster, cfg.Sources,
+			return provideCLIRouter(provideQueryConfig(cfg.Query, cfg.Sources, redactor), cfg.Mode, cfg.Cluster, cfg.Sources,
 				queryReadLimit(cfg.Query), backend.repository, backend.store)
 		},
 	)

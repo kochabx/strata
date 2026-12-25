@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -15,6 +16,12 @@ type Source struct {
 	Ready       Ready            `json:"ready"`
 	Compression CompressionLevel `json:"compression"`
 	Retention   Retention        `json:"retention"`
+	Time        SourceTime       `json:"time"`
+}
+
+type SourceTime struct {
+	Field  string `json:"field"`
+	Layout string `json:"layout"`
 }
 
 type PathMapping struct {
@@ -69,6 +76,10 @@ func (s Source) Domain() strata.SourceConfig {
 			ExcludedRetention: s.Retention.ExcludedMaxAge,
 			Include:           s.Match.Include,
 			Exclude:           s.Match.Exclude,
+		},
+		Time: strata.TimeConfig{
+			Field:  strings.TrimSpace(s.Time.Field),
+			Layout: strings.TrimSpace(s.Time.Layout),
 		},
 	}
 }

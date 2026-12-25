@@ -201,7 +201,7 @@ func (c *Client) Aggregate(ctx context.Context, machineID string, req strata.Nod
 		followingMachine = nodes[1].MachineID
 		nodes = nodes[:1]
 	}
-	ext, err := content.CompileExtractor(req.Spec)
+	aggKeys, err := content.AggregateKeys(req.Spec)
 	if err != nil {
 		return strata.NodeAggregateResult{}, err
 	}
@@ -257,7 +257,7 @@ func (c *Client) Aggregate(ctx context.Context, machineID string, req strata.Nod
 	if err := ctx.Err(); err != nil {
 		return strata.NodeAggregateResult{}, err
 	}
-	agg := content.NewAggregator(ext.Keys(), req.Spec.MaxGroups, req.Spec.IncludeSample)
+	agg := content.NewAggregator(aggKeys, req.Spec.MaxGroups, req.Spec.IncludeSample)
 	out := strata.NodeAggregateResult{}
 	for i, a := range answers {
 		if a.err != nil {

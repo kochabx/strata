@@ -27,7 +27,7 @@ func initializeApp(ctx context.Context, path string) (*app.Application, func(), 
 		return nil, nil, err
 	}
 	metrics := provideRuntimeMetrics(cfg.Sources, deps.backend.repository)
-	queryCfg := provideQueryConfig(cfg.Query, redactor)
+	queryCfg := provideQueryConfig(cfg.Query, cfg.Sources, redactor)
 	router := provideStandaloneRouter(queryCfg, cfg.Mode, deps.local, deps.backend.repository, deps.backend.store, deps.service)
 	http := api.NewHTTPServer(provideRunHTTPConfig(cfg, deps.backend.db, metrics, router, deps.service), provideFileHandler(router))
 	return finishWorkerApplication(cfg.Mode, cfg.Archive, cfg.Sources, deps, metrics, http, cleanup)
@@ -123,7 +123,7 @@ func initializeServer(ctx context.Context, path string) (*app.Application, func(
 			return nil, nil, err
 		}
 	}
-	q, closeQuery, err := provideServerRouter(provideQueryConfig(cfg.Query, redactor), cfg.Mode, cfg.Cluster, backend.repository, backend.store)
+	q, closeQuery, err := provideServerRouter(provideQueryConfig(cfg.Query, cfg.Sources, redactor), cfg.Mode, cfg.Cluster, backend.repository, backend.store)
 	if err != nil {
 		closeBackend()
 		return nil, nil, err

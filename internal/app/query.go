@@ -46,7 +46,18 @@ func provideRedactor(cfg config.Query) (*content.Redactor, error) {
 	return content.NewRedactor(cfg.Redact.Builtins, rules)
 }
 
-func provideQueryConfig(cfg config.Query, redactor *content.Redactor) query.Config {
+func provideQueryConfig(cfg config.Query, sources []config.Source, redactor *content.Redactor) query.Config {
+	var sourceTime map[string]strata.TimeConfig
+	for _, s := range sources {
+		tc := s.Domain().Time
+		if tc.Field == "" {
+			continue
+		}
+		if sourceTime == nil {
+			sourceTime = make(map[string]strata.TimeConfig)
+		}
+		sourceTime[s.Name] = tc
+	}
 	return query.Config{
 		ScanChunkBytes:    cfg.ScanChunkBytes.Int64(),
 		ScanChunkTimeout:  cfg.ScanChunkTimeout,
@@ -54,6 +65,7 @@ func provideQueryConfig(cfg config.Query, redactor *content.Redactor) query.Conf
 		CacheTTL:          cfg.Cache.TTL,
 		Redactor:          redactor,
 		SearchConcurrency: cfg.SearchConcurrency,
+		SourceTime:        sourceTime,
 	}
 }
 
