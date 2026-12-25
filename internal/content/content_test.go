@@ -563,3 +563,167 @@ func TestScanSummaryOnlyAndAggregateUnboundedByMaxMatches(t *testing.T) {
 		t.Fatalf("Aggregate with nil Query should scan all 1500 lines, got %+v", aggRes.Aggregate)
 	}
 }
+
+func TestAggregateWithRedactorCorruptingJSON(t *testing.T) {
+	redactor, err := NewRedactor([]string{strata.RedactKVSecret}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"URL":"/api/login","token":null,"RESULT":{"errno":0}}`,
+		`{"URL":"/api/login","token":12345,"RESULT":{"errno":0}}`,
+		`{"URL":"/api/pay","password":{"a":1},"RESULT":{"errno":500}}`,
+		`{"URL":"/api/pay","secret":null,"RESULT":{"errno":500}}`,
+	}, "\n") + "\n"
+
+	q, err := Matcher{Text: "/api/"}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext, err := CompileExtractor(strata.AggregateSpec{
+		GroupBy: []string{"URL", "RESULT.errno"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(t.Context(), strings.NewReader(lines), Position{}, ScanOptions{
+		Query:     q,
+		Redactor:  redactor,
+		Aggregate: ext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Aggregate == nil || res.Aggregate.TotalMatched != 4 || len(res.Aggregate.Buckets) != 2 {
+		t.Fatalf("expected 4 matched lines in 2 buckets, got %+v", res.Aggregate)
+	}
+
+	// Grouping directly by a secret field or URL containing a secret must stay redacted.
+	secretLines := strings.Join([]string{
+		`{"URL":"/api/a?token=supersecret","token":"hunter2","RESULT":{"errno":0}}`,
+		`{"URL":"/api/a?token=supersecret","token":null,"RESULT":{"errno":0}}`,
+	}, "\n") + "\n"
+	secretExt, err := CompileExtractor(strata.AggregateSpec{
+		GroupBy: []string{"URL", "token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretRes, err := Scan(t.Context(), strings.NewReader(secretLines), Position{}, ScanOptions{
+		Redactor:      redactor,
+		Aggregate:     secretExt,
+		IncludeSample: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secretRes.Aggregate == nil || secretRes.Aggregate.TotalMatched != 2 {
+		t.Fatalf("expected 2 matched lines, got %+v", secretRes.Aggregate)
+	}
+	for _, b := range secretRes.Aggregate.Buckets {
+		if strings.Contains(b.Values[0], "supersecret") || strings.Contains(b.Values[1], "hunter2") {
+			t.Fatalf("secret leaked in bucket values: %+v", b.Values)
+		}
+		if strings.Contains(b.Sample, "supersecret") || strings.Contains(b.Sample, "hunter2") {
+			t.Fatalf("secret leaked in sample: %q", b.Sample)
+		}
+	}
+}
+
+func TestAggregateTruncatedAndPrefixedJSON(t *testing.T) {
+	ext, err := CompileExtractor(strata.AggregateSpec{
+		GroupBy: []string{"URL", "RESULT.errno"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Line exceeding MaxLineBytes (256 KiB): fields before truncation must still be extracted.
+	hugePadding := strings.Repeat("x", MaxLineBytes+1024)
+	truncatedLine := `{"URL":"/api/huge","RESULT":{"errno":502},"payload":"` + hugePadding + `"}` + "\n"
+	prefixedLine := `2026-12-25 16:00:00 INFO {"URL":"/api/prefixed","RESULT":{"errno":0}}` + "\n"
+
+	res, err := Scan(t.Context(), strings.NewReader(truncatedLine+prefixedLine), Position{}, ScanOptions{
+		Aggregate: ext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Aggregate == nil || res.Aggregate.TotalMatched != 2 || len(res.Aggregate.Buckets) != 2 {
+		t.Fatalf("expected 2 buckets from truncated and prefixed lines, got %+v", res.Aggregate)
+	}
+}
+
+func TestAggregateTimeBucketAndParseTimestamp(t *testing.T) {
+	// 1. Explicit time_field=REQUEST_DATE
+	extExplicit, err := CompileExtractor(strata.AggregateSpec{
+		GroupBy:    []string{"URL"},
+		TimeBucket: "5m",
+		TimeField:  "REQUEST_DATE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, ok := extExplicit.Extract(`{"URL":"/a","REQUEST_DATE":"2026-12-25 16:03:45+08:00"}`, ExtractMeta{})
+	if !ok || !reflect.DeepEqual(vals, []string{"/a", "2026-12-25T08:00:00Z"}) {
+		t.Fatalf("explicit REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
+	}
+
+	// 2. Auto-detected REQUEST_DATE without time_field, even when "time" is a numeric latency.
+	extAuto, err := CompileExtractor(strata.AggregateSpec{
+		GroupBy:    []string{"URL"},
+		TimeBucket: "1h",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, ok = extAuto.Extract(`{"URL":"/b","time":0.045,"REQUEST_DATE":"2026-12-25 16:45:10"}`, ExtractMeta{})
+	if !ok || !reflect.DeepEqual(vals, []string{"/b", "2026-12-25T16:00:00Z"}) {
+		t.Fatalf("auto-detected REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
+	}
+
+	// 3. extract_regex with JSON REQUEST_DATE and plain-text 2-token timestamp.
+	reExt, err := CompileExtractor(strata.AggregateSpec{
+		ExtractRegex: `URL=(?P<url>\S+)`,
+		TimeBucket:   "15m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, ok = reExt.Extract(`{"msg":"URL=/c ok","REQUEST_DATE":"2026-12-25T16:22:00Z"}`, ExtractMeta{})
+	if !ok || !reflect.DeepEqual(vals, []string{"/c", "2026-12-25T16:15:00Z"}) {
+		t.Fatalf("extract_regex with JSON REQUEST_DATE failed: ok=%v vals=%v", ok, vals)
+	}
+	vals, ok = reExt.Extract(`2026-12-25 16:22:00 INFO URL=/d`, ExtractMeta{})
+	if !ok || !reflect.DeepEqual(vals, []string{"/d", "2026-12-25T16:15:00Z"}) {
+		t.Fatalf("extract_regex with 2-token leading timestamp failed: ok=%v vals=%v", ok, vals)
+	}
+
+	// 4. parseTimestamp formats
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"2026-12-25T16:03:45Z", "2026-12-25T16:03:45Z"},
+		{"2026-12-25 16:03:45.123+08:00", "2026-12-25T08:03:45Z"},
+		{"2026-12-25T16:03:45-0700", "2026-12-25T23:03:45Z"},
+		{"2026-12-25 16:03:45-0700", "2026-12-25T23:03:45Z"},
+		{"2026-12-25 16:03:45", "2026-12-25T16:03:45Z"},
+		{"2026/12/25 16:03:45", "2026-12-25T16:03:45Z"},
+		{"25/Dec/2026:16:03:45 +0000", "2026-12-25T16:03:45Z"},
+		{"1798189060", "2026-12-25T08:57:40Z"},
+		{"1798189060123", "2026-12-25T08:57:40Z"},
+		{"1798189060123456", "2026-12-25T08:57:40Z"},
+		{"1798189060123456789", "2026-12-25T08:57:40Z"},
+		{"1798189060.5", "2026-12-25T08:57:40Z"},
+	}
+	for _, tc := range cases {
+		got, ok := parseTimestamp(tc.raw)
+		if !ok {
+			t.Fatalf("parseTimestamp(%q) failed", tc.raw)
+		}
+		if gotStr := got.UTC().Truncate(time.Second).Format(time.RFC3339); gotStr != tc.want {
+			t.Fatalf("parseTimestamp(%q) = %s, want %s", tc.raw, gotStr, tc.want)
+		}
+	}
+}

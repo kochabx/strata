@@ -190,12 +190,13 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 
 		if resume == nil && number > opts.SkipThroughLine {
 			if q == nil || q.admits(raw, redactor, source, &view) {
+				rawText := decode(raw)
 				var match, out string
 				literalQuery := q != nil && q.literal != nil
 				if opts.SummaryOnly && literalQuery {
-					match = redactor.apply(source, decode(raw), false, &outView)
+					match = redactor.apply(source, rawText, false, &outView)
 				} else {
-					match, out = redactor.views(source, decode(raw), literalQuery, &outView)
+					match, out = redactor.views(source, rawText, literalQuery, &outView)
 				}
 				matched := 0
 				if q != nil {
@@ -206,7 +207,7 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 				if matched >= 0 {
 					switch {
 					case agg != nil:
-						if values, ok := opts.Aggregate.Extract(out, opts.AggregateMeta); ok {
+						if values, ok := opts.Aggregate.extractWithRedactor(out, rawText, opts.AggregateMeta, redactor, source); ok {
 							var sample string
 							if opts.IncludeSample {
 								sample = excerpt(out, min(matched, len(out)))
