@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -15,8 +16,7 @@ type listSourcesArgs struct{}
 
 type listFilesArgs struct {
 	filterArgs
-	Since string `json:"since,omitzero" jsonschema:"Optional start of time window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone"`
-	Limit int    `json:"limit,omitzero" jsonschema:"Page size"`
+	Limit int `json:"limit,omitzero" jsonschema:"Page size"`
 }
 
 type readFileArgs struct {
@@ -122,6 +122,8 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 	if err != nil {
 		panic(err)
 	}
+	listSchema.Required = slices.DeleteFunc(listSchema.Required, func(field string) bool { return field == "since" })
+	listSchema.Properties["since"].Description = "Optional start of time window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone"
 	setScopeSchema(listSchema, t.opts.OnlineOnly)
 	setIntBounds(listSchema, "limit", 1, float64(query.MaxFilesPageLimit))
 	listSchema.Properties["limit"].Description = fmt.Sprintf("Page size, 1 to %d (default %d)", query.MaxFilesPageLimit, defaultListLimit)

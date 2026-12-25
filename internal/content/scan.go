@@ -232,7 +232,7 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 							Before:    ring.lines(shown),
 						}
 						if len(opts.Fields) > 0 {
-							if projected, ok := ProjectJSON(out, opts.Fields); ok {
+							if projected, ok := projectJSONWithRedactor(out, rawText, opts.Fields, redactor, source); ok {
 								if len(projected) > 0 {
 									hit.Fields = projected
 								} else {

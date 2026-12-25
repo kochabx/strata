@@ -579,3 +579,89 @@ func TestMCPAggregateResumesAfterTimeoutAndRotation(t *testing.T) {
 		t.Fatalf("expected exactly %d matched lines across pages, got %+v and %+v", count, first, last)
 	}
 }
+
+func TestMCPListFilesSinceAndBudgetFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	oldFile := filepath.Join(dir, "old.log")
+	newFile := filepath.Join(dir, "new.log")
+	if err := os.WriteFile(oldFile, []byte("old\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(oldFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	var newBody strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&newBody, `{"url":"/u/%02d","detail":"%s"}`+"\n", i, strings.Repeat("d", 120))
+	}
+	fmt.Fprintf(&newBody, `{"url":"/oversized","detail":"%s"}`+"\n", strings.Repeat("z", 1200))
+	if err := os.WriteFile(newFile, []byte(newBody.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	t.Cleanup(func() { _ = store.Close() })
+	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
+		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+	})
+
+	// 1. list_files with since must forward the time window start (future since filters out existing files).
+	session := connect(t, New(router, Options{OnlineOnly: true}))
+	var listed listFilesResult
+	if resp := call(t, session, "list_files", map[string]any{"source": "api"}, &listed); resp.IsError {
+		t.Fatalf("list_files error: %s", errorText(resp))
+	}
+	if len(listed.Files) != 2 {
+		t.Fatalf("expected 2 files without since, got %+v", listed.Files)
+	}
+	var filtered listFilesResult
+	futureSince := time.Now().Add(time.Hour).Format(time.RFC3339)
+	if resp := call(t, session, "list_files", map[string]any{"source": "api", "since": futureSince}, &filtered); resp.IsError {
+		t.Fatalf("list_files with since error: %s", errorText(resp))
+	}
+	if len(filtered.Files) != 0 {
+		t.Fatalf("expected 0 files with future since=%s, got %+v", futureSince, filtered.Files)
+	}
+
+	// 2. Tight MaxResultBytes: search_content with fields on oversized match must truncate instead of erroring.
+	const budget = 1100
+	tightSession := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: budget}))
+	var searchRes SearchContentResult
+	if resp := call(t, tightSession, "search_content", map[string]any{
+		"source": "api",
+		"text":   "/oversized",
+		"fields": []string{"url", "detail"},
+	}, &searchRes); resp.IsError {
+		t.Fatalf("search_content oversized fields error: %s", errorText(resp))
+	}
+	encodedSearch, err := json.Marshal(searchRes)
+	if err != nil || len(encodedSearch) > budget {
+		t.Fatalf("search_content exceeded budget (%d > %d), err=%v", len(encodedSearch), budget, err)
+	}
+	if len(searchRes.Files) != 1 || len(searchRes.Files[0].Matches) != 1 || !searchRes.Files[0].Matches[0].Truncated {
+		t.Fatalf("expected 1 truncated match, got %+v", searchRes)
+	}
+
+	// 3. Tight MaxResultBytes: aggregate_content with include_sample must stay within budget and preserve counts.
+	var aggRes AggregateContentResult
+	if resp := call(t, tightSession, "aggregate_content", map[string]any{
+		"source":         "api",
+		"group_by":       []string{"url"},
+		"include_sample": true,
+		"top_n":          50,
+	}, &aggRes); resp.IsError {
+		t.Fatalf("aggregate_content error: %s", errorText(resp))
+	}
+	encodedAgg, err := json.Marshal(aggRes)
+	if err != nil || len(encodedAgg) > budget {
+		t.Fatalf("aggregate_content exceeded budget (%d > %d), err=%v", len(encodedAgg), budget, err)
+	}
+	var bucketSum int64
+	for _, b := range aggRes.Buckets {
+		bucketSum += b.Count
+	}
+	if aggRes.TotalMatched != 21 || bucketSum+aggRes.OtherCount != 21 {
+		t.Fatalf("expected TotalMatched=21 and bucketSum+OtherCount=21, got %+v", aggRes)
+	}
+}

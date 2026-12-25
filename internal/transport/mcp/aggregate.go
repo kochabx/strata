@@ -124,6 +124,60 @@ func (t *tools) registerAggregateTool(server *mcpsdk.Server, onlineOnly bool) {
 			Coverage:        coverage,
 			Issues:          issues,
 		}
+		result, err = t.fitAggregateResult(result)
+		if err != nil {
+			return nil, AggregateContentResult{}, sanitizeError(err)
+		}
 		return nil, result, nil
 	})
+}
+
+func (t *tools) fitAggregateResult(result AggregateContentResult) (AggregateContentResult, error) {
+	fits, err := t.fitsFileResult(result)
+	if err != nil || fits {
+		return result, err
+	}
+	if t.opts.Metrics != nil {
+		t.opts.Metrics.trims.WithLabelValues(toolAggregateContent).Inc()
+	}
+
+	buckets := slices.Clone(result.Buckets)
+	result.Buckets = buckets
+
+	for {
+		shrank := false
+		for i := range buckets {
+			if buckets[i].Sample != "" {
+				buckets[i].Sample = halveText(buckets[i].Sample)
+				shrank = true
+			}
+		}
+		if !shrank {
+			break
+		}
+		fits, err = t.fitsFileResult(result)
+		if err != nil || fits {
+			return result, err
+		}
+	}
+
+	baseOther := result.OtherCount
+	baseTruncated := result.GroupsTruncated
+	for n := len(buckets) - 1; n >= 0; n-- {
+		var dropped int64
+		for _, b := range buckets[n:] {
+			dropped += b.Count
+		}
+		result.Buckets = buckets[:n]
+		result.OtherCount = baseOther + dropped
+		result.GroupsTruncated = baseTruncated || n < len(buckets)
+		fits, err = t.fitsFileResult(result)
+		if err != nil {
+			return AggregateContentResult{}, err
+		}
+		if fits {
+			return result, nil
+		}
+	}
+	return AggregateContentResult{}, fmt.Errorf("%w: aggregation output exceeds the result budget", strata.ErrInvalidInput)
 }

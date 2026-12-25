@@ -56,20 +56,60 @@ func buildFieldTree(fields []string) *fieldNode {
 // "err.code") from a single-line JSON object in one streaming token pass.
 // Returns (nil, false) if line is not a JSON object.
 func ProjectJSON(line string, fields []string) (map[string]any, bool) {
-	trimmed := strings.TrimSpace(line)
-	if len(fields) == 0 || !strings.HasPrefix(trimmed, "{") {
-		return nil, false
-	}
-	tree := buildFieldTree(fields)
-	dec := jsontext.NewDecoder(strings.NewReader(trimmed))
-	out := make(map[string]any, len(fields))
-	if err := projectObject(dec, tree, out); err != nil {
-		return nil, false
-	}
-	return out, true
+	out, status := projectJSONStatus(line, fields)
+	return out, status != jsonParseFailed
 }
 
-func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any) error {
+func projectJSONStatus(line string, fields []string) (map[string]any, jsonParseStatus) {
+	trimmed := strings.TrimSpace(line)
+	idx := strings.IndexByte(trimmed, '{')
+	if len(fields) == 0 || idx < 0 {
+		return nil, jsonParseFailed
+	}
+	tree := buildFieldTree(fields)
+	dec := jsontext.NewDecoder(strings.NewReader(trimmed[idx:]))
+	out := make(map[string]any, len(fields))
+	err := projectObject(dec, tree, out, nil, "")
+	if err == nil {
+		return out, jsonParseComplete
+	}
+	if len(out) > 0 {
+		return out, jsonParsePartial
+	}
+	return nil, jsonParseFailed
+}
+
+func projectJSONWithRedactor(out, rawText string, fields []string, redactor *Redactor, source string) (map[string]any, bool) {
+	projected, status := projectJSONStatus(out, fields)
+	if status != jsonParseComplete && redactor != nil && rawText != "" && rawText != out {
+		rawOut, rawStatus := projectJSONRedactedStatus(rawText, fields, redactor, source)
+		if rawStatus > status || (rawStatus == status && len(rawOut) > len(projected)) {
+			return rawOut, rawStatus != jsonParseFailed
+		}
+	}
+	return projected, status != jsonParseFailed
+}
+
+func projectJSONRedactedStatus(line string, fields []string, redactor *Redactor, source string) (map[string]any, jsonParseStatus) {
+	trimmed := strings.TrimSpace(line)
+	idx := strings.IndexByte(trimmed, '{')
+	if len(fields) == 0 || idx < 0 {
+		return nil, jsonParseFailed
+	}
+	tree := buildFieldTree(fields)
+	dec := jsontext.NewDecoder(strings.NewReader(trimmed[idx:]))
+	out := make(map[string]any, len(fields))
+	err := projectObject(dec, tree, out, redactor, source)
+	if err == nil {
+		return out, jsonParseComplete
+	}
+	if len(out) > 0 {
+		return out, jsonParsePartial
+	}
+	return nil, jsonParseFailed
+}
+
+func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any, redactor *Redactor, source string) error {
 	tok, err := dec.ReadToken()
 	if err != nil || tok.Kind() != '{' {
 		return errors.New("expected json object")
@@ -92,8 +132,8 @@ func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any) e
 			if err != nil {
 				return err
 			}
-			var decoded any
-			if err := json.Unmarshal(val, &decoded); err != nil {
+			decoded, err := decodeProjectedValue(val, key, redactor, source)
+			if err != nil {
 				return err
 			}
 			out[key] = decoded
@@ -101,7 +141,10 @@ func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any) e
 		}
 		if len(child.children) > 0 && dec.PeekKind() == '{' {
 			sub := make(map[string]any, len(child.children))
-			if err := projectObject(dec, child, sub); err != nil {
+			if err := projectObject(dec, child, sub, redactor, source); err != nil {
+				if len(sub) > 0 {
+					out[key] = sub
+				}
 				return err
 			}
 			if len(sub) > 0 || child.exact {
@@ -114,8 +157,8 @@ func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any) e
 			if err != nil {
 				return err
 			}
-			var decoded any
-			if err := json.Unmarshal(val, &decoded); err != nil {
+			decoded, err := decodeProjectedValue(val, key, redactor, source)
+			if err != nil {
 				return err
 			}
 			out[key] = decoded
@@ -127,6 +170,41 @@ func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any) e
 	}
 	_, err = dec.ReadToken() // '}'
 	return err
+}
+
+func decodeProjectedValue(val jsontext.Value, key string, redactor *Redactor, source string) (any, error) {
+	if redactor == nil {
+		var decoded any
+		if err := json.Unmarshal(val, &decoded); err != nil {
+			return nil, err
+		}
+		return decoded, nil
+	}
+	prefix := strconv.Quote(key) + ":"
+	snippet := prefix + string(val)
+	redacted := redactor.Output(source, snippet)
+	if redacted == snippet {
+		var decoded any
+		if err := json.Unmarshal(val, &decoded); err != nil {
+			return nil, err
+		}
+		return decoded, nil
+	}
+	if strings.HasPrefix(redacted, prefix) {
+		rest := strings.TrimSpace(redacted[len(prefix):])
+		var decoded any
+		if err := json.Unmarshal([]byte(rest), &decoded); err == nil {
+			return decoded, nil
+		}
+		return rest, nil
+	}
+	var decoded any
+	if err := json.Unmarshal(val, &decoded); err == nil {
+		if s, ok := decoded.(string); ok {
+			return redactor.Output(source, s), nil
+		}
+	}
+	return redactor.Output(source, string(val)), nil
 }
 
 type jsonParseStatus int

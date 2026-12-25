@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"time"
 
@@ -154,6 +155,15 @@ func (t *tools) renderSearchPage(page query.SearchResult, priorGap bool) (Search
 		}
 		m := &candidate.Files[0].Matches[0]
 		m.Truncated = true
+		if len(m.Fields) > 0 && len(m.Text) == 0 {
+			if data, err := json.Marshal(m.Fields); err == nil {
+				m.Text = string(data)
+			}
+			m.Fields = nil
+			if fits, err := t.fitsFileResult(candidate); err != nil || fits {
+				return candidate, err
+			}
+		}
 		for len(m.Text) > 0 {
 			m.Text = halveText(m.Text)
 			if fits, err := t.fitsFileResult(candidate); err != nil || fits {

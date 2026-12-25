@@ -727,3 +727,43 @@ func TestAggregateTimeBucketAndParseTimestamp(t *testing.T) {
 		}
 	}
 }
+
+func TestScanFieldsWithRedactorPrefixedAndTruncatedJSON(t *testing.T) {
+	redactor, err := NewRedactor([]string{strata.RedactKVSecret}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugePadding := strings.Repeat("x", MaxLineBytes+1024)
+	lines := strings.Join([]string{
+		`{"URL":"/api/login","token":null,"RESULT":{"errno":0}}`,
+		`2026-12-25 16:00:00 INFO {"URL":"/api/pay","token":"secret123","RESULT":{"errno":500}}`,
+		`{"URL":"/api/huge","RESULT":{"errno":502},"payload":"` + hugePadding + `"}`,
+	}, "\n") + "\n"
+
+	q, err := Matcher{Text: "/api/"}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Scan(t.Context(), strings.NewReader(lines), Position{}, ScanOptions{
+		Query:    q,
+		Redactor: redactor,
+		Fields:   []string{"URL", "token", "RESULT.errno"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 3 {
+		t.Fatalf("expected 3 hits, got %+v", res.Hits)
+	}
+	for i, hit := range res.Hits {
+		if len(hit.Fields) == 0 || hit.Text != "" {
+			t.Fatalf("hit %d should have projected fields without raw text: %+v", i, hit)
+		}
+	}
+	if res.Hits[1].Fields["token"] == "secret123" {
+		t.Fatalf("secret leaked in projected fields: %+v", res.Hits[1].Fields)
+	}
+	if res.Hits[2].Fields["URL"] != "/api/huge" {
+		t.Fatalf("truncated JSON hit missing URL: %+v", res.Hits[2].Fields)
+	}
+}
