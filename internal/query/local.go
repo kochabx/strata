@@ -490,7 +490,7 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 	}
 
 	deadline := time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout))
-	if soft := aggregateDeadline(ctx); !soft.IsZero() && soft.Before(deadline) {
+	if soft := softDeadlineOf(ctx); !soft.IsZero() && soft.Before(deadline) {
 		deadline = soft
 	}
 

@@ -71,6 +71,7 @@ Tool selection:
 
 Rules:
 - Respect source permissions; restricted credentials must pass an allowed source.
+- Narrow broad searches with source or filename_contains when the service or path is known; if unsure, call list_files first to discover directory or filename prefixes instead of running an unfiltered search across all sources.
 - Pick time windows (since/until) from the request or filenames; cover both live and archived files for broad searches.
 - Avoid long serial pagination loops: check stats.stop_reason; if a detail search exceeds ~5 pages, narrow the time window (since/until), filter by machine_id/filename_contains, or switch to aggregate_content.
 - Follow any non-null cursor with identical arguments. coverage="complete" means no gaps through the current page; coverage="partial" means a gap occurred (check issues). Report no matches only when cursor is null, matches are empty, and coverage is complete. Cold archives may require operator thawing.

@@ -18,14 +18,30 @@ import (
 const (
 	archiveQueryBatch  = 64
 	softDeadlineMargin = 5 * time.Second
+	minChunkTimeout    = 100 * time.Millisecond
 )
+
+func softDeadlineOf(ctx context.Context) time.Time {
+	if dl, ok := ctx.Deadline(); ok {
+		margin := min(softDeadlineMargin, time.Until(dl)/5)
+		return dl.Add(-max(0, margin))
+	}
+	return time.Time{}
+}
+
+func (r *Router) chunkTimeout(softDeadline time.Time) time.Duration {
+	timeout := r.cfg.ScanChunkTimeout
+	if !softDeadline.IsZero() {
+		remaining := time.Until(softDeadline)
+		floor := min(minChunkTimeout, timeout)
+		timeout = min(timeout, max(remaining, floor))
+	}
+	return max(timeout, time.Millisecond)
+}
 
 // searchPage scans live files, then archives, and returns where to resume.
 func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *content.Query, c cursor, result *SearchResult, stamp func(cursor) string) (*cursor, error) {
-	var softDeadline time.Time
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > softDeadlineMargin {
-		softDeadline = dl.Add(-softDeadlineMargin)
-	}
+	softDeadline := softDeadlineOf(ctx)
 	page := &pageBudget{
 		matches:      req.MaxMatches,
 		compact:      req.CompactPage,
@@ -102,7 +118,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 		if len(listing.Files) > 0 && page.exhausted() {
 			return &cursor{Phase: strata.LocationLocal, After: c.After, ResumedFiles: c.ResumedFiles}, nil
 		}
-		jobs, after := r.localScanJobs(ctx, req, c, listing.Files, &result.Warnings)
+		jobs, after := r.localScanJobs(ctx, req, c, listing.Files, &result.Warnings, page.softDeadline)
 		if len(jobs) > 0 {
 			resume, err := r.runPage(ctx, jobs, page, result)
 			if err != nil || resume != nil {
@@ -135,7 +151,7 @@ func (r *Router) resumeLocalFile(ctx context.Context, req SearchRequest, c curso
 	}
 	// Continuation pages carry identity fields only; Scan does not re-stat size or mtime.
 	file := strata.FileInfo{Location: strata.LocationLocal, MachineID: machine, Source: source, Name: name}
-	return r.runPage(ctx, []*scanJob{r.localScanJob(req, file, c)}, page, result)
+	return r.runPage(ctx, []*scanJob{r.localScanJob(req, file, c, page.softDeadline)}, page, result)
 }
 
 const maxResumedFiles = 16
@@ -163,7 +179,7 @@ func localRotationKey(fileKey, identity string) string {
 	return strconv.FormatUint(xxhash.Sum64String(strata.LocalFileCursor(directory, inode)), 36)
 }
 
-func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor, files []strata.FileInfo, warnings *[]strata.NodeWarning) ([]*scanJob, cursor) {
+func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor, files []strata.FileInfo, warnings *[]strata.NodeWarning, softDeadline time.Time) ([]*scanJob, cursor) {
 	copies := r.archivedCopies(ctx, req.Scope, req.Filter, files, warnings)
 	var jobs []*scanJob
 	after := c.After
@@ -174,17 +190,17 @@ func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor,
 		if copies[archiveIdentity(f)] || f.Size == 0 {
 			continue
 		}
-		jobs = append(jobs, r.localScanJob(req, f, at))
+		jobs = append(jobs, r.localScanJob(req, f, at, softDeadline))
 	}
 	return jobs, cursor{Phase: strata.LocationLocal, After: after, ResumedFiles: c.ResumedFiles}
 }
 
-func (r *Router) localScanJob(req SearchRequest, f strata.FileInfo, at cursor) *scanJob {
+func (r *Router) localScanJob(req SearchRequest, f strata.FileInfo, at cursor, softDeadline time.Time) *scanJob {
 	return &scanJob{
 		file: f,
 		at:   at,
 		run: func(ctx context.Context, limit int, at cursor) (strata.ScanResult, error) {
-			request := r.localScan(scanLimit(req, limit, at.Skip), f, at.Pos, at.Skip)
+			request := r.localScan(scanLimit(req, limit, at.Skip), f, at.Pos, at.Skip, softDeadline)
 			request.FileIdentity = at.FileIdentity
 			scan, err := r.deps.Nodes.Scan(ctx, f.MachineID, request)
 			if err == nil && at.FileIdentity != "" && scan.FileIdentity != at.FileIdentity {
@@ -227,7 +243,7 @@ func (r *Router) searchArchived(
 				file: info,
 				at:   at,
 				run: func(ctx context.Context, limit int, at cursor) (strata.ScanResult, error) {
-					scan, err := r.scanArchived(ctx, info, at.Pos, scanLimit(req, limit, at.Skip), query, at.Skip)
+					scan, err := r.scanArchived(ctx, info, at.Pos, scanLimit(req, limit, at.Skip), query, at.Skip, budget.softDeadline)
 					return skipped(scan, err, at.Skip)
 				},
 			})
@@ -276,7 +292,7 @@ func describe(err error) string {
 	return err.Error()
 }
 
-func (r *Router) localScan(req SearchRequest, f strata.FileInfo, start strata.ScanPosition, skip int64) strata.LocalScanRequest {
+func (r *Router) localScan(req SearchRequest, f strata.FileInfo, start strata.ScanPosition, skip int64, softDeadline time.Time) strata.LocalScanRequest {
 	return strata.LocalScanRequest{
 		Source:          f.Source,
 		SummaryOnly:     req.SummaryOnly,
@@ -288,7 +304,7 @@ func (r *Router) localScan(req SearchRequest, f strata.FileInfo, start strata.Sc
 		After:           req.After,
 		MaxMatches:      req.MaxMatches,
 		MaxBytes:        r.cfg.ScanChunkBytes,
-		TimeoutMS:       r.cfg.ScanChunkTimeout.Milliseconds(),
+		TimeoutMS:       max(int64(1), r.chunkTimeout(softDeadline).Milliseconds()),
 		Start:           start,
 		Redact:          r.redactor(req.Raw).Rules(),
 		Fields:          req.Fields,
@@ -304,6 +320,7 @@ func (r *Router) scanArchived(
 	req SearchRequest,
 	query *content.Query,
 	skip int64,
+	softDeadline time.Time,
 ) (strata.ScanResult, error) {
 	reader, err := r.openArchived(ctx, f)
 	if err != nil {
@@ -319,7 +336,7 @@ func (r *Router) scanArchived(
 		After:           req.After,
 		MaxMatches:      req.MaxMatches,
 		MaxBytes:        r.cfg.ScanChunkBytes,
-		Deadline:        time.Now().Add(r.cfg.ScanChunkTimeout),
+		Deadline:        time.Now().Add(r.chunkTimeout(softDeadline)),
 		Fields:          req.Fields,
 	})
 }

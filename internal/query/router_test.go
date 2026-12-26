@@ -1146,3 +1146,78 @@ func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 		t.Fatalf("unexpected source-configured aggregate result: %+v", configuredRes)
 	}
 }
+
+type captureTimeoutNodes struct {
+	files   []strata.FileInfo
+	timeout atomic.Int64
+}
+
+func (n *captureTimeoutNodes) Nodes(context.Context) ([]strata.NodeLease, error) {
+	return nil, nil
+}
+
+func (n *captureTimeoutNodes) Files(context.Context, string, strata.LocalFilesRequest) (strata.NodeFileListing, error) {
+	return strata.NodeFileListing{Files: n.files}, nil
+}
+
+func (n *captureTimeoutNodes) Scan(_ context.Context, _ string, req strata.LocalScanRequest) (strata.ScanResult, error) {
+	n.timeout.Store(req.TimeoutMS)
+	return strata.ScanResult{}, nil
+}
+
+func (n *captureTimeoutNodes) Read(context.Context, string, strata.LocalReadRequest) (strata.ReadResult, error) {
+	return strata.ReadResult{}, nil
+}
+
+func (n *captureTimeoutNodes) Aggregate(context.Context, string, strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+	return strata.NodeAggregateResult{}, nil
+}
+
+func TestChunkTimeoutBounds(t *testing.T) {
+	r := NewRouter(Config{Mode: strata.ModeOnline, ScanChunkTimeout: 30 * time.Second}, Deps{})
+
+	if got := r.chunkTimeout(time.Time{}); got != 30*time.Second {
+		t.Fatalf("no deadline: got %v, want 30s", got)
+	}
+	if got := r.chunkTimeout(time.Now().Add(time.Minute)); got != 30*time.Second {
+		t.Fatalf("far deadline: got %v, want 30s", got)
+	}
+	if got := r.chunkTimeout(time.Now().Add(2 * time.Second)); got <= 0 || got > 2*time.Second {
+		t.Fatalf("near deadline: got %v, want (0, 2s]", got)
+	}
+	if got := r.chunkTimeout(time.Now().Add(-time.Second)); got != minChunkTimeout {
+		t.Fatalf("expired deadline: got %v, want %v", got, minChunkTimeout)
+	}
+
+	tiny := NewRouter(Config{Mode: strata.ModeOnline, ScanChunkTimeout: 10 * time.Millisecond}, Deps{})
+	if got := tiny.chunkTimeout(time.Now().Add(-time.Second)); got != 10*time.Millisecond {
+		t.Fatalf("expired deadline with small ScanChunkTimeout: got %v, want 10ms", got)
+	}
+}
+
+func TestSearchCapsLocalScanTimeoutBySoftDeadline(t *testing.T) {
+	nodes := &captureTimeoutNodes{
+		files: []strata.FileInfo{{
+			Location:  strata.LocationLocal,
+			MachineID: "m1",
+			Source:    "logs",
+			Name:      "app.log",
+			Size:      100,
+		}},
+	}
+	r := NewRouter(Config{Mode: strata.ModeOnline, ScanChunkTimeout: 30 * time.Second}, Deps{Nodes: nodes})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := r.Search(ctx, SearchRequest{
+		Scope:  strata.ScopeLocal,
+		Filter: strata.Filter{SourceName: "logs"},
+		Text:   "err",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := nodes.timeout.Load()
+	if got <= 0 || got > 2000 {
+		t.Fatalf("expected TimeoutMS capped by softDeadline in (0, 2000], got %d", got)
+	}
+}

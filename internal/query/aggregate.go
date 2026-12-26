@@ -131,7 +131,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 		c.Phase = r.startPhase(req.Scope, req.Filter)
 	}
 
-	softDeadline := aggregateDeadline(ctx)
+	softDeadline := softDeadlineOf(ctx)
 
 	agg := content.NewAggregator(aggKeys, req.Spec.MaxGroups, req.Spec.IncludeSample)
 	var stats strata.QueryStats
@@ -162,7 +162,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 			Spec:                req.Spec,
 			IncludeFingerprints: req.Scope.Includes(strata.LocationArchived) && r.ArchivesEnabled(),
 			MaxBytes:            r.cfg.ScanChunkBytes,
-			TimeoutMS:           r.cfg.ScanChunkTimeout.Milliseconds(),
+			TimeoutMS:           max(int64(1), r.chunkTimeout(softDeadline).Milliseconds()),
 			After:               agentCursor,
 			ResumeMachine:       c.AggregateMachine,
 		})
@@ -419,14 +419,6 @@ func (r *Router) aggregateLiveCopies(ctx context.Context, req AggregateRequest, 
 			return copies, nil
 		}
 	}
-}
-
-func aggregateDeadline(ctx context.Context) time.Time {
-	if dl, ok := ctx.Deadline(); ok {
-		margin := min(softDeadlineMargin, time.Until(dl)/5)
-		return dl.Add(-max(0, margin))
-	}
-	return time.Time{}
 }
 
 func aggregateDeadlineReached(deadline time.Time) bool {

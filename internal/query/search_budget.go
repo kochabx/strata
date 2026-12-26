@@ -33,6 +33,9 @@ func (b *pageBudget) exhausted() bool {
 const approxFileHeaderBytes = 160
 
 func (b *pageBudget) parallelism(maximum int) int {
+	if b.expired() {
+		return 1
+	}
 	if b.summaryOnly {
 		return maximum
 	}
