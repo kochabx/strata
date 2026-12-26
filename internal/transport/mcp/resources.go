@@ -51,19 +51,26 @@ func (t *tools) sources(ctx context.Context, principal *strata.Principal) (Sourc
 	return overview, nil
 }
 
-func investigatePrompt(symptom, source, since string) string {
+func investigatePrompt(symptom, source, since string, onlineOnly bool) string {
 	scope := "Call list_sources first if you need to discover accessible sources. Omit source to search across sources with an unrestricted token, or pass an allowed source."
 	if source != "" {
 		scope = fmt.Sprintf("Use source %q.", source)
 	}
 	window := "Pass since to search_content, starting with 24h and widening it only if needed."
+	if onlineOnly {
+		window = "Pass optional since to search_content if you want to narrow the time window."
+	}
 	if since != "" {
 		window = fmt.Sprintf("Pass since %q to search_content.", since)
+	}
+	readTarget := "source, name, machine_id, or archive_id"
+	if onlineOnly {
+		readTarget = "source, name, and machine_id"
 	}
 	return fmt.Sprintf(`Investigate this target across Strata-managed files: %s
 
 1. %s %s Call search_content with text or regex (use output_mode="files_only" first on broad searches to locate high-hit files). Include before_lines/after_lines when surrounding context helps; omit them for exact lookups.
 2. While cursor is non-null, repeat the call with identical arguments. Report any coverage gaps from issues.
-3. Use read_file with the returned source, name, machine_id, or archive_id (and from/count or tail) to inspect surrounding lines.
-4. Summarize findings with file paths, line numbers, and relevant excerpts.`, symptom, scope, window)
+3. Use read_file with the returned %s (and from/count or tail) to inspect surrounding lines.
+4. Summarize findings with file paths, line numbers, and relevant excerpts.`, symptom, scope, window, readTarget)
 }

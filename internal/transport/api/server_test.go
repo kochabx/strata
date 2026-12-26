@@ -30,7 +30,7 @@ func (s *stubFiles) List(context.Context, strata.Query) (strata.Page, error) {
 }
 
 func (s *stubFiles) Files(_ context.Context, req query.FilesRequest) (query.FilesResult, error) {
-	return query.FilesResult{Files: []strata.FileInfo{{Location: strata.LocationLocal, MachineID: "m1", Source: req.Filter.SourceName, Name: "live.log"}}}, nil
+	return query.FilesResult{Files: []strata.FileInfo{{Location: strata.LocationLive, MachineID: "m1", Source: req.Filter.SourceName, Name: "live.log"}}}, nil
 }
 
 func (s *stubFiles) Search(_ context.Context, req query.SearchRequest) (query.SearchResult, error) {
@@ -191,12 +191,12 @@ func TestUnifiedAuthAndRBAC(t *testing.T) {
 func TestFileEndpoints(t *testing.T) {
 	handler, files := newTestServer(AuthConfig{}, false)
 	resp := do(handler, http.MethodPost, "/v1/files/search", "",
-		`{"text":"ERROR","scope":"local","source":"api","machine_id":"m1","before_lines":2,"after_lines":1,"range":"1h","cursor":"c"}`)
+		`{"text":"ERROR","scope":"live","source":"api","machine_id":"m1","before_lines":2,"after_lines":1,"range":"1h","cursor":"c"}`)
 	if resp.Code != http.StatusOK {
 		t.Fatalf("search status=%d body=%s", resp.Code, resp.Body)
 	}
 	req := files.search
-	if req.Scope != strata.ScopeLocal || req.Filter.MachineID != "m1" || req.Before != 2 || req.After != 1 || req.Cursor != "c" || req.Filter.TimeRange.Start == 0 {
+	if req.Scope != strata.ScopeLive || req.Filter.MachineID != "m1" || req.Before != 2 || req.After != 1 || req.Cursor != "c" || req.Filter.TimeRange.Start == 0 {
 		t.Fatalf("request=%+v", req)
 	}
 	var envelope struct {

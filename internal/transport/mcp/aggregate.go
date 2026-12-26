@@ -42,18 +42,18 @@ func (t *tools) registerAggregateTool(server *mcpsdk.Server, onlineOnly bool) {
 	if err != nil {
 		panic(err)
 	}
-	setScopeSchema(schema, onlineOnly)
+	sinceDesc := ""
+	if onlineOnly {
+		sinceDesc = "Optional start of the aggregation window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone"
+	}
+	configureFilterSchema(schema, onlineOnly, true, sinceDesc)
 	setIntBounds(schema, "top_n", 1, strata.MaxTopNLimit)
 	if prop, ok := schema.Properties["top_n"]; ok {
 		prop.Description = fmt.Sprintf("Maximum number of top groups to return by count, 1 to %d (default %d)", strata.MaxTopNLimit, strata.DefaultTopN)
 	}
-	desc := "Aggregate and count matching lines across live and archived files on the server (Map-Reduce) instead of fetching raw lines. " +
-		"Use for statistics, Top-N rankings, error distributions, or time-bucketed trends. " +
-		"Pass group_by for JSON fields (or $source, $machine, $file) or extract_regex with (?P<name>...) for plain-text logs; text/regex filters are optional. A non-null cursor means the counts and rankings cover this page only. Repeat the same arguments with the cursor and sum total_matched across pages."
+	desc := "Aggregate and count matching lines server-side across live and archived files for Top-N rankings, error distributions, and time trends. Use group_by (JSON/virtual fields) or extract_regex instead of paging raw lines."
 	if onlineOnly {
-		schema.Required = slices.DeleteFunc(schema.Required, func(field string) bool { return field == "since" })
-		schema.Properties["since"].Description = "Optional start of the aggregation window, as a lookback such as 24h or an RFC 3339 timestamp."
-		schema.Properties["scope"].Description = "local or all aggregates online files."
+		desc = "Aggregate and count matching lines server-side across live files for Top-N rankings, error distributions, and time trends. Use group_by (JSON/virtual fields) or extract_regex instead of paging raw lines."
 	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolAggregateContent,
@@ -163,7 +163,7 @@ func (t *tools) fitAggregateResult(result AggregateContentResult) (AggregateCont
 
 	baseOther := result.OtherCount
 	baseTruncated := result.GroupsTruncated
-	for n := len(buckets) - 1; n >= 0; n-- {
+	for n := range slices.Backward(buckets) {
 		var dropped int64
 		for _, b := range buckets[n:] {
 			dropped += b.Count

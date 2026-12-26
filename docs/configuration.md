@@ -22,7 +22,7 @@ export STRATA_ARCHIVE_TIMEOUT=2h
 
 | `mode` | 使用的能力 | 默认 CLI `ls` |
 | --- | --- | --- |
-| `online`（默认） | 本地热读或通过 `cluster.server.discovery.endpoints` 发现 Agent，无 PostgreSQL 和 S3 | `local` |
+| `online`（默认） | 本地热读或通过 `cluster.server.discovery.endpoints` 发现 Agent，无 PostgreSQL 和 S3 | `live` |
 | `archive` | PostgreSQL 与 S3 归档、调度和查询 | `archived` |
 | `hybrid` | 在线与归档能力，启用集群时使用 PostgreSQL 节点租约 | `all` |
 

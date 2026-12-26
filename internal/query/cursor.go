@@ -18,7 +18,7 @@ type cursor struct {
 	FileIdentity     string              `json:"fi,omitzero"`
 	ResumedFiles     []string            `json:"rf,omitzero"`
 	Phase            strata.Location     `json:"p"`
-	After            string              `json:"k,omitzero"` // local: key of the last finished file
+	After            string              `json:"k,omitzero"` // live: key of the last finished file
 	Archive          string              `json:"a,omitzero"` // archived: page cursor after the last finished file
 	File             string              `json:"f,omitzero"` // file still being scanned
 	Pos              strata.ScanPosition `json:"o,omitzero"`
@@ -36,7 +36,7 @@ const cursorVersion = 1
 func (c cursor) encode() string {
 	c.Version = cursorVersion
 	// A local in-file continuation advances from File after it finishes.
-	if c.Phase == strata.LocationLocal && c.File != "" &&
+	if c.Phase == strata.LocationLive && c.File != "" &&
 		(c.FileIdentity != "" || c.Pos != (strata.ScanPosition{}) || c.Skip > 0) {
 		c.After = ""
 	}
@@ -65,14 +65,14 @@ func decodeCursor(value string) (cursor, error) {
 		return c, invalid
 	}
 	switch c.Phase {
-	case strata.LocationLocal, strata.LocationArchived:
+	case strata.LocationLive, strata.LocationArchived:
 	default:
 		return c, invalid
 	}
 	if c.Pos.Offset < 0 || c.Pos.Line < 0 || c.Skip < 0 {
 		return c, invalid
 	}
-	if c.Phase == strata.LocationLocal && c.File != "" && c.FileIdentity == "" &&
+	if c.Phase == strata.LocationLive && c.File != "" && c.FileIdentity == "" &&
 		(c.Pos != (strata.ScanPosition{}) || c.Skip > 0) {
 		return c, invalid
 	}

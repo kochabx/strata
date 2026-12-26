@@ -72,7 +72,7 @@ func (r *Router) searchPage(ctx context.Context, req SearchRequest, query *conte
 			StopReason:      string(result.StopReason),
 		}
 	}()
-	if c.Phase == strata.LocationLocal {
+	if c.Phase == strata.LocationLive {
 		next, err := r.searchLocal(ctx, req, c, page, result)
 		if err != nil || next != nil || !req.Scope.Includes(strata.LocationArchived) {
 			return next, err
@@ -108,7 +108,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 			return next, err
 		}
 		history := appendResumedFile(c.ResumedFiles, localRotationKey(c.File, c.FileIdentity))
-		c = cursor{Phase: strata.LocationLocal, After: c.File, ResumedFiles: history}
+		c = cursor{Phase: strata.LocationLive, After: c.File, ResumedFiles: history}
 	}
 	for {
 		listing, more, err := r.localCandidates(ctx, req.Filter, req.Scope, c.After, &result.Warnings)
@@ -116,7 +116,7 @@ func (r *Router) searchLocal(ctx context.Context, req SearchRequest, c cursor, p
 			return nil, err
 		}
 		if len(listing.Files) > 0 && page.exhausted() {
-			return &cursor{Phase: strata.LocationLocal, After: c.After, ResumedFiles: c.ResumedFiles}, nil
+			return &cursor{Phase: strata.LocationLive, After: c.After, ResumedFiles: c.ResumedFiles}, nil
 		}
 		jobs, after := r.localScanJobs(ctx, req, c, listing.Files, &result.Warnings, page.softDeadline)
 		if len(jobs) > 0 {
@@ -150,7 +150,7 @@ func (r *Router) resumeLocalFile(ctx context.Context, req SearchRequest, c curso
 		return nil, err
 	}
 	// Continuation pages carry identity fields only; Scan does not re-stat size or mtime.
-	file := strata.FileInfo{Location: strata.LocationLocal, MachineID: machine, Source: source, Name: name}
+	file := strata.FileInfo{Location: strata.LocationLive, MachineID: machine, Source: source, Name: name}
 	return r.runPage(ctx, []*scanJob{r.localScanJob(req, file, c, page.softDeadline)}, page, result)
 }
 
@@ -185,14 +185,14 @@ func (r *Router) localScanJobs(ctx context.Context, req SearchRequest, c cursor,
 	after := c.After
 	for _, f := range files {
 		key := localKey(f)
-		at := cursor{Phase: strata.LocationLocal, After: after, File: key, ResumedFiles: c.ResumedFiles}
+		at := cursor{Phase: strata.LocationLive, After: after, File: key, ResumedFiles: c.ResumedFiles}
 		after = key
 		if copies[archiveIdentity(f)] || f.Size == 0 {
 			continue
 		}
 		jobs = append(jobs, r.localScanJob(req, f, at, softDeadline))
 	}
-	return jobs, cursor{Phase: strata.LocationLocal, After: after, ResumedFiles: c.ResumedFiles}
+	return jobs, cursor{Phase: strata.LocationLive, After: after, ResumedFiles: c.ResumedFiles}
 }
 
 func (r *Router) localScanJob(req SearchRequest, f strata.FileInfo, at cursor, softDeadline time.Time) *scanJob {

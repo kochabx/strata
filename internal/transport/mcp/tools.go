@@ -99,7 +99,7 @@ func sanitizeError(err error) error {
 }
 
 type fileFilters struct {
-	Scope            string `json:"scope,omitzero" jsonschema:"all (default), local (live files on nodes), or archived (object storage)"`
+	Scope            string `json:"scope,omitzero" jsonschema:"all (default), live (online files on nodes), or archived (object storage)"`
 	MachineID        string `json:"machine_id,omitzero" jsonschema:"Exact machine ID of the node"`
 	Source           string `json:"source,omitzero" jsonschema:"Exact configured source name. Omit to search all sources with an unrestricted credential"`
 	Name             string `json:"name,omitzero" jsonschema:"Exact source-relative file path"`
@@ -111,7 +111,7 @@ type filterArgs struct {
 	fileFilters
 	Group           string `json:"group,omitzero" jsonschema:"Exact archive display group"`
 	FilenamePattern string `json:"filename_pattern,omitzero" jsonschema:"POSIX regex matched against archive source-relative paths (e.g. app-2026-12-0[1-3]); searches archives only when set"`
-	Fingerprint     string `json:"fingerprint,omitzero" jsonschema:"Exact file fingerprint"`
+	Fingerprint     string `json:"fingerprint,omitzero" jsonschema:"Exact archive file fingerprint; searches archives only when set"`
 	Since           string `json:"since" jsonschema:"Required. Start of time window: lookback (e.g. 30m, 24h, 7d) or RFC 3339 timestamp with timezone. Match dates from the request or filename, or start with 24h and widen as needed"`
 	Cursor          string `json:"cursor,omitzero" jsonschema:"Non-null cursor from the previous page. Keep all other arguments identical"`
 }

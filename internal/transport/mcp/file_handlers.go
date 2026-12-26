@@ -66,11 +66,11 @@ func (t *tools) handleReadFile(ctx context.Context, _ *mcpsdk.CallToolRequest, a
 		}
 	}
 	switch args.Location {
-	case "", strata.LocationLocal, strata.LocationArchived:
+	case "", strata.LocationLive, strata.LocationArchived:
 	default:
-		return nil, result, fmt.Errorf("%w: location must be local or archived", strata.ErrInvalidInput)
+		return nil, result, fmt.Errorf("%w: location must be live or archived", strata.ErrInvalidInput)
 	}
-	if args.ArchiveID < 0 || (args.ArchiveID > 0 && args.Location == strata.LocationLocal) {
+	if args.ArchiveID < 0 || (args.ArchiveID > 0 && args.Location == strata.LocationLive) {
 		return nil, result, fmt.Errorf("%w: archive_id must be positive and selects an archived file", strata.ErrInvalidInput)
 	}
 	if args.Tail > 0 && (args.From != 0 || args.Count != 0) {

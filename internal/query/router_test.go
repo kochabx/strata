@@ -228,8 +228,8 @@ func TestFilesScopesAndHotColdDedup(t *testing.T) {
 	for scope, want := range map[strata.Scope][]string{
 		// same.log matches the archived fingerprint: only the archive is shown.
 		// app.log grew past its archived copy: the live file stays visible.
-		strata.ScopeAll:      {"local:app.log", "archived:same.log", "archived:old.log", "archived:app.log"},
-		strata.ScopeLocal:    {"local:app.log", "local:same.log"},
+		strata.ScopeAll:      {"live:app.log", "archived:same.log", "archived:old.log", "archived:app.log"},
+		strata.ScopeLive:     {"live:app.log", "live:same.log"},
 		strata.ScopeArchived: {"archived:same.log", "archived:old.log", "archived:app.log"},
 	} {
 		result, err := f.router.Files(ctx, FilesRequest{Scope: scope, Filter: strata.Filter{SourceName: "api"}})
@@ -253,7 +253,7 @@ func TestFilesScopesAndHotColdDedup(t *testing.T) {
 			break
 		}
 	}
-	if want := []string{"local:app.log", "archived:same.log", "archived:old.log", "archived:app.log"}; !slices.Equal(got, want) {
+	if want := []string{"live:app.log", "archived:same.log", "archived:old.log", "archived:app.log"}; !slices.Equal(got, want) {
 		t.Fatalf("paged %v", got)
 	}
 }
@@ -269,7 +269,7 @@ func TestSearchAcrossLocationsWithColdErrors(t *testing.T) {
 		got = append(got, fmt.Sprintf("%s:%s:%d:%s", file.Location, file.Name, len(file.Matches), file.Error))
 	}
 	want := []string{
-		"local:app.log:1:",
+		"live:app.log:1:",
 
 		"archived:same.log:1:",
 		"archived:old.log:7:",
@@ -332,7 +332,7 @@ func TestSearchCursorResumesInsideFilesWithoutGaps(t *testing.T) {
 
 func TestLocalCursorResumesGrowingFile(t *testing.T) {
 	f := newFixture(t, Config{ScanChunkBytes: 1})
-	req := SearchRequest{Scope: strata.ScopeLocal, Filter: strata.Filter{Name: "app.log"}, Text: "ERROR"}
+	req := SearchRequest{Scope: strata.ScopeLive, Filter: strata.Filter{Name: "app.log"}, Text: "ERROR"}
 	first, err := f.router.Search(t.Context(), req)
 	if err != nil || first.NextCursor == "" {
 		t.Fatalf("first=%+v err=%v", first, err)
@@ -368,7 +368,7 @@ func TestContextLinesAndTwoStageRedaction(t *testing.T) {
 		"user 13812345678 logged in\nAuthorization: Bearer abc.def.ghi\nERROR denied 13812345678\ntrailer\n"), 0o600)
 	search := func(text string, raw bool) SearchedFile {
 		t.Helper()
-		result, err := f.router.Search(t.Context(), SearchRequest{Scope: strata.ScopeLocal, Filter: strata.Filter{Name: "auth.log"}, Text: text, Before: 2, After: 1, Raw: raw})
+		result, err := f.router.Search(t.Context(), SearchRequest{Scope: strata.ScopeLive, Filter: strata.Filter{Name: "auth.log"}, Text: text, Before: 2, After: 1, Raw: raw})
 		if err != nil || len(result.Files) != 1 {
 			t.Fatalf("result=%+v err=%v", result, err)
 		}
@@ -400,7 +400,7 @@ func TestContextLinesAndTwoStageRedaction(t *testing.T) {
 		t.Fatalf("read=%+v err=%v", read, err)
 	}
 	read, _ = f.router.Read(t.Context(), ReadRequest{Source: "api", Name: "auth.log", Count: 1})
-	if read.Lines[0].Text != "user 138****5678 logged in" || read.File.Location != strata.LocationLocal {
+	if read.Lines[0].Text != "user 138****5678 logged in" || read.File.Location != strata.LocationLive {
 		t.Fatalf("read=%+v", read)
 	}
 }
@@ -409,7 +409,7 @@ func TestReadPrefersLiveFileAndFallsBackToArchive(t *testing.T) {
 	f := newFixture(t, Config{})
 	ctx := t.Context()
 	live, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "app.log", Tail: 1})
-	if err != nil || live.File.Location != strata.LocationLocal || live.Lines[0].Text != "ERROR live boom" {
+	if err != nil || live.File.Location != strata.LocationLive || live.Lines[0].Text != "ERROR live boom" {
 		t.Fatalf("live=%+v err=%v", live, err)
 	}
 	rotated, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "old.log", From: 49, Count: 5})
@@ -420,10 +420,10 @@ func TestReadPrefersLiveFileAndFallsBackToArchive(t *testing.T) {
 	if err != nil || len(tail.Lines) != 3 || tail.Lines[2].Text != "ERROR old line 50" {
 		t.Fatalf("tail=%+v err=%v", tail, err)
 	}
-	if _, err := f.router.Read(ctx, ReadRequest{Location: strata.LocationLocal, Source: "api", Name: "old.log"}); !errors.Is(err, strata.ErrNotFound) {
+	if _, err := f.router.Read(ctx, ReadRequest{Location: strata.LocationLive, Source: "api", Name: "old.log"}); !errors.Is(err, strata.ErrNotFound) {
 		t.Fatalf("local-only read of a rotated file: %v", err)
 	}
-	if _, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "app.log", MachineID: "elsewhere", Location: strata.LocationLocal}); !errors.Is(err, strata.ErrNotFound) {
+	if _, err := f.router.Read(ctx, ReadRequest{Source: "api", Name: "app.log", MachineID: "elsewhere", Location: strata.LocationLive}); !errors.Is(err, strata.ErrNotFound) {
 		t.Fatalf("unknown machine: %v", err)
 	}
 }
@@ -478,7 +478,7 @@ func TestStandaloneLocalNodesNeedNoNetwork(t *testing.T) {
 		t.Fatalf("nodes=%+v err=%v", nodes, err)
 	}
 	// An unknown source yields no local files instead of an error.
-	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "web"}})
+	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeLive, Filter: strata.Filter{SourceName: "web"}})
 	if err != nil || len(result.Files) != 0 {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
@@ -504,7 +504,7 @@ func TestSearchValidatesInput(t *testing.T) {
 		}
 	}
 	for _, req := range []SearchRequest{
-		{Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "api"}, Text: "x"},
+		{Scope: strata.ScopeLive, Filter: strata.Filter{SourceName: "api"}, Text: "x"},
 		{Filter: strata.Filter{SourceName: "api", Pattern: "log$"}, Text: "x"},
 		{Scope: strata.ScopeArchived, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}, Text: "x"},
 	} {
@@ -554,7 +554,7 @@ func BenchmarkCachedSeekableTail(b *testing.B) {
 func TestSearchCursorFreezesWindowAndBindsQuery(t *testing.T) {
 	f := newFixture(t, Config{})
 	req := SearchRequest{
-		Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}},
+		Scope: strata.ScopeLive, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}},
 		Text: "ERROR", MaxMatches: 1,
 	}
 	first, err := f.router.Search(t.Context(), req)
@@ -611,7 +611,7 @@ func TestSearchReportsIncompleteLocalDiscoveryAndRetainsHits(t *testing.T) {
 	f := newFixture(t, Config{})
 	f.router.deps.Nodes = NewLocalNodes(NewLocal("m1", incompleteStore{dirStore{"api": f.dir}}))
 	result, err := f.router.Search(t.Context(), SearchRequest{
-		Scope: strata.ScopeLocal, Filter: strata.Filter{SourceName: "api"}, Text: "ERROR",
+		Scope: strata.ScopeLive, Filter: strata.Filter{SourceName: "api"}, Text: "ERROR",
 	})
 	if err != nil || len(result.Files) != 2 || len(result.Files[0].Matches) != 1 ||
 		len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0].Error, strata.ErrIncompleteFileList.Error()) {
@@ -708,7 +708,7 @@ func TestRouterModeScopes(t *testing.T) {
 	online := NewRouter(Config{Mode: strata.ModeOnline}, fixture.router.deps)
 	for _, scope := range []strata.Scope{"", strata.ScopeAll} {
 		result, err := online.Search(t.Context(), SearchRequest{Scope: scope, Text: "ERROR"})
-		if err != nil || len(result.Files) == 0 || result.Files[0].Location != strata.LocationLocal {
+		if err != nil || len(result.Files) == 0 || result.Files[0].Location != strata.LocationLive {
 			t.Fatalf("online result=%+v err=%v", result, err)
 		}
 	}
@@ -728,10 +728,10 @@ func TestRouterModeScopes(t *testing.T) {
 	if nodes, err := archive.ListNodes(t.Context()); nodes == nil || len(nodes) != 0 || err != nil {
 		t.Fatalf("nodes=%v err=%v", nodes, err)
 	}
-	if _, err := archive.Files(t.Context(), FilesRequest{Scope: strata.ScopeLocal}); !errors.Is(err, errOnlineDisabled) {
+	if _, err := archive.Files(t.Context(), FilesRequest{Scope: strata.ScopeLive}); !errors.Is(err, errOnlineDisabled) {
 		t.Fatalf("files: %v", err)
 	}
-	if _, err := archive.Read(t.Context(), ReadRequest{Location: strata.LocationLocal}); !errors.Is(err, errOnlineDisabled) {
+	if _, err := archive.Read(t.Context(), ReadRequest{Location: strata.LocationLive}); !errors.Is(err, errOnlineDisabled) {
 		t.Fatalf("read: %v", err)
 	}
 }
@@ -754,7 +754,7 @@ func TestRestrictedArchiveReadChecksSourceBeforeOpeningObject(t *testing.T) {
 
 func TestFilesCursorKeepsOriginalWindow(t *testing.T) {
 	f := newFixture(t, Config{})
-	req := FilesRequest{Scope: strata.ScopeLocal, Limit: 1}
+	req := FilesRequest{Scope: strata.ScopeLive, Limit: 1}
 	first, err := f.router.Files(t.Context(), req)
 	if err != nil || first.NextCursor == "" {
 		t.Fatalf("first page: %+v, %v", first, err)
@@ -777,7 +777,7 @@ func TestSameSizeChangedLogRemainsVisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeAll, Filter: strata.Filter{Name: "same.log"}})
-	if err != nil || !slices.Contains(names(result.Files), "local:same.log") {
+	if err != nil || !slices.Contains(names(result.Files), "live:same.log") {
 		t.Fatalf("changed file hidden: %+v, %v", result, err)
 	}
 	search, err := f.router.Search(t.Context(), SearchRequest{
@@ -785,7 +785,7 @@ func TestSameSizeChangedLogRemainsVisible(t *testing.T) {
 			Name: "same.log", TimeRange: strata.TimeRange{Start: 1},
 		},
 	})
-	if err != nil || len(search.Files) == 0 || search.Files[0].Location != strata.LocationLocal || len(search.Files[0].Matches) != 1 {
+	if err != nil || len(search.Files) == 0 || search.Files[0].Location != strata.LocationLive || len(search.Files[0].Matches) != 1 {
 		t.Fatalf("changed log content hidden: %+v, %v", search, err)
 	}
 }
@@ -795,7 +795,7 @@ func TestArchiveOutsideWindowDoesNotHideLiveFile(t *testing.T) {
 	result, err := f.router.Files(t.Context(), FilesRequest{Scope: strata.ScopeAll, Filter: strata.Filter{
 		Name: "same.log", TimeRange: strata.TimeRange{Start: 201},
 	}})
-	if err != nil || !slices.Contains(names(result.Files), "local:same.log") {
+	if err != nil || !slices.Contains(names(result.Files), "live:same.log") {
 		t.Fatalf("live file hidden by archive outside query: %+v, %v", result, err)
 	}
 }
@@ -869,7 +869,7 @@ func TestSearchScansMoreThanTenFilesAndTracksProgress(t *testing.T) {
 	var progressCalls int
 	var lastScanned, lastMatches int
 	result, err := router.Search(t.Context(), SearchRequest{
-		Scope:  strata.ScopeLocal,
+		Scope:  strata.ScopeLive,
 		Filter: strata.Filter{SourceName: "api"},
 		Text:   "needle",
 		OnProgress: func(scannedFiles, matches int) {
@@ -912,7 +912,7 @@ func TestSearchMaxBytesStopsAndResumes(t *testing.T) {
 			t.Fatal("cursor did not finish")
 		}
 		res, err := router.Search(t.Context(), SearchRequest{
-			Scope:    strata.ScopeLocal,
+			Scope:    strata.ScopeLive,
 			Filter:   strata.Filter{SourceName: "api"},
 			Text:     "hit-",
 			MaxBytes: 300,
@@ -951,7 +951,7 @@ func TestSearchSkipsZeroByteFiles(t *testing.T) {
 	})
 	var scanned int
 	res, err := router.Search(t.Context(), SearchRequest{
-		Scope:  strata.ScopeLocal,
+		Scope:  strata.ScopeLive,
 		Filter: strata.Filter{SourceName: "api"},
 		Text:   "needle",
 		OnProgress: func(files, _ int) {
@@ -1067,7 +1067,7 @@ func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 
 	// 1. Search with Fields projection.
 	searchRes, err := router.Search(t.Context(), SearchRequest{
-		Scope:  strata.ScopeLocal,
+		Scope:  strata.ScopeLive,
 		Filter: strata.Filter{SourceName: "logs"},
 		Text:   "500",
 		Fields: []string{"url", "errno"},
@@ -1109,7 +1109,7 @@ func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 
 	// 3. Aggregate with time_bucket and no time_field fails fast when neither request nor source sets it.
 	if _, err := router.Aggregate(t.Context(), AggregateRequest{
-		Scope:  strata.ScopeLocal,
+		Scope:  strata.ScopeLive,
 		Filter: strata.Filter{SourceName: "logs"},
 		Spec: strata.AggregateSpec{
 			GroupBy:    []string{"url"},
@@ -1198,7 +1198,7 @@ func TestChunkTimeoutBounds(t *testing.T) {
 func TestSearchCapsLocalScanTimeoutBySoftDeadline(t *testing.T) {
 	nodes := &captureTimeoutNodes{
 		files: []strata.FileInfo{{
-			Location:  strata.LocationLocal,
+			Location:  strata.LocationLive,
 			MachineID: "m1",
 			Source:    "logs",
 			Name:      "app.log",
@@ -1210,7 +1210,7 @@ func TestSearchCapsLocalScanTimeoutBySoftDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if _, err := r.Search(ctx, SearchRequest{
-		Scope:  strata.ScopeLocal,
+		Scope:  strata.ScopeLive,
 		Filter: strata.Filter{SourceName: "logs"},
 		Text:   "err",
 	}); err != nil {

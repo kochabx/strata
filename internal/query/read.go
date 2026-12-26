@@ -40,7 +40,7 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	if r.cfg.Mode == strata.ModeOnline && (req.ArchiveID != 0 || req.Location == strata.LocationArchived) {
 		return strata.ReadResult{}, errArchivesDisabled
 	}
-	if !r.OnlineEnabled() && req.Location == strata.LocationLocal {
+	if !r.OnlineEnabled() && req.Location == strata.LocationLive {
 		return strata.ReadResult{}, errOnlineDisabled
 	}
 	if req.From < 0 || req.Count < 0 || req.Tail < 0 {
@@ -52,8 +52,8 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	if req.Count > MaxReadLines || req.Tail > MaxReadLines {
 		return strata.ReadResult{}, fmt.Errorf("%w: count and tail must not exceed %d", strata.ErrInvalidInput, MaxReadLines)
 	}
-	if req.ArchiveID > 0 && req.Location == strata.LocationLocal {
-		return strata.ReadResult{}, fmt.Errorf("%w: archive_id cannot be combined with location=local", strata.ErrInvalidInput)
+	if req.ArchiveID > 0 && req.Location == strata.LocationLive {
+		return strata.ReadResult{}, fmt.Errorf("%w: archive_id cannot be combined with location=live", strata.ErrInvalidInput)
 	}
 	principal := strata.PrincipalFrom(ctx)
 	if req.ArchiveID > 0 {
@@ -78,10 +78,10 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	}
 	if req.Location != strata.LocationArchived && r.deps.Nodes != nil {
 		result, err := r.readLocal(ctx, req)
-		if err == nil || req.Location == strata.LocationLocal || !errors.Is(err, strata.ErrNotFound) {
+		if err == nil || req.Location == strata.LocationLive || !errors.Is(err, strata.ErrNotFound) {
 			return result, err
 		}
-	} else if req.Location == strata.LocationLocal {
+	} else if req.Location == strata.LocationLive {
 		return strata.ReadResult{}, errLocalUnavailable
 	}
 	latest := strata.Filter{MachineID: req.MachineID, SourceName: req.Source, Name: req.Name}

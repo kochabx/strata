@@ -111,7 +111,7 @@ func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.
 }
 
 func (f hotIndexEntry) file(source string) strata.FileInfo {
-	return strata.FileInfo{Location: strata.LocationLocal, Source: source, Name: f.name, Size: f.size, BirthTime: f.born, ModifyTime: f.modified}
+	return strata.FileInfo{Location: strata.LocationLive, Source: source, Name: f.name, Size: f.size, BirthTime: f.born, ModifyTime: f.modified}
 }
 
 // retainDisk is called with the index locked. Only the owner descriptor is

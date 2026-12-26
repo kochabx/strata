@@ -103,7 +103,7 @@ func newAggregateCommand() *cobra.Command {
 	command.Flags().IntVar(&topN, "top", strata.DefaultTopN, "返回的 Top-N 分组数")
 	command.Flags().IntVar(&maxGroups, "max-groups", strata.DefaultMaxGroups, "单次聚合保留的最大分组数")
 	command.Flags().BoolVar(&sample, "sample", false, "每个分组附带一条脱敏样例行")
-	command.Flags().StringVar(&scope, "scope", "all", "检索范围：all / local / archived")
+	command.Flags().StringVar(&scope, "scope", "all", "检索范围：all / live / archived")
 	command.Flags().StringVar(&cursor, "cursor", "", "从上次输出的游标继续")
 	command.Flags().BoolVar(&raw, "raw", false, "跳过脱敏（仅本地配置模式）")
 	return command

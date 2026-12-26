@@ -215,7 +215,7 @@ func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req st
 			return true
 		}
 		return yield(strata.FileInfo{
-			Location: strata.LocationLocal, Source: source, Name: name, Size: times.Size,
+			Location: strata.LocationLive, Source: source, Name: name, Size: times.Size,
 			ModifyTime: time.Unix(stat.Mtime.Sec, int64(stat.Mtime.Nsec)), BirthTime: times.BirthTime,
 		}, nil)
 	}

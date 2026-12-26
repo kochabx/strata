@@ -20,7 +20,7 @@ const (
 type inspectSchemaArgs struct {
 	Source      string          `json:"source,omitzero" jsonschema:"Exact source name from list_files. Required for restricted credentials"`
 	Name        string          `json:"name,omitzero" jsonschema:"Exact source-relative path from list_files"`
-	Location    strata.Location `json:"location,omitzero" jsonschema:"local or archived. Omit to prefer live files and fall back to archives"`
+	Location    strata.Location `json:"location,omitzero" jsonschema:"live or archived. Omit to prefer live files and fall back to archives"`
 	MachineID   string          `json:"machine_id,omitzero" jsonschema:"Machine ID from list_files when multiple nodes serve the same source"`
 	ArchiveID   int64           `json:"archive_id,omitzero" jsonschema:"Archive ID from list_files to inspect a specific archived version"`
 	SampleLines int             `json:"sample_lines,omitzero" jsonschema:"Number of trailing lines to sample, 1 to 50 (default 20)"`
@@ -37,19 +37,16 @@ func (t *tools) registerInspectTool(server *mcpsdk.Server) {
 	if err != nil {
 		panic(err)
 	}
-	if prop, ok := schema.Properties["location"]; ok {
-		if t.opts.OnlineOnly {
-			prop.Enum = []any{string(strata.LocationLocal)}
-		} else {
-			prop.Enum = []any{string(strata.LocationLocal), string(strata.LocationArchived)}
-		}
-	}
+	configureLocationSchema(schema, t.opts.OnlineOnly)
 	setIntBounds(schema, "sample_lines", 1, maxInspectSampleLines)
 
+	desc := "Sample trailing lines of a live or archived file to discover its format, JSON fields, and timestamp fields for aggregate_content. Call list_files first if path, machine_id, or archive_id is unknown."
+	if t.opts.OnlineOnly {
+		desc = "Sample trailing lines of a live file to discover its format, JSON fields, and timestamp fields for aggregate_content. Call list_files first if path or machine_id is unknown."
+	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
-		Name: toolInspectSchema,
-		Description: "Sample trailing lines of a live or archived file to discover its format, JSON field names, and candidate timestamp fields (for aggregate_content group_by/time_field). " +
-			"Call list_files first if the exact path, machine_id, or archive_id is unknown.",
+		Name:        toolInspectSchema,
+		Description: desc,
 		InputSchema: schema,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
@@ -68,11 +65,11 @@ func (t *tools) handleInspectSchema(ctx context.Context, _ *mcpsdk.CallToolReque
 		}
 	}
 	switch args.Location {
-	case "", strata.LocationLocal, strata.LocationArchived:
+	case "", strata.LocationLive, strata.LocationArchived:
 	default:
-		return nil, result, fmt.Errorf("%w: location must be local or archived", strata.ErrInvalidInput)
+		return nil, result, fmt.Errorf("%w: location must be live or archived", strata.ErrInvalidInput)
 	}
-	if args.ArchiveID < 0 || (args.ArchiveID > 0 && args.Location == strata.LocationLocal) {
+	if args.ArchiveID < 0 || (args.ArchiveID > 0 && args.Location == strata.LocationLive) {
 		return nil, result, fmt.Errorf("%w: archive_id must be positive and selects an archived file", strata.ErrInvalidInput)
 	}
 	sampleLines := cmp.Or(args.SampleLines, defaultInspectSampleLines)

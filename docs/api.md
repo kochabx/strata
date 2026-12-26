@@ -47,8 +47,8 @@ server:
 
 | 模式 | 默认 `scope` | `scope=all` | 参数限制 |
 | --- | --- | --- | --- |
-| `online` | `local` | 在线文件 | `scope=archived`、`archive_id` 和 `job_id` 返回 400 |
-| `archive` | `archived` | 归档文件 | `scope=local` 和 `location=local` 返回 400，`/v1/nodes` 返回空数组 |
+| `online` | `live` | 在线文件 | `scope=archived`、`archive_id` 和 `job_id` 返回 400 |
+| `archive` | `archived` | 归档文件 | `scope=live` 和 `location=live` 返回 400，`/v1/nodes` 返回空数组 |
 | `hybrid` | `all` | 在线文件和归档文件 | 检索归档需给出时间窗起点或文件名正则 |
 
 ```bash
@@ -218,7 +218,7 @@ curl -sS http://127.0.0.1:8080/mcp \
 
 `aggregate_content` 遇到扫描截止时间时返回当前页统计和续扫游标。使用相同参数和返回的 `cursor` 继续调用，直到 `cursor` 为 null。总匹配数可将各页的 `total_matched` 相加。分组排名和文件数是每页统计。
 
-`strata://sources` 提供来源概览，`investigate-logs` 提供排查提示。用 `tools/list` 查看完整参数。默认范围为 `scope: "all"`，也可指定 `local` 或 `archived`。纯在线模式可省略 `since`，归档和混合模式的正文搜索需提供起始时间，支持 `24h` 等相对时间或带时区的时间戳。
+`strata://sources` 提供来源概览，`investigate-logs` 提供排查提示。用 `tools/list` 查看完整参数。完整模式下默认范围为 `scope: "all"`，也可指定 `live` 或 `archived`；纯在线模式会隐藏 `scope`、`location` 与归档过滤参数，且可省略 `since`。归档和混合模式的正文搜索需提供起始时间，支持 `24h` 等相对时间或带时区的时间戳。
 
 ```json
 {

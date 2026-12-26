@@ -22,7 +22,7 @@ type listFilesArgs struct {
 type readFileArgs struct {
 	Source    string          `json:"source,omitzero" jsonschema:"Exact source name from list_files. Required for restricted credentials"`
 	Name      string          `json:"name,omitzero" jsonschema:"Exact source-relative path from list_files"`
-	Location  strata.Location `json:"location,omitzero" jsonschema:"local or archived. Omit to prefer live files and fall back to archives"`
+	Location  strata.Location `json:"location,omitzero" jsonschema:"live or archived. Omit to prefer live files and fall back to archives"`
 	MachineID string          `json:"machine_id,omitzero" jsonschema:"Machine ID from list_files when multiple nodes serve the same source"`
 	ArchiveID int64           `json:"archive_id,omitzero" jsonschema:"Archive ID from list_files to read a specific archived version"`
 	From      int64           `json:"from,omitzero" jsonschema:"First line to read, 1-based. Omit to start at line 1"`
@@ -79,14 +79,38 @@ type readFileResult struct {
 	NextFrom int64             `json:"next_from,omitzero"`
 }
 
-func setScopeSchema(schema *jsonschema.Schema, onlineOnly bool) {
-	if prop, ok := schema.Properties["scope"]; ok {
-		if onlineOnly {
-			prop.Enum = []any{"all", "local"}
-			prop.Description = "local or all searches online files."
-		} else {
-			prop.Enum = []any{"all", "local", "archived"}
+func removeSchemaProperties(schema *jsonschema.Schema, names ...string) {
+	for _, name := range names {
+		delete(schema.Properties, name)
+	}
+	if len(schema.PropertyOrder) > 0 {
+		schema.PropertyOrder = slices.DeleteFunc(schema.PropertyOrder, func(field string) bool {
+			return slices.Contains(names, field)
+		})
+	}
+}
+
+func configureFilterSchema(schema *jsonschema.Schema, onlineOnly, requireSince bool, sinceDesc string) {
+	if !requireSince || onlineOnly {
+		schema.Required = slices.DeleteFunc(schema.Required, func(field string) bool { return field == "since" })
+	}
+	if sinceDesc != "" {
+		if prop, ok := schema.Properties["since"]; ok {
+			prop.Description = sinceDesc
 		}
+	}
+	if onlineOnly {
+		removeSchemaProperties(schema, "scope", "group", "filename_pattern", "fingerprint")
+	} else if prop, ok := schema.Properties["scope"]; ok {
+		prop.Enum = []any{"all", "live", "archived"}
+	}
+}
+
+func configureLocationSchema(schema *jsonschema.Schema, onlineOnly bool) {
+	if onlineOnly {
+		removeSchemaProperties(schema, "location", "archive_id")
+	} else if prop, ok := schema.Properties["location"]; ok {
+		prop.Enum = []any{string(strata.LocationLive), string(strata.LocationArchived)}
 	}
 }
 
@@ -100,7 +124,7 @@ func setIntBounds(schema *jsonschema.Schema, field string, minVal, maxVal float6
 func (t *tools) registerSourceTools(server *mcpsdk.Server) {
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolListSources,
-		Description: "Discover file sources this credential can read and the live nodes currently serving them.",
+		Description: "Discover readable file sources and the live nodes currently serving them. Call first when source names are unknown.",
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
 			IdempotentHint: true,
@@ -122,15 +146,17 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 	if err != nil {
 		panic(err)
 	}
-	listSchema.Required = slices.DeleteFunc(listSchema.Required, func(field string) bool { return field == "since" })
-	listSchema.Properties["since"].Description = "Optional start of time window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone"
-	setScopeSchema(listSchema, t.opts.OnlineOnly)
+	configureFilterSchema(listSchema, t.opts.OnlineOnly, false, "Optional start of time window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone")
 	setIntBounds(listSchema, "limit", 1, float64(query.MaxFilesPageLimit))
 	listSchema.Properties["limit"].Description = fmt.Sprintf("Page size, 1 to %d (default %d)", query.MaxFilesPageLimit, defaultListLimit)
 
+	listDesc := "Find live and archived files (including empty files) by source, path, or time window. Paginate via non-null cursor with identical args; check coverage and issues."
+	if t.opts.OnlineOnly {
+		listDesc = "Find live files (including empty files) by source, path, or time window. Paginate via non-null cursor with identical args; check coverage and issues."
+	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolListFiles,
-		Description: "Find live and archived files (including empty files) by filename, path, source, or time window. Follow a non-null cursor with identical arguments for more pages. Check coverage and issues for any gaps.",
+		Description: listDesc,
 		InputSchema: listSchema,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
@@ -143,21 +169,19 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 	if err != nil {
 		panic(err)
 	}
-	if prop, ok := readSchema.Properties["location"]; ok {
-		if t.opts.OnlineOnly {
-			prop.Enum = []any{string(strata.LocationLocal)}
-		} else {
-			prop.Enum = []any{string(strata.LocationLocal), string(strata.LocationArchived)}
-		}
-	}
+	configureLocationSchema(readSchema, t.opts.OnlineOnly)
 	setIntBounds(readSchema, "from", 1, 1<<50)
 	setIntBounds(readSchema, "count", 1, float64(query.MaxReadLines))
 	readSchema.Properties["count"].Description = fmt.Sprintf("Number of lines to read, 1 to %d (default %d). May return fewer lines if the byte budget is reached; use next_from to continue", query.MaxReadLines, defaultReadCount)
 	setIntBounds(readSchema, "tail", 1, float64(query.MaxReadLines))
 
+	readDesc := "Read redacted lines from a live or archived file by range (from/count) or end (tail). Call list_files first if path, machine_id, or archive_id is unknown; follow next_from to page forward."
+	if t.opts.OnlineOnly {
+		readDesc = "Read redacted lines from a live file by range (from/count) or end (tail). Call list_files first if path or machine_id is unknown; follow next_from to page forward. Use search_content for keyword lookup."
+	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolReadFile,
-		Description: "Read lines from a known live or archived file (with server redaction) using from/count or tail. Call list_files first if the exact path, machine_id, or archive_id is unknown. Output is byte-budgeted: follow next_from as from to continue forward; tail returns the newest lines that fit without line numbers. Use search_content to find lines by keyword.",
+		Description: readDesc,
 		InputSchema: readSchema,
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,

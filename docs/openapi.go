@@ -51,7 +51,7 @@ var OpenAPIJSON = []byte(`{
     "/v1/files": {
       "get": {
         "summary": "List live and archived files",
-        "description": "List live files and committed archives with cursor pagination. Scope defaults to local in online mode, archived in archive mode and all in hybrid mode.",
+        "description": "List live files and committed archives with cursor pagination. Scope defaults to live in online mode, archived in archive mode and all in hybrid mode.",
         "operationId": "listFiles",
         "tags": [
           "files"
@@ -196,7 +196,7 @@ var OpenAPIJSON = []byte(`{
               "type": "string",
               "enum": [
                 "all",
-                "local",
+                "live",
                 "archived"
               ]
             }
@@ -380,7 +380,7 @@ var OpenAPIJSON = []byte(`{
             "schema": {
               "type": "string",
               "enum": [
-                "local",
+                "live",
                 "archived"
               ]
             },
@@ -917,7 +917,7 @@ var OpenAPIJSON = []byte(`{
           "location": {
             "type": "string",
             "enum": [
-              "local",
+              "live",
               "archived"
             ]
           },
@@ -1096,7 +1096,7 @@ var OpenAPIJSON = []byte(`{
             "type": "string",
             "enum": [
               "all",
-              "local",
+              "live",
               "archived"
             ],
             "default": "all"

@@ -103,8 +103,8 @@ func TestArchiveRuntimeSkipsHotReadsAndCluster(t *testing.T) {
 	if err != nil || nodes == nil || len(nodes) != 0 {
 		t.Fatalf("nodes=%v err=%v", nodes, err)
 	}
-	if _, err := runtime.Reader.Files(t.Context(), FilesRequest{Scope: strata.ScopeLocal}); !errors.Is(err, strata.ErrInvalidInput) {
-		t.Fatalf("local scope: %v", err)
+	if _, err := runtime.Reader.Files(t.Context(), FilesRequest{Scope: strata.ScopeLive}); !errors.Is(err, strata.ErrInvalidInput) {
+		t.Fatalf("live scope: %v", err)
 	}
 	for name, initialize := range map[string]func(context.Context, string) (*kitapp.Application, func(), error){
 		"run": initializeApp, "agent": initializeAgent, "server": initializeServer,

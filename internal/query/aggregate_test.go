@@ -59,7 +59,7 @@ func (f aggregateTimeoutHotFile) ReadAtContext(ctx context.Context, p []byte, of
 }
 
 func TestAggregateResumesTimedOutFile(t *testing.T) {
-	for _, scope := range []strata.Scope{strata.ScopeLocal, strata.ScopeArchived, strata.ScopeAll} {
+	for _, scope := range []strata.Scope{strata.ScopeLive, strata.ScopeArchived, strata.ScopeAll} {
 		t.Run(string(scope), func(t *testing.T) {
 			const pairs = 6000
 			a, b := "{\"status\":\"a\"}\n", "{\"status\":\"b\"}\n"
@@ -131,7 +131,7 @@ func TestAggregateResumesTimedOutFile(t *testing.T) {
 				wantB++
 				wantBytes += int64(len(other))
 			}
-			if scope != strata.ScopeLocal {
+			if scope != strata.ScopeLive {
 				wantB++
 				wantBytes += int64(len(other))
 			}

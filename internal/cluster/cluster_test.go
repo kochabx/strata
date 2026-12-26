@@ -178,7 +178,7 @@ func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
 	if time.Since(start) > 3*time.Second {
 		t.Fatalf("dead node was not a fast failure: %v", time.Since(start))
 	}
-	if len(files) != 1 || files[0].MachineID != "m-a" || files[0].Location != strata.LocationLocal || files[0].ModifyTime.Year() != 2026 {
+	if len(files) != 1 || files[0].MachineID != "m-a" || files[0].Location != strata.LocationLive || files[0].ModifyTime.Year() != 2026 {
 		t.Fatalf("files=%+v (web node must be pruned)", files)
 	}
 	if len(warnings) != 1 || warnings[0].MachineID != "m-dead" {
@@ -239,7 +239,7 @@ func TestUnicastScanCarriesRequestAndMapsErrors(t *testing.T) {
 		t.Fatalf("unknown machine err=%v", err)
 	}
 	read, err := client.Read(t.Context(), "m", strata.LocalReadRequest{Source: "api", Name: "x"})
-	if err != nil || read.File.MachineID != "m" || read.File.Location != strata.LocationLocal || read.Lines[0].Text != "x" {
+	if err != nil || read.File.MachineID != "m" || read.File.Location != strata.LocationLive || read.Lines[0].Text != "x" {
 		t.Fatalf("read=%+v err=%v", read, err)
 	}
 	// Not-found answers are not node failures.

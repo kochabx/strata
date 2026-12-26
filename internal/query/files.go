@@ -87,7 +87,7 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 	if req.PrefixCursors {
 		result.encodePrefix = encodePage
 	}
-	if c.Phase == strata.LocationLocal {
+	if c.Phase == strata.LocationLive {
 		if r.deps.Nodes == nil {
 			return result, errLocalUnavailable
 		}
@@ -105,13 +105,13 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 					continue
 				}
 				if len(result.Files) == limit {
-					result.NextCursor = encodePage(cursor{Phase: strata.LocationLocal, After: c.After})
+					result.NextCursor = encodePage(cursor{Phase: strata.LocationLive, After: c.After})
 					return result, nil
 				}
 				c.After = localKey(f)
 				result.Files = append(result.Files, f)
 				if req.PrefixCursors {
-					result.prefix = append(result.prefix, cursor{Phase: strata.LocationLocal, After: c.After})
+					result.prefix = append(result.prefix, cursor{Phase: strata.LocationLive, After: c.After})
 				}
 			}
 			if !more {

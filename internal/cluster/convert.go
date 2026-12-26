@@ -20,7 +20,7 @@ func fileToPB(f strata.FileInfo) *pb.FileInfo {
 
 func fileFromPB(f *pb.FileInfo, machineID string) strata.FileInfo {
 	out := strata.FileInfo{
-		Location:    strata.LocationLocal,
+		Location:    strata.LocationLive,
 		MachineID:   machineID,
 		Source:      f.GetSource(),
 		Name:        f.GetName(),

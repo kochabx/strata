@@ -296,9 +296,9 @@ func (h *FileHandler) Read(w http.ResponseWriter, r *http.Request) {
 	}
 	req.ArchiveID, req.From, req.Count, req.Tail = values[0], values[1], int(values[2]), int(values[3])
 	switch req.Location {
-	case "", strata.LocationLocal, strata.LocationArchived:
+	case "", strata.LocationLive, strata.LocationArchived:
 	default:
-		writeFault(w, r, fault.BadRequest("location must be local or archived"))
+		writeFault(w, r, fault.BadRequest("location must be live or archived"))
 		return
 	}
 	principal := strata.PrincipalFrom(r.Context())

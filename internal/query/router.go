@@ -86,12 +86,12 @@ func (r *Router) redactor(raw bool) *content.Redactor {
 // localApplies reports whether the filter can match local files, which have
 // no archive group, fingerprint or path pattern.
 func localApplies(scope strata.Scope, f strata.Filter) bool {
-	return scope.Includes(strata.LocationLocal) && f.DisplayGroup == "" && f.Fingerprint == "" && f.Pattern == ""
+	return scope.Includes(strata.LocationLive) && f.DisplayGroup == "" && f.Fingerprint == "" && f.Pattern == ""
 }
 
 func (r *Router) startPhase(scope strata.Scope, filter strata.Filter) strata.Location {
 	if r.deps.Nodes != nil && localApplies(scope, filter) {
-		return strata.LocationLocal
+		return strata.LocationLive
 	}
 	return strata.LocationArchived
 }
@@ -207,10 +207,10 @@ func (r *Router) scope(scope strata.Scope) (strata.Scope, error) {
 			return "", errArchivesDisabled
 		}
 		if scope == strata.ScopeAll || scope == "" {
-			return strata.ScopeLocal, nil
+			return strata.ScopeLive, nil
 		}
 	case strata.ModeArchive:
-		if scope == strata.ScopeLocal {
+		if scope == strata.ScopeLive {
 			return "", errOnlineDisabled
 		}
 		if scope == strata.ScopeAll || scope == "" {

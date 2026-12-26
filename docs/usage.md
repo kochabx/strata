@@ -69,7 +69,7 @@ strata -v              # 版本、提交与 Go 版本；-o json 输出结构化�
 ```bash
 # 在线文件与归档一起列出；在线文件与当前查询中的归档副本指纹一致时只显示归档
 strata ls --scope all --source logs
-strata ls --scope local --machine "$MACHINE_ID"
+strata ls --scope live --machine "$MACHINE_ID"
 
 # 字面检索，前后 2 行上下文；默认自动跟进续扫游标直到扫完
 strata search ERROR -a logs --range 1h -C 2
@@ -90,10 +90,10 @@ strata cat -a logs -f app.log --location archived
 strata admin nodes
 ```
 
-- `ls` 默认范围为 online 的 `local`、archive 的 `archived`、hybrid 的 `all`。
+- `ls` 默认范围为 online 的 `live`、archive 的 `archived`、hybrid 的 `all`。
 - `cat`、连续 `search` 和 `storage reconcile` 的 JSON 输出采用 JSONL。单次 `search --once -o json` 输出一个含 `window`、`files` 和可选 `next_cursor` 的对象。
 - 输出采用 grep 风格：`行号:` 为匹配行，`行号-` 为上下文，`--` 分隔不连续片段；`-o json` 输出完整结构。
-- 会查到归档时（`--scope` 为默认的 `all` 或 `archived`）必须给时间窗起点（`--range` 或 `--start`）或文件名正则（`-m`），否则报错，避免读遍某个来源的全部历史归档；只给 `--end` 不算。给了 `-m` 时只查归档；只查在线文件用 `--scope local`，不需要时间窗。HTTP 检索规则相同；MCP 的 `search_content` 在 `archive` 和 `hybrid` 模式要求 `since`，见 [MCP 日志查询](api.md#mcp-日志查询)。
+- 会查到归档时（`--scope` 为默认的 `all` 或 `archived`）必须给时间窗起点（`--range` 或 `--start`）或文件名正则（`-m`），否则报错，避免读遍某个来源的全部历史归档；只给 `--end` 不算。给了 `-m` 时只查归档；只查在线文件用 `--scope live`，不需要时间窗。HTTP 检索规则相同；MCP 的 `search_content` 在 `archive` 和 `hybrid` 模式要求 `since`，见 [MCP 日志查询](api.md#mcp-日志查询)。
 - 同一页的文件并发扫描（`query.searchConcurrency`，默认 4），结果按文件顺序返回；单次请求内每个文件的扫描受 `query.scanChunkBytes` / `query.scanChunkTimeout` 约束，超出后以游标精确续扫，不遗漏、不重复。
 - 结果按 `query.redact` 脱敏：密钥类规则先脱敏再匹配，按原值搜不到；`searchable: true` 的规则（如手机号）可用完整原值按字面量命中，结果显示为 `138****5678` 之类的掩码，正则检索只匹配脱敏后的文本。本地配置模式下 `--raw` 可查看原文（不影响归档与 `pull`）。
 - 冷存储归档会在该文件结果中提示先执行 `strata storage thaw`。

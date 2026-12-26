@@ -64,7 +64,7 @@ func listFiles(cmd *cobra.Command, filter strata.Query, scope string) error {
 
 func init() {
 	rootCmd.AddCommand(lsCmd)
-	lsCmd.Flags().String(flagScope, "", "范围：archived / all / local（默认取决于运行模式）")
+	lsCmd.Flags().String(flagScope, "", "范围：archived / all / live（默认取决于运行模式）")
 	addRemoteFlags(lsCmd)
 	// Define flags
 	AddFilterFlags(lsCmd)

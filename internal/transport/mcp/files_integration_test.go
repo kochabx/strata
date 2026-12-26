@@ -57,7 +57,7 @@ func TestFileToolsWithRealOnlineLogs(t *testing.T) {
 	})
 	reader := &countingFileReader{Router: router}
 	session := connect(t, New(reader, Options{OnlineOnly: true, MaxResultBytes: 1100}))
-	args := map[string]any{"source": "api", "scope": "local", "filename_contains": "file-"}
+	args := map[string]any{"source": "api", "filename_contains": "file-"}
 	seen := make(map[string]bool)
 	for page := 0; ; page++ {
 		if page >= 12 {
@@ -91,7 +91,7 @@ func TestFileToolsWithRealOnlineLogs(t *testing.T) {
 		}
 		args["cursor"] = *result.Cursor
 	}
-	read := map[string]any{"source": "api", "name": name, "location": "local", "count": 9}
+	read := map[string]any{"source": "api", "name": name, "count": 9}
 	var first readFileResult
 	wire := paginationFields(t, call(t, session, "read_file", read, &first).StructuredContent)
 	if _, ok := wire["cursor"]; ok || wire["next_from"] == nil {
@@ -157,7 +157,7 @@ func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
 
 	var tailed readFileResult
 	rawTailed := call(t, session, "read_file", map[string]any{
-		"source": "api", "name": "tail.log", "location": "local", "tail": 10,
+		"source": "api", "name": "tail.log", "tail": 10,
 	}, &tailed).StructuredContent
 	wire := paginationFields(t, rawTailed)
 	if _, ok := wire["next_from"]; ok || tailed.NextFrom != 0 {
@@ -179,7 +179,7 @@ func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
 
 	var longTailed readFileResult
 	call(t, session, "read_file", map[string]any{
-		"source": "api", "name": "long-tail.log", "location": "local", "tail": 2,
+		"source": "api", "name": "long-tail.log", "tail": 2,
 	}, &longTailed)
 	if len(longTailed.Lines) != 1 || !longTailed.Lines[0].Truncated {
 		t.Fatalf("expected 1 truncated line, got %+v", longTailed.Lines)

@@ -21,11 +21,11 @@ func CutFileCursor(cursor string) (string, string, bool) {
 	return strings.Cut(cursor, FileCursorSeparator)
 }
 
-// Location tells whether a file is read from a node's local disk or from the archive.
+// Location tells whether a file is read from a live node or from the archive.
 type Location string
 
 const (
-	LocationLocal    Location = "local"
+	LocationLive     Location = "live"
 	LocationArchived Location = "archived"
 )
 
@@ -34,19 +34,19 @@ type Scope string
 
 const (
 	ScopeAll      Scope = "all"
-	ScopeLocal    Scope = "local"
+	ScopeLive     Scope = "live"
 	ScopeArchived Scope = "archived"
 )
 
-// ParseScope accepts "", all, local or archived; empty means all.
+// ParseScope accepts "", all, live or archived; empty means all.
 func ParseScope(value string) (Scope, error) {
 	switch Scope(value) {
 	case "":
 		return ScopeAll, nil
-	case ScopeAll, ScopeLocal, ScopeArchived:
+	case ScopeAll, ScopeLive, ScopeArchived:
 		return Scope(value), nil
 	}
-	return "", fmt.Errorf("%w: scope must be all, local or archived", ErrInvalidInput)
+	return "", fmt.Errorf("%w: scope must be all, live or archived", ErrInvalidInput)
 }
 
 // Includes reports whether the scope covers a location.
@@ -184,7 +184,7 @@ type RedactRule struct {
 	Searchable bool `json:"searchable,omitzero"`
 }
 
-// FileInfo describes a searchable file, local or archived.
+// FileInfo describes a searchable file, live or archived.
 type FileInfo struct {
 	Location     Location  `json:"location"`
 	MachineID    string    `json:"machine_id"`
@@ -194,7 +194,7 @@ type FileInfo struct {
 	Size         int64     `json:"size"`
 	ModifyTime   time.Time `json:"modify_time,omitzero"`
 	BirthTime    int64     `json:"birth_time,omitzero"`
-	ID           int64     `json:"id,omitzero"` // archive ID; zero for local files
+	ID           int64     `json:"id,omitzero"` // archive ID; zero for live files
 	Fingerprint  string    `json:"fingerprint,omitzero"`
 	ObjectKey    string    `json:"-"`
 	ObjectSize   int64     `json:"-"`

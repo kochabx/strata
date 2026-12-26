@@ -133,7 +133,7 @@ func (r *Router) Search(ctx context.Context, req SearchRequest) (SearchResult, e
 	// Without a start or a filename pattern, a search would read every
 	// archive of the matched files, however old.
 	if req.Scope.Includes(strata.LocationArchived) && req.Filter.TimeRange.Start == 0 && req.Filter.Pattern == "" {
-		return SearchResult{}, fmt.Errorf("%w: searching archives needs a time window start (start/range) or a filename pattern; use scope local for live files only", strata.ErrInvalidInput)
+		return SearchResult{}, fmt.Errorf("%w: searching archives needs a time window start (start/range) or a filename pattern; use scope live for live files only", strata.ErrInvalidInput)
 	}
 	if req.Before < 0 || req.Before > MaxContextLines || req.After < 0 || req.After > MaxContextLines {
 		return SearchResult{}, fmt.Errorf("%w: before_lines and after_lines must be between 0 and %d", strata.ErrInvalidInput, MaxContextLines)

@@ -197,7 +197,7 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata
 			incomplete = fmt.Errorf("%w: file limit reached", strata.ErrIncompleteFileList)
 			break
 		}
-		file.MachineID, file.Location = l.machineID, strata.LocationLocal
+		file.MachineID, file.Location = l.machineID, strata.LocationLive
 		if strata.LocalFileCursor(file.Source, file.Name) <= req.After {
 			continue
 		}
@@ -312,7 +312,7 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 	redactLines(redactor, req.Source, lines)
 	return strata.ReadResult{
 		File: strata.FileInfo{
-			Location:  strata.LocationLocal,
+			Location:  strata.LocationLive,
 			MachineID: l.machineID,
 			Source:    req.Source,
 			Name:      req.Name,
@@ -466,7 +466,7 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 	}
 
 	next, err := decodeCursor(req.After)
-	if err != nil || (next.Phase != "" && next.Phase != strata.LocationLocal) {
+	if err != nil || (next.Phase != "" && next.Phase != strata.LocationLive) {
 		return strata.NodeAggregateResult{}, fmt.Errorf("%w: invalid agent aggregation cursor", strata.ErrInvalidInput)
 	}
 	after := next.After
@@ -543,7 +543,7 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 
 	out := strata.NodeAggregateResult{Warnings: warnings}
 	resume := next
-	resume.Phase = strata.LocationLocal
+	resume.Phase = strata.LocationLive
 	for i, f := range files {
 		res := results[i]
 		if (res.scan.Aggregate == nil && res.scan.Next == nil && res.err == nil) || errors.Is(res.err, context.DeadlineExceeded) {
@@ -563,7 +563,7 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 		if i == 0 && next.File != "" {
 			resume.ResumedFiles = appendResumedFile(resume.ResumedFiles, rotation)
 		} else if slices.Contains(resume.ResumedFiles, rotation) {
-			resume = cursor{Phase: strata.LocationLocal, After: key, ResumedFiles: resume.ResumedFiles}
+			resume = cursor{Phase: strata.LocationLive, After: key, ResumedFiles: resume.ResumedFiles}
 			continue
 		}
 		if res.scan.Aggregate != nil {
@@ -578,13 +578,13 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 			if res.scan.FileIdentity == "" {
 				return strata.NodeAggregateResult{}, fmt.Errorf("cannot resume aggregation for %q without its file identity", f.Name)
 			}
-			out.Next = (cursor{Phase: strata.LocationLocal, File: key, Pos: *res.scan.Next, FileIdentity: res.scan.FileIdentity, ResumedFiles: resume.ResumedFiles}).encode()
+			out.Next = (cursor{Phase: strata.LocationLive, File: key, Pos: *res.scan.Next, FileIdentity: res.scan.FileIdentity, ResumedFiles: resume.ResumedFiles}).encode()
 			break
 		}
 		if req.IncludeFingerprints && f.Fingerprint != "" {
 			out.Fingerprints = append(out.Fingerprints, archiveIdentity(f))
 		}
-		resume = cursor{Phase: strata.LocationLocal, After: key, ResumedFiles: resume.ResumedFiles}
+		resume = cursor{Phase: strata.LocationLive, After: key, ResumedFiles: resume.ResumedFiles}
 	}
 	out.Aggregate = agg.Snapshot(0)
 	return out, nil

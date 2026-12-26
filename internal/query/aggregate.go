@@ -122,7 +122,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 		req.Filter.TimeRange = strata.TimeRange{Start: c.Start, End: c.End}
 	}
 	if req.Scope.Includes(strata.LocationArchived) && req.Filter.TimeRange.Start == 0 && req.Filter.Pattern == "" {
-		return AggregateResult{}, fmt.Errorf("%w: aggregating archives needs a time window start (start/range) or a filename pattern; use scope local for live files only", strata.ErrInvalidInput)
+		return AggregateResult{}, fmt.Errorf("%w: aggregating archives needs a time window start (start/range) or a filename pattern; use scope live for live files only", strata.ErrInvalidInput)
 	}
 	if c.Phase != "" && !req.Scope.Includes(c.Phase) {
 		return AggregateResult{}, fmt.Errorf("%w: cursor belongs to a different scope", strata.ErrInvalidInput)
@@ -140,14 +140,14 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 	stopReason := PageStopComplete
 
 	var nextCursor *cursor
-	if c.Phase == strata.LocationLocal {
+	if c.Phase == strata.LocationLive {
 		if r.deps.Nodes == nil {
 			return AggregateResult{}, errLocalUnavailable
 		}
 		nodeCtx := r.withNodeSnapshot(ctx)
 		var agentCursor string
 		if c.File != "" || c.After != "" || len(c.ResumedFiles) > 0 {
-			at := cursor{Phase: strata.LocationLocal, File: c.File, After: c.After, Pos: c.Pos,
+			at := cursor{Phase: strata.LocationLive, File: c.File, After: c.After, Pos: c.Pos,
 				FileIdentity: c.FileIdentity, ResumedFiles: c.ResumedFiles}
 			agentCursor = at.encode()
 		}
@@ -191,7 +191,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 			if err != nil {
 				return AggregateResult{}, fmt.Errorf("invalid aggregation continuation from agent %q: %w", nodeRes.NextMachine, err)
 			}
-			at.Phase, at.AggregateMachine = strata.LocationLocal, nodeRes.NextMachine
+			at.Phase, at.AggregateMachine = strata.LocationLive, nodeRes.NextMachine
 			nextCursor = &at
 			stopReason = PageStopChunk
 			if nodeRes.Next != "" || nodeRes.TimedOut {

@@ -23,7 +23,7 @@ type fakeReader struct {
 }
 
 func (f *fakeReader) Files(_ context.Context, req query.FilesRequest) (query.FilesResult, error) {
-	return query.FilesResult{Files: []strata.FileInfo{{Source: req.Filter.SourceName, Name: req.Filter.Contains, Location: strata.LocationLocal}}}, nil
+	return query.FilesResult{Files: []strata.FileInfo{{Source: req.Filter.SourceName, Name: req.Filter.Contains, Location: strata.LocationLive}}}, nil
 }
 
 func (f *fakeReader) Read(_ context.Context, req query.ReadRequest) (strata.ReadResult, error) {
@@ -494,7 +494,7 @@ func TestRenderSearchPageDropsContextBeforeTruncatingText(t *testing.T) {
 					Source:    "api",
 					MachineID: "m1",
 					Name:      "app.log",
-					Location:  strata.LocationLocal,
+					Location:  strata.LocationLive,
 				},
 				Matches: []strata.Match{{
 					Line:   42,
@@ -603,8 +603,8 @@ func TestDefaultLimitsAndBudget(t *testing.T) {
 }
 
 func TestSearchFilesOnlyMode(t *testing.T) {
-	resume1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"local","f":"m1:api:a.log"}`))
-	resume2 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"local","f":"m1:api:b.log"}`))
+	resume1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"live","f":"m1:api:a.log"}`))
+	resume2 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"live","f":"m1:api:b.log"}`))
 	reader := &captureReader{
 		searchFn: func(req query.SearchRequest) query.SearchResult {
 			if req.OnProgress != nil {
@@ -613,17 +613,17 @@ func TestSearchFilesOnlyMode(t *testing.T) {
 			return query.SearchResult{
 				Files: []query.SearchedFile{
 					{
-						FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "a.log"},
+						FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "a.log"},
 						Summary:  &strata.ScanSummary{Count: 2, FirstLine: 10, LastLine: 25},
 						Resume:   resume1,
 					},
 					{
-						FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "a.log"},
+						FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "a.log"},
 						Summary:  &strata.ScanSummary{Count: 1, FirstLine: 40, LastLine: 40},
 						Resume:   resume1,
 					},
 					{
-						FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "b.log"},
+						FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "b.log"},
 						Summary:  &strata.ScanSummary{Count: 1, FirstLine: 5, LastLine: 5},
 						Resume:   resume2,
 					},
@@ -693,7 +693,7 @@ func TestHTTPHandlerUsesSSEAndSendsProgress(t *testing.T) {
 			}
 			return query.SearchResult{
 				Files: []query.SearchedFile{{
-					FileInfo: strata.FileInfo{Location: strata.LocationLocal, MachineID: "m1", Source: "api", Name: "app.log"},
+					FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "app.log"},
 					Matches:  []strata.Match{{Line: 1, Text: "hit"}},
 				}},
 			}
@@ -752,5 +752,124 @@ func TestToolMetricsUseBoundedLabels(t *testing.T) {
 	}
 	if len(expected) != 0 {
 		t.Fatalf("missing metrics: %v", expected)
+	}
+}
+
+func TestToolSchemasAndDescriptions(t *testing.T) {
+	type propSchema struct {
+		Description string `json:"description"`
+		Enum        []any  `json:"enum"`
+	}
+	type toolSchema struct {
+		Required   []string              `json:"required"`
+		Properties map[string]propSchema `json:"properties"`
+	}
+	parseSchema := func(t *testing.T, tool *mcpsdk.Tool) toolSchema {
+		t.Helper()
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s toolSchema
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	for _, onlineOnly := range []bool{false, true} {
+		name := "full"
+		if onlineOnly {
+			name = "online_only"
+		}
+		t.Run(name, func(t *testing.T) {
+			session := connect(t, New(&fakeReader{}, Options{OnlineOnly: onlineOnly}))
+			list, err := session.ListTools(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byName := make(map[string]*mcpsdk.Tool, len(list.Tools))
+			for _, tool := range list.Tools {
+				byName[tool.Name] = tool
+				if len(tool.Description) > 250 {
+					t.Errorf("%s description length = %d (> 250): %q", tool.Name, len(tool.Description), tool.Description)
+				}
+				if onlineOnly {
+					lower := strings.ToLower(tool.Description)
+					if strings.Contains(lower, "archived") || strings.Contains(lower, "archive_id") {
+						t.Errorf("%s description mentions archives in OnlineOnly mode: %q", tool.Name, tool.Description)
+					}
+				}
+			}
+			if len(byName) != 6 {
+				t.Fatalf("got %d tools, want 6", len(byName))
+			}
+
+			for _, filterTool := range []string{"list_files", "search_content", "aggregate_content"} {
+				s := parseSchema(t, byName[filterTool])
+				if onlineOnly {
+					for _, hidden := range []string{"scope", "group", "filename_pattern", "fingerprint"} {
+						if _, ok := s.Properties[hidden]; ok {
+							t.Errorf("%s should omit %s in OnlineOnly mode", filterTool, hidden)
+						}
+					}
+					if slices.Contains(s.Required, "since") {
+						t.Errorf("%s should not require since in OnlineOnly mode", filterTool)
+					}
+				} else {
+					for _, present := range []string{"scope", "group", "filename_pattern", "fingerprint"} {
+						if _, ok := s.Properties[present]; !ok {
+							t.Errorf("%s missing %s in full mode", filterTool, present)
+						}
+					}
+					if !slices.Equal(s.Properties["scope"].Enum, []any{"all", "live", "archived"}) {
+						t.Errorf("%s scope enum = %v, want [all live archived]", filterTool, s.Properties["scope"].Enum)
+					}
+					if filterTool != "list_files" && !slices.Contains(s.Required, "since") {
+						t.Errorf("%s should require since in full mode", filterTool)
+					}
+				}
+			}
+
+			for _, locTool := range []string{"read_file", "inspect_schema"} {
+				s := parseSchema(t, byName[locTool])
+				if onlineOnly {
+					for _, hidden := range []string{"location", "archive_id"} {
+						if _, ok := s.Properties[hidden]; ok {
+							t.Errorf("%s should omit %s in OnlineOnly mode", locTool, hidden)
+						}
+					}
+				} else {
+					for _, present := range []string{"location", "archive_id"} {
+						if _, ok := s.Properties[present]; !ok {
+							t.Errorf("%s missing %s in full mode", locTool, present)
+						}
+					}
+					if !slices.Equal(s.Properties["location"].Enum, []any{"live", "archived"}) {
+						t.Errorf("%s location enum = %v, want [live archived]", locTool, s.Properties["location"].Enum)
+					}
+				}
+			}
+
+			discover, err := session.Discover(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if onlineOnly && (strings.Contains(discover.Instructions, "archived") || strings.Contains(discover.Instructions, "thawing")) {
+				t.Errorf("OnlineOnly instructions mention archives:\n%s", discover.Instructions)
+			}
+
+			prompt, err := session.GetPrompt(t.Context(), &mcpsdk.GetPromptParams{
+				Name:      "investigate-logs",
+				Arguments: map[string]string{"symptom": "HTTP 502"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			promptText := prompt.Messages[0].Content.(*mcpsdk.TextContent).Text
+			if onlineOnly && strings.Contains(promptText, "archive_id") {
+				t.Errorf("OnlineOnly prompt mentions archive_id:\n%s", promptText)
+			}
+		})
 	}
 }

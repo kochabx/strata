@@ -108,7 +108,7 @@ func newSearchCommand() *cobra.Command {
 	command.Flags().IntVarP(&before, "before", "B", 0, "每个匹配前的上下文行数（0–5）")
 	command.Flags().IntVarP(&after, "after", "A", 0, "每个匹配后的上下文行数（0–5）")
 	command.Flags().IntVarP(&context, "context", "C", 0, "同时设置 -B 与 -A")
-	command.Flags().StringVar(&scope, "scope", "all", "检索范围：all / local / archived")
+	command.Flags().StringVar(&scope, "scope", "all", "检索范围：all / live / archived")
 	maxMatchesUsage := fmt.Sprintf("每次请求返回的匹配总数（1–%d，不传时由服务端决定，默认 %d）",
 		app.MaxMatchesLimit, app.DefaultMaxMatches)
 	command.Flags().IntVar(&maxMatches, "max-matches", 0, maxMatchesUsage)
@@ -193,8 +193,8 @@ func newCatCommand() *cobra.Command {
 					// Keep reading the same file the first page resolved to.
 					if req.ArchiveID == 0 && result.File.ID > 0 {
 						req.ArchiveID = result.File.ID
-					} else if result.File.Location == strata.LocationLocal {
-						req.Location, req.MachineID = strata.LocationLocal, result.File.MachineID
+					} else if result.File.Location == strata.LocationLive {
+						req.Location, req.MachineID = strata.LocationLive, result.File.MachineID
 					}
 				}
 			})
@@ -204,7 +204,7 @@ func newCatCommand() *cobra.Command {
 	command.Flags().StringVarP(&source, "source", "a", "", "来源名称")
 	command.Flags().StringVarP(&name, "file", "f", "", "文件名（来源内相对路径）")
 	command.Flags().StringVar(&machine, "machine", "", "机器 ID（多个节点提供同一来源时必填）")
-	command.Flags().StringVar(&location, "location", "", "local（在线文件）或 archived（最新归档）")
+	command.Flags().StringVar(&location, "location", "", "live（在线文件）或 archived（最新归档）")
 	command.Flags().Int64Var(&from, "from", 1, "起始行号")
 	command.Flags().IntVarP(&lines, "lines", "n", 0, "读取行数（0 表示读到末尾）")
 	command.Flags().IntVar(&tail, "tail", 0, "只输出最后 N 行（最多 1000）")
