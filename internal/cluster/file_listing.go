@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"context"
+	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -9,8 +11,6 @@ import (
 
 	pb "github.com/kochabx/strata/internal/cluster/clusterpb"
 	"github.com/kochabx/strata/internal/strata"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 )
 
 // Files lists live files across agents. Unreachable agents become warnings.
@@ -53,12 +53,29 @@ func (c *Client) Files(
 			if limit > 0 {
 				request.PageSize = uint32(min(fileListPageSize, limit-len(answers[i].files)))
 			}
-			var resp *pb.ListFilesResponse
-			var trailer metadata.MD
-			err := c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) (err error) {
+			var respFiles []*pb.FileInfo
+			var next string
+			var warnings []string
+			err := c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) error {
 				request.After = []byte(after)
-				resp, err = agent.ListFiles(ctx, request, grpc.Trailer(&trailer))
-				return err
+				stream, err := agent.ListFiles(ctx, request)
+				if err != nil {
+					return err
+				}
+				for {
+					chunk, recvErr := stream.Recv()
+					if errors.Is(recvErr, io.EOF) {
+						warnings = stream.Trailer().Get(fileListWarningTrailer)
+						return nil
+					}
+					if recvErr != nil {
+						return recvErr
+					}
+					respFiles = append(respFiles, chunk.GetFiles()...)
+					if len(chunk.GetNext()) > 0 {
+						next = string(chunk.GetNext())
+					}
+				}
 			})
 			if err != nil {
 				if ctx.Err() != nil {
@@ -67,10 +84,10 @@ func (c *Client) Files(
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: err.Error(), IncompleteFileList: after != ""}
 				return
 			}
-			if warnings := trailer.Get(fileListWarningTrailer); len(warnings) > 0 {
+			if len(warnings) > 0 {
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: warnings[0], IncompleteFileList: true}
 			}
-			for _, f := range resp.GetFiles() {
+			for _, f := range respFiles {
 				if strata.LiveFileCursor(f.GetSource(), f.GetName()) <= after {
 					continue
 				}
@@ -79,7 +96,6 @@ func (c *Client) Files(
 					return
 				}
 			}
-			next := string(resp.GetNext())
 			if next == "" {
 				return
 			}

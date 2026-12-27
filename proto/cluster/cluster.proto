@@ -3,8 +3,9 @@ syntax = "proto3";
 // Internal contract between `strata server` (client) and `strata agent`
 // (server) on cluster.address. Every call carries the metadata
 // "authorization: Bearer <cluster.token>". Not a public API.
-package cluster.v1;
+package cluster;
 
+import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/kochabx/strata/internal/cluster/clusterpb";
@@ -14,15 +15,15 @@ option go_package = "github.com/kochabx/strata/internal/cluster/clusterpb";
 service AgentService {
   rpc Info(InfoRequest) returns (InfoResponse);
   // ListFiles lists the agent's live files.
-  rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
+  rpc ListFiles(ListFilesRequest) returns (stream ListFilesResponse);
   // Scan searches one bounded slice of one live file; resume from `next`.
   rpc Scan(ScanRequest) returns (ScanResponse);
   // Search searches matching live files across this node newest-first (modify_time DESC).
-  rpc Search(SearchRequest) returns (SearchResponse);
+  rpc Search(SearchRequest) returns (stream SearchResponse);
   // Aggregate runs a node-level Map+Combine aggregation over matching live files.
   rpc Aggregate(AggregateRequest) returns (AggregateResponse);
   // Read returns a line range or the tail of one live file.
-  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc Read(ReadRequest) returns (stream ReadResponse);
   // Follow streams lines appended to a live file (tail -f). Reserved for a
   // future release: agents answer UNIMPLEMENTED today.
   rpc Follow(FollowRequest) returns (stream FollowChunk);
@@ -79,7 +80,7 @@ message Match {
   bool truncated = 3;
   repeated TextLine before = 4;
   repeated TextLine after = 5;
-  bytes fields_json = 6;
+  google.protobuf.Struct fields = 6;
 }
 
 message ListFilesRequest {

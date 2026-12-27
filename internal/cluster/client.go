@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -211,18 +212,35 @@ func (c *Client) Search(ctx context.Context, machineID string, req strata.NodeSe
 				pbReq = freshSearchPB
 			}
 			var nodeRes strata.NodeSearchResult
-			var trailer metadata.MD
+			var warnings []string
 			callErr := c.callWithTimeout(runCtx, node, timeout, false, func(ctx context.Context, agent pb.AgentServiceClient) error {
-				resp, err := agent.Search(ctx, pbReq, grpc.Trailer(&trailer))
-				if err == nil {
-					nodeRes = nodeSearchResponseFromPB(resp, node.MachineID)
+				stream, err := agent.Search(ctx, pbReq)
+				if err != nil {
+					return err
 				}
-				return err
+				for {
+					chunk, recvErr := stream.Recv()
+					if errors.Is(recvErr, io.EOF) {
+						warnings = stream.Trailer().Get(aggregateWarningTrailer)
+						return nil
+					}
+					if recvErr != nil {
+						return recvErr
+					}
+					part := nodeSearchResponseFromPB(chunk, node.MachineID)
+					nodeRes.Files = append(nodeRes.Files, part.Files...)
+					nodeRes.ScannedFiles += part.ScannedFiles
+					nodeRes.MatchedFiles += part.MatchedFiles
+					nodeRes.ScannedBytes += part.ScannedBytes
+					if part.Next != "" {
+						nodeRes.Next = part.Next
+					}
+				}
 			})
 			if callErr != nil {
 				return answer{err: callErr}
 			}
-			for _, warning := range trailer.Get(aggregateWarningTrailer) {
+			for _, warning := range warnings {
 				nodeRes.Warnings = append(nodeRes.Warnings, strata.NodeWarning{MachineID: node.MachineID, Error: warning})
 			}
 			return answer{res: nodeRes}
@@ -294,11 +312,24 @@ func (c *Client) Read(ctx context.Context, machineID string, req strata.NodeRead
 		return result, err
 	}
 	err = c.call(ctx, node, func(ctx context.Context, agent pb.AgentServiceClient) error {
-		resp, err := agent.Read(ctx, readRequestToPB(req))
-		if err == nil {
-			result = strata.ReadResult{File: fileFromPB(resp.GetFile(), node.MachineID), Lines: linesFromPB(resp.GetLines())}
+		stream, err := agent.Read(ctx, readRequestToPB(req))
+		if err != nil {
+			return err
 		}
-		return err
+		result = strata.ReadResult{}
+		for {
+			chunk, recvErr := stream.Recv()
+			if errors.Is(recvErr, io.EOF) {
+				return nil
+			}
+			if recvErr != nil {
+				return recvErr
+			}
+			if chunk.GetFile() != nil {
+				result.File = fileFromPB(chunk.GetFile(), node.MachineID)
+			}
+			result.Lines = append(result.Lines, linesFromPB(chunk.GetLines())...)
+		}
 	})
 	return result, err
 }

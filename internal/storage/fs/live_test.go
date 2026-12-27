@@ -494,6 +494,7 @@ func TestLiveMemorySearchContinuesAcrossCandidateBatches(t *testing.T) {
 		}
 	}
 	hot := NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	hot.StartWatcher()
 	t.Cleanup(func() { _ = hot.Close() })
 	var nowMu sync.Mutex
 	now := time.Now()
@@ -755,6 +756,7 @@ func TestLiveSearchContinuationSurvivesDirectoryChurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	hot := NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	hot.StartWatcher()
 	t.Cleanup(func() { _ = hot.Close() })
 	now := time.Now()
 	hot.now = func() time.Time { return now }
@@ -811,6 +813,7 @@ func TestLiveSearchSkipsRenamedFileAcrossPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	hot := NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	hot.StartWatcher()
 	t.Cleanup(func() { _ = hot.Close() })
 	now := time.Now()
 	hot.now = func() time.Time { return now }
@@ -939,6 +942,7 @@ func TestLiveListIgnoresVanishedFileDuringWalk(t *testing.T) {
 		}
 	}
 	hot := NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	hot.StartWatcher()
 	t.Cleanup(func() { _ = hot.Close() })
 
 	root, _, err := hot.openRoot("logs")
@@ -970,4 +974,41 @@ func TestLiveListIgnoresVanishedFileDuringWalk(t *testing.T) {
 	if !slices.Equal(names, []string{"keep.log"}) {
 		t.Fatalf("names=%v, want [keep.log]", names)
 	}
+}
+
+func TestLiveFilesFsnotifyInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "first.log"), []byte("a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hot := NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)
+	hot.StartWatcher()
+	t.Cleanup(func() { _ = hot.Close() })
+
+	listNames := func() []string {
+		var names []string
+		for f, err := range hot.List(t.Context(), strata.NodeFilesRequest{Source: "logs"}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, f.Name)
+		}
+		return names
+	}
+	if got := listNames(); !slices.Equal(got, []string{"first.log"}) {
+		t.Fatalf("initial list = %v, want [first.log]", got)
+	}
+
+	// Create a second file; fsnotify should invalidate the 2s TTL cache promptly.
+	if err := os.WriteFile(filepath.Join(dir, "second.log"), []byte("b\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := listNames(); slices.Equal(got, []string{"first.log", "second.log"}) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected fsnotify invalidation to surface second.log promptly, got %v", listNames())
 }

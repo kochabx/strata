@@ -76,7 +76,7 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 		return ScanResult{}, context.DeadlineExceeded
 	}
 	if r.kind == KindSeekable && opts.Before == 0 && opts.After == 0 &&
-		opts.Aggregate == nil && opts.Query != nil && len(opts.Query.literal) >= bloomGram &&
+		opts.Aggregate == nil && opts.Query != nil && opts.Query.CanBloomPrune(opts.Redactor, opts.Source) &&
 		len(r.frameBlooms) == len(r.frames) && len(r.frames) > 1 {
 		return r.scanFramesWithBloom(ctx, start, opts)
 	}
@@ -105,7 +105,6 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 // onward, prefetches candidate frames concurrently (bounded), and decodes only
 // candidate frames (zero Range GET / zstd decode for skipped frames).
 func (r *Reader) scanFramesWithBloom(ctx context.Context, start Position, opts ScanOptions) (ScanResult, error) {
-	lit := opts.Query.literal
 	out := ScanResult{Hits: []Hit{}}
 	maxMatches := opts.MaxMatches
 	if maxMatches <= 0 {
@@ -124,7 +123,7 @@ func (r *Reader) scanFramesWithBloom(ctx context.Context, start Position, opts S
 	candidates := make([]int, 0, min(len(r.frames)-firstIdx, 32))
 	for i := firstIdx; i < len(r.frames); i++ {
 		if i > firstIdx || start.Offset <= r.frames[i].Start {
-			if !r.frameBlooms[i].MayContainLiteral(lit) {
+			if !opts.Query.MayMatchBloom(&r.frameBlooms[i], opts.Redactor, opts.Source) {
 				if opts.SkippedFrames != nil {
 					opts.SkippedFrames.Add(1)
 				}
@@ -170,7 +169,19 @@ func (r *Reader) scanFramesWithBloom(ctx context.Context, start Position, opts S
 	drain := func() {
 		cancelPrefetch()
 		go func() {
-			for slot := range ch {
+			var sr bytes.Reader
+	var br *bufio.Reader
+	if bp, ok := scanReaders.Get().(*bufio.Reader); ok {
+		br = bp
+	} else {
+		br = bufio.NewReaderSize(&sr, scanBufferSize)
+	}
+	defer func() {
+		br.Reset(nil)
+		scanReaders.Put(br)
+	}()
+
+	for slot := range ch {
 				if d := <-slot; d.buf != nil {
 					decodedFrames.Put(d.buf)
 				}

@@ -1,10 +1,9 @@
 package cluster
 
 import (
-	"encoding/json/v2"
-
 	pb "github.com/kochabx/strata/internal/cluster/clusterpb"
 	"github.com/kochabx/strata/internal/strata"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -132,21 +131,40 @@ func scanRequestFromPB(req *pb.ScanRequest) strata.NodeScanRequest {
 	}
 }
 
+func matchToPB(m strata.Match) *pb.Match {
+	var fields *structpb.Struct
+	if len(m.Fields) > 0 {
+		fields, _ = structpb.NewStruct(m.Fields)
+	}
+	return &pb.Match{
+		Line:      m.Line,
+		Text:      m.Text,
+		Truncated: m.Truncated,
+		Before:    linesToPB(m.Before),
+		After:     linesToPB(m.After),
+		Fields:    fields,
+	}
+}
+
+func matchFromPB(m *pb.Match) strata.Match {
+	var fields map[string]any
+	if s := m.GetFields(); s != nil {
+		fields = s.AsMap()
+	}
+	return strata.Match{
+		Line:      m.GetLine(),
+		Text:      m.GetText(),
+		Fields:    fields,
+		Truncated: m.GetTruncated(),
+		Before:    linesFromPB(m.GetBefore()),
+		After:     linesFromPB(m.GetAfter()),
+	}
+}
+
 func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 	out := &pb.ScanResponse{FileIdentity: r.FileIdentity, More: r.More, ScannedBytes: r.Scanned, Hits: make([]*pb.Match, len(r.Hits))}
 	for i, m := range r.Hits {
-		var fieldsJSON []byte
-		if len(m.Fields) > 0 {
-			fieldsJSON, _ = json.Marshal(m.Fields)
-		}
-		out.Hits[i] = &pb.Match{
-			Line:       m.Line,
-			Text:       m.Text,
-			Truncated:  m.Truncated,
-			Before:     linesToPB(m.Before),
-			After:      linesToPB(m.After),
-			FieldsJson: fieldsJSON,
-		}
+		out.Hits[i] = matchToPB(m)
 	}
 	if r.Next != nil {
 		out.Next = positionToPB(*r.Next)
@@ -157,18 +175,7 @@ func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 func scanResultFromPB(r *pb.ScanResponse) strata.ScanResult {
 	out := strata.ScanResult{FileIdentity: r.GetFileIdentity(), More: r.GetMore(), Scanned: r.GetScannedBytes(), Hits: make([]strata.Match, len(r.GetHits()))}
 	for i, m := range r.GetHits() {
-		var fields map[string]any
-		if raw := m.GetFieldsJson(); len(raw) > 0 {
-			_ = json.Unmarshal(raw, &fields)
-		}
-		out.Hits[i] = strata.Match{
-			Line:      m.GetLine(),
-			Text:      m.GetText(),
-			Fields:    fields,
-			Truncated: m.GetTruncated(),
-			Before:    linesFromPB(m.GetBefore()),
-			After:     linesFromPB(m.GetAfter()),
-		}
+		out.Hits[i] = matchFromPB(m)
 	}
 	if r.GetNext() != nil {
 		next := positionFromPB(r.GetNext())
@@ -363,18 +370,7 @@ func nodeSearchResponseToPB(r strata.NodeSearchResult) *pb.SearchResponse {
 	for i, f := range r.Files {
 		hits := make([]*pb.Match, len(f.Hits))
 		for j, m := range f.Hits {
-			var fieldsJSON []byte
-			if len(m.Fields) > 0 {
-				fieldsJSON, _ = json.Marshal(m.Fields)
-			}
-			hits[j] = &pb.Match{
-				Line:       m.Line,
-				Text:       m.Text,
-				Truncated:  m.Truncated,
-				Before:     linesToPB(m.Before),
-				After:      linesToPB(m.After),
-				FieldsJson: fieldsJSON,
-			}
+			hits[j] = matchToPB(m)
 		}
 		out.Files[i] = &pb.SearchFileResult{
 			File:         fileToPB(f.File),
@@ -399,18 +395,7 @@ func nodeSearchResponseFromPB(r *pb.SearchResponse, machineID string) strata.Nod
 	for i, f := range r.GetFiles() {
 		hits := make([]strata.Match, len(f.GetHits()))
 		for j, m := range f.GetHits() {
-			var fields map[string]any
-			if raw := m.GetFieldsJson(); len(raw) > 0 {
-				_ = json.Unmarshal(raw, &fields)
-			}
-			hits[j] = strata.Match{
-				Line:      m.GetLine(),
-				Text:      m.GetText(),
-				Fields:    fields,
-				Truncated: m.GetTruncated(),
-				Before:    linesFromPB(m.GetBefore()),
-				After:     linesFromPB(m.GetAfter()),
-			}
+			hits[j] = matchFromPB(m)
 		}
 		out.Files[i] = strata.NodeSearchFile{
 			File:         fileFromPB(f.GetFile(), machineID),

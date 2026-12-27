@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -39,9 +40,10 @@ type Frame struct {
 // SeekableWriter compresses into independent frames of FrameSize raw bytes and
 // appends a bloom index, line index, and standard seek table when closed.
 type SeekableWriter struct {
-	w           io.Writer
-	encoder     *zstd.Encoder
-	encoderPool *sync.Pool
+	w            io.Writer
+	encoder      *zstd.Encoder
+	encoderLevel zstd.EncoderLevel
+	encoderPool  *sync.Pool
 	frameSize   int
 	buf         []byte
 	compBuf     []byte
@@ -51,6 +53,27 @@ type SeekableWriter struct {
 	hasBloom    bool
 	written     int64
 	closed      bool
+
+	poolStarted bool
+	jobs        chan seekFrameJob
+	ordered     chan chan encodedSeekFrame
+	wg          sync.WaitGroup
+	drainWG     sync.WaitGroup
+	errMu       sync.Mutex
+	asyncErr    error
+}
+
+type seekFrameJob struct {
+	raw    []byte
+	result chan encodedSeekFrame
+}
+
+type encodedSeekFrame struct {
+	rawSize int64
+	comp    []byte
+	lines   int64
+	bloom   Bloom
+	err     error
 }
 
 // FileBloom returns the OR-merged 4-gram Bloom filter for all frames written so far.
@@ -88,15 +111,21 @@ func NewSeekableWriter(w io.Writer, level, frameSize int) (*SeekableWriter, erro
 			return nil, err
 		}
 	}
-	return &SeekableWriter{w: w, encoder: encoder, encoderPool: pool, frameSize: frameSize}, nil
+	return &SeekableWriter{w: w, encoder: encoder, encoderLevel: encoderLevel, encoderPool: pool, frameSize: frameSize}, nil
 }
 
 func (s *SeekableWriter) Write(p []byte) (int, error) {
 	if s.closed {
 		return 0, errors.New("write to closed seekable writer")
 	}
+	if err := s.getAsyncErr(); err != nil {
+		return 0, err
+	}
 	total := len(p)
 	for len(p) > 0 {
+		if err := s.getAsyncErr(); err != nil {
+			return total - len(p), err
+		}
 		n := min(len(p), s.frameSize-len(s.buf))
 		// Small archives need only the bytes they actually contain.
 		if len(s.buf)+n > cap(s.buf) && len(s.buf)+n >= 64<<10 {
@@ -126,7 +155,10 @@ func (s *SeekableWriter) flushAlignedFrame() error {
 	if nl := bytes.LastIndexByte(s.buf, '\n'); nl >= len(s.buf)/2 {
 		split = nl + 1
 	}
-	if err := s.flushSlice(s.buf[:split]); err != nil {
+	s.ensurePool()
+	raw := make([]byte, split)
+	copy(raw, s.buf[:split])
+	if err := s.submitFrame(raw); err != nil {
 		return err
 	}
 	if split < len(s.buf) {
@@ -136,6 +168,128 @@ func (s *SeekableWriter) flushAlignedFrame() error {
 		s.buf = s.buf[:0]
 	}
 	return nil
+}
+
+func (s *SeekableWriter) ensurePool() {
+	if s.poolStarted {
+		return
+	}
+	s.poolStarted = true
+	conc := min(max(runtime.GOMAXPROCS(0), 1), 8)
+	s.jobs = make(chan seekFrameJob, conc)
+	s.ordered = make(chan chan encodedSeekFrame, conc*2)
+	for range conc {
+		s.wg.Add(1)
+		go s.frameWorker()
+	}
+	s.drainWG.Add(1)
+	go s.drainFrames()
+}
+
+func (s *SeekableWriter) setAsyncErr(err error) {
+	if err == nil {
+		return
+	}
+	s.errMu.Lock()
+	if s.asyncErr == nil {
+		s.asyncErr = err
+	}
+	s.errMu.Unlock()
+}
+
+func (s *SeekableWriter) getAsyncErr() error {
+	s.errMu.Lock()
+	err := s.asyncErr
+	s.errMu.Unlock()
+	return err
+}
+
+func (s *SeekableWriter) frameWorker() {
+	defer s.wg.Done()
+	enc, _ := s.encoderPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		var err error
+		enc, err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(s.encoderLevel),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithZeroFrames(true),
+		)
+		if err != nil {
+			for job := range s.jobs {
+				job.result <- encodedSeekFrame{err: err}
+			}
+			return
+		}
+	}
+	defer s.encoderPool.Put(enc)
+
+	for job := range s.jobs {
+		var fb Bloom
+		lines := int64(bytes.Count(job.raw, []byte{'\n'}))
+		fb.AddBytes(job.raw)
+		comp := enc.EncodeAll(job.raw, make([]byte, 0, len(job.raw)/2))
+		job.result <- encodedSeekFrame{
+			rawSize: int64(len(job.raw)),
+			comp:    comp,
+			lines:   lines,
+			bloom:   fb,
+		}
+	}
+}
+
+func (s *SeekableWriter) drainFrames() {
+	defer s.drainWG.Done()
+	for slot := range s.ordered {
+		res := <-slot
+		if res.err != nil {
+			s.setAsyncErr(res.err)
+			continue
+		}
+		if s.getAsyncErr() != nil {
+			continue
+		}
+		if _, err := s.w.Write(res.comp); err != nil {
+			s.setAsyncErr(err)
+			continue
+		}
+		frame := Frame{
+			Offset:           s.written,
+			CompressedSize:   int64(len(res.comp)),
+			DecompressedSize: res.rawSize,
+			Lines:            res.lines,
+		}
+		if n := len(s.frames); n > 0 {
+			prev := s.frames[n-1]
+			frame.Start = prev.Start + prev.DecompressedSize
+			frame.LinesBefore = prev.LinesBefore + prev.Lines
+		}
+		s.blooms = append(s.blooms, res.bloom)
+		s.fileBloom.Merge(&res.bloom)
+		s.hasBloom = true
+		s.frames = append(s.frames, frame)
+		s.written += frame.CompressedSize
+	}
+}
+
+func (s *SeekableWriter) submitFrame(raw []byte) error {
+	if err := s.getAsyncErr(); err != nil {
+		return err
+	}
+	slot := make(chan encodedSeekFrame, 1)
+	s.ordered <- slot
+	s.jobs <- seekFrameJob{raw: raw, result: slot}
+	return nil
+}
+
+func (s *SeekableWriter) stopPool() {
+	if !s.poolStarted {
+		return
+	}
+	close(s.jobs)
+	s.wg.Wait()
+	close(s.ordered)
+	s.drainWG.Wait()
+	s.poolStarted = false
 }
 
 func (s *SeekableWriter) flushFrame() error {
@@ -192,6 +346,10 @@ func (s *SeekableWriter) Abort() {
 		return
 	}
 	s.closed = true
+	if s.poolStarted {
+		s.setAsyncErr(errors.New("aborted"))
+		s.stopPool()
+	}
 	if s.encoder != nil {
 		s.encoderPool.Put(s.encoder)
 		s.encoder = nil
@@ -215,7 +373,18 @@ func (s *SeekableWriter) Close() error {
 		s.buf = nil
 		s.compBuf = nil
 	}()
-	if err := s.flushFrame(); err != nil {
+	if s.poolStarted {
+		if len(s.buf) > 0 && s.getAsyncErr() == nil {
+			raw := make([]byte, len(s.buf))
+			copy(raw, s.buf)
+			s.buf = s.buf[:0]
+			_ = s.submitFrame(raw)
+		}
+		s.stopPool()
+		if err := s.getAsyncErr(); err != nil {
+			return err
+		}
+	} else if err := s.flushFrame(); err != nil {
 		return err
 	}
 	if len(s.frames) == 0 {
@@ -298,8 +467,27 @@ func readSeekTableWithOptions(ra io.ReaderAt, size int64, loadBlooms bool) ([]Fr
 	if size < footerSize+skippableHeader {
 		return nil, nil, errors.New("invalid Strata archive seek table")
 	}
-	var footer [footerSize]byte
-	if _, err := ra.ReadAt(footer[:], size-footerSize); err != nil {
+	const speculativeTailBytes = int64(128 << 10)
+	tailLen := min(size, speculativeTailBytes)
+	tailStart := size - tailLen
+	tailBuf := make([]byte, tailLen)
+	if n, err := ra.ReadAt(tailBuf, tailStart); err != nil && (!errors.Is(err, io.EOF) || int64(n) < tailLen) {
+		return nil, nil, fmt.Errorf("read seek table tail: %w", err)
+	}
+	readSlice := func(off, n int64) ([]byte, error) {
+		if off >= tailStart && off+n <= size {
+			rel := off - tailStart
+			return tailBuf[rel : rel+n], nil
+		}
+		buf := make([]byte, n)
+		if readN, err := ra.ReadAt(buf, off); err != nil && (!errors.Is(err, io.EOF) || int64(readN) < n) {
+			return nil, err
+		}
+		return buf, nil
+	}
+
+	footer, err := readSlice(size-footerSize, footerSize)
+	if err != nil {
 		return nil, nil, fmt.Errorf("read seek table footer: %w", err)
 	}
 	if binary.LittleEndian.Uint32(footer[5:]) != seekableFooter {
@@ -315,9 +503,9 @@ func readSeekTableWithOptions(ra io.ReaderAt, size int64, loadBlooms bool) ([]Fr
 	if count == 0 || count > maxSeekFrames || tableSize > maxSeekTableBytes || tableSize+skippableHeader > size {
 		return nil, nil, errors.New("invalid Strata archive seek table")
 	}
-	table := make([]byte, tableSize+skippableHeader)
-	tableStart := size - int64(len(table))
-	if _, err := ra.ReadAt(table, tableStart); err != nil {
+	tableStart := size - (tableSize + skippableHeader)
+	table, err := readSlice(tableStart, tableSize+skippableHeader)
+	if err != nil {
 		return nil, nil, fmt.Errorf("read seek table: %w", err)
 	}
 	if binary.LittleEndian.Uint32(table) != seekTableMagic || int64(binary.LittleEndian.Uint32(table[4:])) != tableSize {
@@ -336,7 +524,7 @@ func readSeekTableWithOptions(ra io.ReaderAt, size int64, loadBlooms bool) ([]Fr
 		offset += frames[i].CompressedSize
 		start += frames[i].DecompressedSize
 	}
-	blooms, err := readLineAndBloomIndex(ra, tableStart, offset, frames, loadBlooms)
+	blooms, err := readLineAndBloomIndex(readSlice, tableStart, offset, frames, loadBlooms)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -345,7 +533,7 @@ func readSeekTableWithOptions(ra io.ReaderAt, size int64, loadBlooms bool) ([]Fr
 
 // readLineAndBloomIndex fills the line counts, checks frame sizes, and reads
 // the optional per-frame bloom index when loadBlooms is true.
-func readLineAndBloomIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame, loadBlooms bool) ([]Bloom, error) {
+func readLineAndBloomIndex(readSlice func(off, n int64) ([]byte, error), end, frameBytes int64, frames []Frame, loadBlooms bool) ([]Bloom, error) {
 	payload := int64(len(frames))*4 + 4
 	start := end - payload - skippableHeader
 	if start < 0 {
@@ -357,8 +545,8 @@ func readLineAndBloomIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame
 	if start != frameBytes && !hasBloom {
 		return nil, errors.New("invalid Strata archive line index offset")
 	}
-	buf := make([]byte, payload+skippableHeader)
-	if _, err := ra.ReadAt(buf, start); err != nil {
+	buf, err := readSlice(start, payload+skippableHeader)
+	if err != nil {
 		return nil, fmt.Errorf("read Strata archive line index: %w", err)
 	}
 	if binary.LittleEndian.Uint32(buf) != lineIndexMagic || int64(binary.LittleEndian.Uint32(buf[4:])) != payload ||
@@ -374,8 +562,8 @@ func readLineAndBloomIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame
 	if !hasBloom || !loadBlooms {
 		return nil, nil
 	}
-	bloomBuf := make([]byte, bloomFrameSize)
-	if _, err := ra.ReadAt(bloomBuf, frameBytes); err != nil {
+	bloomBuf, err := readSlice(frameBytes, bloomFrameSize)
+	if err != nil {
 		return nil, fmt.Errorf("read Strata archive bloom index: %w", err)
 	}
 	if binary.LittleEndian.Uint32(bloomBuf) != bloomIndexMagic || int64(binary.LittleEndian.Uint32(bloomBuf[4:])) != bloomPayload ||

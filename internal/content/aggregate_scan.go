@@ -2,10 +2,12 @@ package content
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -21,6 +23,10 @@ func (r *Reader) ScanAggregateFrom(ctx context.Context, pos Position, opts ScanO
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, opts.Deadline)
 		defer cancel()
+	}
+	if r.kind == KindSeekable && opts.Query != nil && opts.Query.CanBloomPrune(opts.Redactor, opts.Source) &&
+		len(r.frameBlooms) == len(r.frames) && len(r.frames) > 1 {
+		return r.scanAggregateFramesWithBloom(ctx, pos, opts)
 	}
 	src, err := r.openAt(ctx, pos.Offset)
 	if err != nil {
@@ -92,5 +98,163 @@ func scanAggregateReader(ctx context.Context, src io.Reader, pos Position, opts 
 		pos = *slice.Next
 	}
 	out.Aggregate = new(opts.aggregateInto.Snapshot(0))
+	return out, nil
+}
+
+func (r *Reader) scanAggregateFramesWithBloom(ctx context.Context, start Position, opts ScanOptions) (ScanResult, error) {
+	firstIdx := 0
+	if start.Offset > 0 {
+		firstIdx = sort.Search(len(r.frames), func(i int) bool {
+			return r.frames[i].Start+r.frames[i].DecompressedSize > start.Offset
+		})
+		if firstIdx == len(r.frames) {
+			agg := NewAggregator(opts.Aggregate.Keys(), opts.MaxGroups, opts.IncludeSample)
+			return ScanResult{Aggregate: new(agg.Snapshot(0))}, nil
+		}
+	}
+
+	var skippedBytes int64
+	candidates := make([]int, 0, min(len(r.frames)-firstIdx, 32))
+	for i := firstIdx; i < len(r.frames); i++ {
+		if i > firstIdx || start.Offset <= r.frames[i].Start {
+			if !opts.Query.MayMatchBloom(&r.frameBlooms[i], opts.Redactor, opts.Source) {
+				if opts.SkippedFrames != nil {
+					opts.SkippedFrames.Add(1)
+				}
+				skippedBytes += r.frames[i].DecompressedSize
+				continue
+			}
+		}
+		candidates = append(candidates, i)
+	}
+
+	agg := NewAggregator(opts.Aggregate.Keys(), opts.MaxGroups, opts.IncludeSample)
+	if len(candidates) == 0 {
+		return ScanResult{Scanned: skippedBytes, Aggregate: new(agg.Snapshot(0))}, nil
+	}
+
+	const maxPrefetch = 4
+	type decodedCandidate struct {
+		idx  int
+		data []byte
+		buf  *[]byte
+		err  error
+	}
+	prefetchCtx, cancelPrefetch := context.WithCancel(ctx)
+	defer cancelPrefetch()
+
+	ch := make(chan chan decodedCandidate, maxPrefetch)
+	go func() {
+		defer close(ch)
+		for _, ci := range candidates {
+			if prefetchCtx.Err() != nil {
+				return
+			}
+			slot := make(chan decodedCandidate, 1)
+			select {
+			case ch <- slot:
+			case <-prefetchCtx.Done():
+				return
+			}
+			go func(idx int, res chan decodedCandidate) {
+				data, buf, err := decodeFrame(prefetchCtx, r.ra, r.frames[idx])
+				res <- decodedCandidate{idx: idx, data: data, buf: buf, err: err}
+			}(ci, slot)
+		}
+	}()
+	drain := func() {
+		cancelPrefetch()
+		go func() {
+			for slot := range ch {
+				if d := <-slot; d.buf != nil {
+					decodedFrames.Put(d.buf)
+				}
+			}
+		}()
+	}
+
+	var out ScanResult
+	frameOpts := opts
+	frameOpts.aggregateInto = agg
+	frameOpts.MaxBytes = 0
+
+	var sr bytes.Reader
+	br := scanReaders.Get().(*bufio.Reader)
+	defer func() {
+		br.Reset(nil)
+		scanReaders.Put(br)
+	}()
+
+	for slot := range ch {
+		d := <-slot
+		i := d.idx
+		frame := r.frames[i]
+		if !opts.Deadline.IsZero() && !time.Now().Before(opts.Deadline) {
+			if d.buf != nil {
+				decodedFrames.Put(d.buf)
+			}
+			drain()
+			pos := Position{Offset: frame.Start, Line: frame.LinesBefore + 1}
+			if i == firstIdx && start.Offset > frame.Start {
+				pos = start
+			}
+			out.Next = &pos
+			out.Aggregate = new(agg.Snapshot(0))
+			return out, nil
+		}
+		if d.err != nil {
+			if d.buf != nil {
+				decodedFrames.Put(d.buf)
+			}
+			drain()
+			if errors.Is(d.err, context.DeadlineExceeded) {
+				pos := Position{Offset: frame.Start, Line: frame.LinesBefore + 1}
+				if i == firstIdx && start.Offset > frame.Start {
+					pos = start
+				}
+				out.Next = &pos
+				out.Aggregate = new(agg.Snapshot(0))
+				return out, nil
+			}
+			return ScanResult{}, d.err
+		}
+
+		frameStart := Position{Offset: frame.Start, Line: frame.LinesBefore + 1}
+		data := d.data
+		if i == firstIdx && start.Offset > frame.Start {
+			drop := min(int64(len(data)), start.Offset-frame.Start)
+			data = data[drop:]
+			frameStart = start
+		}
+		sr.Reset(data)
+		br.Reset(strata.ContextReader(ctx, &sr))
+		slice, err := scanBuffered(ctx, br, frameStart, frameOpts, newContextRing(0))
+		if d.buf != nil {
+			decodedFrames.Put(d.buf)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			drain()
+			pos := Position{Offset: frame.Start, Line: frame.LinesBefore + 1}
+			if i == firstIdx && start.Offset > frame.Start {
+				pos = start
+			}
+			out.Next = &pos
+			out.Aggregate = new(agg.Snapshot(0))
+			return out, nil
+		}
+		if err != nil {
+			drain()
+			return ScanResult{}, err
+		}
+		out.Scanned += slice.Scanned
+		if slice.Next != nil {
+			drain()
+			out.Next = slice.Next
+			out.Aggregate = new(agg.Snapshot(0))
+			return out, nil
+		}
+	}
+	out.Scanned += skippedBytes
+	out.Aggregate = new(agg.Snapshot(0))
 	return out, nil
 }

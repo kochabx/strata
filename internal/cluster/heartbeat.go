@@ -1,6 +1,6 @@
 // Package cluster coordinates agents and the query server: agents keep a
 // short lease in PostgreSQL and serve live reads over an internal gRPC
-// endpoint (contract: proto/cluster/v1); the server discovers live agents and
+// endpoint (contract: proto/cluster); the server discovers live agents and
 // fans out to them.
 package cluster
 

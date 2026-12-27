@@ -207,9 +207,10 @@ const (
 	fileListPageSize        = 512
 )
 
-func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (*pb.ListFilesResponse, error) {
+func (s agentService) ListFiles(req *pb.ListFilesRequest, stream grpc.ServerStreamingServer[pb.ListFilesResponse]) error {
+	ctx := stream.Context()
 	if err := s.acquireFast(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	defer s.releaseFast()
 	request := strata.NodeFilesRequest{
@@ -233,15 +234,28 @@ func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (
 		next = []byte(strata.LiveFileCursor(last.Source, last.Name))
 	}
 	if errors.Is(err, strata.ErrIncompleteFileList) {
-		_ = grpc.SetTrailer(ctx, metadata.Pairs(fileListWarningTrailer, err.Error()))
+		stream.SetTrailer(metadata.Pairs(fileListWarningTrailer, err.Error()))
 	} else if err != nil {
-		return nil, toFault(err)
+		return toFault(err)
 	}
-	out := &pb.ListFilesResponse{Files: make([]*pb.FileInfo, len(files)), Next: next}
-	for i, f := range files {
-		out.Files[i] = fileToPB(f)
+	if len(files) == 0 {
+		return stream.Send(&pb.ListFilesResponse{Next: next})
 	}
-	return out, nil
+	for i := 0; i < len(files); i += fileListPageSize {
+		end := min(i+fileListPageSize, len(files))
+		batch := make([]*pb.FileInfo, 0, end-i)
+		for _, f := range files[i:end] {
+			batch = append(batch, fileToPB(f))
+		}
+		var batchNext []byte
+		if end == len(files) {
+			batchNext = next
+		}
+		if err := stream.Send(&pb.ListFilesResponse{Files: batch, Next: batchNext}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s agentService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanResponse, error) {
@@ -256,37 +270,66 @@ func (s agentService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRe
 	return scanResultToPB(result), nil
 }
 
-func (s agentService) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
+func (s agentService) Search(req *pb.SearchRequest, stream grpc.ServerStreamingServer[pb.SearchResponse]) error {
+	ctx := stream.Context()
 	searcher, ok := s.reader.(interface {
 		Search(context.Context, strata.NodeSearchRequest) (strata.NodeSearchResult, error)
 	})
 	if !ok {
-		return nil, status.Error(codes.Unimplemented, "batch search is not supported")
+		return status.Error(codes.Unimplemented, "batch search is not supported")
 	}
 	if err := s.acquire(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	defer s.release()
 	result, err := searcher.Search(ctx, nodeSearchRequestFromPB(req))
 	if err != nil {
-		return nil, toFault(err)
+		return toFault(err)
 	}
 	if len(result.Warnings) > 0 {
-		_ = grpc.SetTrailer(ctx, metadata.Pairs(aggregateWarningTrailer, result.Warnings[0].Error))
+		stream.SetTrailer(metadata.Pairs(aggregateWarningTrailer, result.Warnings[0].Error))
 	}
-	return nodeSearchResponseToPB(result), nil
+	pbResp := nodeSearchResponseToPB(result)
+	for _, f := range pbResp.GetFiles() {
+		if err := stream.Send(&pb.SearchResponse{Files: []*pb.SearchFileResult{f}}); err != nil {
+			return err
+		}
+	}
+	return stream.Send(&pb.SearchResponse{
+		ScannedFiles: pbResp.GetScannedFiles(),
+		MatchedFiles: pbResp.GetMatchedFiles(),
+		ScannedBytes: pbResp.GetScannedBytes(),
+		Next:         pbResp.GetNext(),
+	})
 }
 
-func (s agentService) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
+func (s agentService) Read(req *pb.ReadRequest, stream grpc.ServerStreamingServer[pb.ReadResponse]) error {
+	ctx := stream.Context()
 	if err := s.acquireFast(ctx); err != nil {
-		return nil, err
+		return err
 	}
 	defer s.releaseFast()
 	result, err := s.reader.Read(ctx, readRequestFromPB(req))
 	if err != nil {
-		return nil, toFault(err)
+		return toFault(err)
 	}
-	return &pb.ReadResponse{File: fileToPB(result.File), Lines: linesToPB(result.Lines)}, nil
+	filePB := fileToPB(result.File)
+	linesPB := linesToPB(result.Lines)
+	if len(linesPB) == 0 {
+		return stream.Send(&pb.ReadResponse{File: filePB})
+	}
+	const chunkSize = 256
+	for i := 0; i < len(linesPB); i += chunkSize {
+		end := min(i+chunkSize, len(linesPB))
+		var chunkFile *pb.FileInfo
+		if i == 0 {
+			chunkFile = filePB
+		}
+		if err := stream.Send(&pb.ReadResponse{File: chunkFile, Lines: linesPB[i:end]}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s agentService) Aggregate(ctx context.Context, req *pb.AggregateRequest) (*pb.AggregateResponse, error) {

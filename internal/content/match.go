@@ -30,6 +30,46 @@ func (q *Query) Literal() []byte {
 	return q.literal
 }
 
+// CanBloomPrune reports whether per-frame 4-gram Bloom pruning is sound for
+// this query on source (literal >= 4B, or non-folded regex hint with all
+// alternative literals >= 4B when no redaction rule can rewrite the source).
+func (q *Query) CanBloomPrune(r *Redactor, source string) bool {
+	if q == nil {
+		return false
+	}
+	if len(q.literal) >= bloomGram {
+		return true
+	}
+	if q.hint.lits == nil || q.hint.fold || r.hasRewrite(source) {
+		return false
+	}
+	for _, lit := range q.hint.lits {
+		if len(lit) < bloomGram {
+			return false
+		}
+	}
+	return true
+}
+
+// MayMatchBloom reports whether a frame Bloom filter may contain a match for q.
+func (q *Query) MayMatchBloom(b *Bloom, r *Redactor, source string) bool {
+	if q == nil || b == nil {
+		return true
+	}
+	if len(q.literal) >= bloomGram {
+		return b.MayContainLiteral(q.literal)
+	}
+	if q.CanBloomPrune(r, source) {
+		for _, lit := range q.hint.lits {
+			if b.MayContainLiteral(lit) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 // Compile validates the matcher.
 func (m Matcher) Compile() (*Query, error) {
 	if m.Regex != "" {

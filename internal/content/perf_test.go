@@ -10,8 +10,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kochabx/strata/internal/strata"
 )
 
 // A hint must never skip a line its regex matches, or a secret would leak.
@@ -393,4 +396,174 @@ func TestFrameStreamWithOutOfOrderDecode(t *testing.T) {
 		t.Fatalf("out-of-order decode: got %d bytes, want %d, err %v", len(data), len(raw), err)
 	}
 	wg.Wait()
+}
+
+func TestSeekableWriterParallelMultiFrame(t *testing.T) {
+	raw := sampleLog(8000)
+	var out bytes.Buffer
+	sw, err := NewSeekableWriter(&out, 3, 16<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	frames := sw.Frames()
+	if len(frames) < 8 {
+		t.Fatalf("expected >= 8 frames, got %d", len(frames))
+	}
+	backing := bytes.NewReader(out.Bytes())
+	reader, err := OpenReaderAt(backing, int64(out.Len()), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var totalLines int64
+	for _, f := range frames {
+		totalLines += f.Lines
+	}
+	if wantLines := int64(bytes.Count(raw, []byte{'\n'})); totalLines != wantLines {
+		t.Fatalf("totalLines = %d, want %d", totalLines, wantLines)
+	}
+	stream := newFrameStream(t.Context(), backing, reader.Frames(), 0)
+	got, err := io.ReadAll(stream)
+	_ = stream.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("decompressed mismatch: got %d bytes, want %d", len(got), len(raw))
+	}
+	if fb := sw.FileBloom(); len(fb) != BloomBytes {
+		t.Fatalf("FileBloom len = %d, want %d", len(fb), BloomBytes)
+	}
+}
+
+func BenchmarkSeekableWriterParallel(b *testing.B) {
+	raw := sampleLog(20000)
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for range b.N {
+		sw, err := NewSeekableWriter(io.Discard, 3, 256<<10)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := sw.Write(raw); err != nil {
+			b.Fatal(err)
+		}
+		if err := sw.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestRegexHintAndAggregateBloomPruning(t *testing.T) {
+	var buf strings.Builder
+	for i := range 2500 {
+		switch i {
+		case 100:
+			buf.WriteString(`{"level":"error","msg":"ERROR_ALPHA failure on node-a"}` + "\n")
+		case 2400:
+			buf.WriteString(`{"level":"error","msg":"ERROR_BETA failure on node-b"}` + "\n")
+		default:
+			fmt.Fprintf(&buf, `{"level":"info","msg":"normal request %05d ok"}`+"\n", i)
+		}
+	}
+	raw := []byte(buf.String())
+	object := seekable(t, raw, 8<<10)
+	reader := must(OpenReaderAt(bytes.NewReader(object), int64(len(object)), true))
+	if len(reader.Frames()) < 4 {
+		t.Fatalf("expected >= 4 frames, got %d", len(reader.Frames()))
+	}
+
+	q, err := Matcher{Regex: "ERROR_ALPHA|ERROR_BETA"}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !q.CanBloomPrune(nil, "app") {
+		t.Fatal("expected CanBloomPrune=true for ERROR_ALPHA|ERROR_BETA")
+	}
+
+	var skipped atomic.Int64
+	pruned, err := reader.ScanFrom(t.Context(), Position{}, ScanOptions{
+		Query:         q,
+		Source:        "app",
+		MaxMatches:    10,
+		SkippedFrames: &skipped,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped.Load() == 0 {
+		t.Fatal("expected SkippedFrames > 0 for regex hint scan")
+	}
+	// Compare against unpruned scan (Before=1 disables Bloom fast path).
+	unpruned, err := reader.ScanFrom(t.Context(), Position{}, ScanOptions{
+		Query:      q,
+		Source:     "app",
+		Before:     1,
+		MaxMatches: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pruned.Hits) != 2 || len(unpruned.Hits) != 2 {
+		t.Fatalf("hits mismatch: pruned=%d unpruned=%d", len(pruned.Hits), len(unpruned.Hits))
+	}
+	for i := range pruned.Hits {
+		if pruned.Hits[i].Line != unpruned.Hits[i].Line || pruned.Hits[i].Text != unpruned.Hits[i].Text {
+			t.Fatalf("hit %d mismatch: pruned=%+v unpruned=%+v", i, pruned.Hits[i], unpruned.Hits[i])
+		}
+	}
+
+	ext, err := CompileExtractor(strata.AggregateSpec{GroupBy: []string{"level"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aggSkipped atomic.Int64
+	aggRes, err := reader.ScanAggregateFrom(t.Context(), Position{}, ScanOptions{
+		Query:         q,
+		Source:        "app",
+		Aggregate:     ext,
+		MaxGroups:     10,
+		SkippedFrames: &aggSkipped,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aggSkipped.Load() == 0 {
+		t.Fatal("expected SkippedFrames > 0 for aggregate Bloom scan")
+	}
+	if aggRes.Aggregate == nil || aggRes.Aggregate.TotalMatched != 2 {
+		t.Fatalf("unexpected aggregate result: %+v", aggRes.Aggregate)
+	}
+}
+
+func TestSeekableOpenSingleTailRead(t *testing.T) {
+	raw := sampleLog(4000)
+	object := seekable(t, raw, 8<<10)
+	counter := &countingReaderAt{ReaderAt: bytes.NewReader(object)}
+	frames, blooms, err := readSeekTableWithOptions(counter, int64(len(object)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) < 4 || len(blooms) != len(frames) {
+		t.Fatalf("expected >= 4 frames with blooms, got %d frames / %d blooms", len(frames), len(blooms))
+	}
+	if counter.reads != 1 {
+		t.Fatalf("readSeekTableWithOptions ReadAt calls = %d, want 1", counter.reads)
+	}
+	counter.reads = 0
+	reader, err := OpenReaderAt(counter, int64(len(object)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.Frames()) != len(frames) {
+		t.Fatalf("OpenReaderAt frames = %d, want %d", len(reader.Frames()), len(frames))
+	}
+	if counter.reads != 1 {
+		t.Fatalf("OpenReaderAt ReadAt calls = %d, want 1", counter.reads)
+	}
 }

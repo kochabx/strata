@@ -44,6 +44,15 @@ func (i *liveIndex) clock() time.Time {
 	return time.Now()
 }
 
+func (i *liveIndex) invalidate() {
+	if i == nil {
+		return
+	}
+	i.mu.Lock()
+	i.expires = time.Time{}
+	i.mu.Unlock()
+}
+
 func (i *liveIndex) close() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()

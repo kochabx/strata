@@ -31,6 +31,9 @@ func fitPage[T any](t *tools, count int, build func(int) (T, error)) (page T, fo
 			t.opts.Metrics.trims.WithLabelValues(toolSearchContent).Inc()
 		}
 	}
+	if count <= 1 {
+		return page, false, nil
+	}
 	size, err := newPageSizer(any(page))
 	if err != nil {
 		return page, false, err

@@ -97,6 +97,7 @@ func (h liveStore) OpenLeased(ctx context.Context, source, name, identity string
 
 func newNodeReader(id machineID, sources []config.Source, readBytesPerSecond int64) (*query.NodeReader, func()) {
 	live := fs.NewLiveFiles(archiveSources(sources), readBytesPerSecond)
+	live.StartWatcher()
 	return query.NewNodeReader(string(id), liveStore{live}), func() { _ = live.Close() }
 }
 

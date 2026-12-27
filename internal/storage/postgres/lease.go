@@ -175,3 +175,30 @@ func (d *Repository) Release(ctx context.Context, id int64, token string) error 
 	)
 	return queryError(ctx, err)
 }
+
+// FindCommittedFingerprints returns committed fingerprint -> object_key mappings
+// for machineID in a single batch query with zero TOAST bloom reads.
+func (d *Repository) FindCommittedFingerprints(ctx context.Context, machineID string, fingerprints []string) (map[string]string, error) {
+	out := make(map[string]string, len(fingerprints))
+	if len(fingerprints) == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx,
+		`SELECT fingerprint, object_key
+		 FROM archives
+		 WHERE machine_id = $1 AND state = $2 AND fingerprint = ANY($3::text[])`,
+		machineID, string(strata.ArchiveCommitted), fingerprints,
+	)
+	if err != nil {
+		return nil, queryError(ctx, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fp, key string
+		if err := rows.Scan(&fp, &key); err != nil {
+			return nil, queryError(ctx, err)
+		}
+		out[fp] = key
+	}
+	return out, queryError(ctx, rows.Err())
+}

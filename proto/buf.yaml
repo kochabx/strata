@@ -8,6 +8,8 @@ lint:
   except:
     # Streams yield chunks (FollowChunk), not a single response.
     - RPC_RESPONSE_STANDARD_NAME
+    - PACKAGE_VERSION_SUFFIX
+    - PACKAGE_DIRECTORY_MATCH
 breaking:
   use:
     - FILE

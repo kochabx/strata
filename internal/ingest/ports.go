@@ -23,6 +23,12 @@ type ObjectLookup interface {
 	Exists(context.Context, string) (bool, error)
 }
 
+// CommittedFingerprintLookup checks a batch of fingerprints in one DB round-trip
+// to skip already-committed files without per-file Reserve/Exists calls.
+type CommittedFingerprintLookup interface {
+	FindCommittedFingerprints(ctx context.Context, machineID string, fingerprints []string) (map[string]string, error)
+}
+
 // ObjectRemover is an optional capability for cleaning up orphan objects when
 // an upload succeeds locally or remotely but cannot be committed.
 type ObjectRemover interface {

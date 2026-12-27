@@ -15,11 +15,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/kochabx/strata/internal/strata"
 	"golang.org/x/sys/unix"
 )
 
-const maxFPCacheEntries = 16384
+const (
+	maxFPCacheEntries = 16384
+	fpShardCount      = 16
+	fpShardMaxEntries = maxFPCacheEntries / fpShardCount
+)
+
+type fpCacheShard struct {
+	mu      sync.Mutex
+	entries map[fpCacheKey]string
+}
 
 type fpCacheKey struct {
 	source    string
@@ -47,9 +57,11 @@ type LiveFiles struct {
 	newDiskIndex func() (*liveDiskIndex, error)
 	baseCtx      context.Context
 	baseCancel   context.CancelFunc
+	watchOnce    sync.Once
+	watcher      *fsnotify.Watcher
+	watchWG      sync.WaitGroup
 
-	fpMu    sync.Mutex
-	fpCache map[fpCacheKey]string
+	fpShards [fpShardCount]fpCacheShard
 }
 
 // NewLiveFiles serves the given sources; readBytesPerSecond 0 disables limiting.
@@ -78,6 +90,79 @@ func NewLiveFiles(sources []strata.SourceConfig, readBytesPerSecond int64) *Live
 	return h
 }
 
+// StartWatcher enables fsnotify-based incremental cache invalidation for source
+// directories. If watcher creation fails, LiveFiles falls back to TTL refresh.
+func (h *LiveFiles) StartWatcher() {
+	if h == nil {
+		return
+	}
+	h.watchOnce.Do(func() {
+		w, err := fsnotify.NewWatcher()
+		if err != nil {
+			return
+		}
+		watched := 0
+		for _, name := range h.sourceNames {
+			p := h.sources[name].Path
+			if p == "" {
+				continue
+			}
+			info, statErr := os.Stat(p)
+			if statErr != nil {
+				continue
+			}
+			target := p
+			if !info.IsDir() {
+				target = filepath.Dir(p)
+			}
+			if w.Add(target) == nil {
+				watched++
+			}
+		}
+		if watched == 0 {
+			_ = w.Close()
+			return
+		}
+		h.watcher = w
+		h.watchWG.Add(1)
+		go h.watchLoop(w)
+	})
+}
+
+func (h *LiveFiles) watchLoop(w *fsnotify.Watcher) {
+	defer h.watchWG.Done()
+	for {
+		select {
+		case <-h.baseCtx.Done():
+			return
+		case ev, ok := <-w.Events:
+			if !ok {
+				return
+			}
+			if !ev.Has(fsnotify.Create | fsnotify.Remove | fsnotify.Rename | fsnotify.Write) {
+				continue
+			}
+			h.invalidatePath(ev.Name)
+		case _, ok := <-w.Errors:
+			if !ok {
+				return
+			}
+		}
+	}
+}
+
+func (h *LiveFiles) invalidatePath(evPath string) {
+	clean := filepath.Clean(evPath)
+	for _, name := range h.sourceNames {
+		sp := filepath.Clean(h.sources[name].Path)
+		if clean == sp || strings.HasPrefix(clean, sp+string(filepath.Separator)) {
+			if idx := h.indexes[name]; idx != nil {
+				idx.invalidate()
+			}
+		}
+	}
+}
+
 // Close cancels background snapshot builds and releases any retained disk-index
 // timers and temporary file descriptors.
 func (h *LiveFiles) Close() error {
@@ -88,6 +173,10 @@ func (h *LiveFiles) Close() error {
 		h.baseCancel()
 	}
 	var errs []error
+	if h.watcher != nil {
+		errs = append(errs, h.watcher.Close())
+	}
+	h.watchWG.Wait()
 	for _, name := range h.sourceNames {
 		if idx := h.indexes[name]; idx != nil {
 			errs = append(errs, idx.close())
@@ -281,6 +370,17 @@ func (h *LiveFiles) listSourceWithWalk(ctx context.Context, source string, req s
 	return true
 }
 
+func (h *LiveFiles) fpShard(key fpCacheKey) *fpCacheShard {
+	hval := key.ino ^ uint64(key.size)*0x9e3779b97f4a7c15 ^ uint64(key.mtimeSec)*0x517cc1b727220a95
+	for i := 0; i < len(key.source); i++ {
+		hval = hval*131 + uint64(key.source[i])
+	}
+	for i := 0; i < len(key.name); i++ {
+		hval = hval*131 + uint64(key.name[i])
+	}
+	return &h.fpShards[hval%fpShardCount]
+}
+
 // SnapshotFingerprint samples an open sandboxed file only if its listing
 // metadata still describes the same snapshot. Uncertain files remain visible.
 func (h *LiveFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) string {
@@ -312,12 +412,13 @@ func (h *LiveFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) 
 		ctimeSec:  raw.Ctime.Sec,
 		ctimeNsec: raw.Ctime.Nsec,
 	}
-	h.fpMu.Lock()
-	if cached, ok := h.fpCache[key]; ok {
-		h.fpMu.Unlock()
+	shard := h.fpShard(key)
+	shard.mu.Lock()
+	if cached, ok := shard.entries[key]; ok {
+		shard.mu.Unlock()
 		return cached
 	}
-	h.fpMu.Unlock()
+	shard.mu.Unlock()
 
 	sourcePath := h.sources[f.Source].Path
 	if info, statErr := os.Stat(sourcePath); statErr == nil && info.IsDir() {
@@ -332,21 +433,21 @@ func (h *LiveFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) 
 	if err != nil || before.Size != after.Size || initial.Ctime != raw.Ctime || initial.Mtime != raw.Mtime {
 		return ""
 	}
-	h.fpMu.Lock()
-	if h.fpCache == nil {
-		h.fpCache = make(map[fpCacheKey]string)
-	} else if len(h.fpCache) >= maxFPCacheEntries {
-		// Evict a quarter of entries rather than wiping the entire cache at once.
-		evict := maxFPCacheEntries / 4
-		for k := range h.fpCache {
-			delete(h.fpCache, k)
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[fpCacheKey]string)
+	} else if len(shard.entries) >= fpShardMaxEntries {
+		// Evict a quarter of entries in this shard rather than wiping the entire cache.
+		evict := fpShardMaxEntries / 4
+		for k := range shard.entries {
+			delete(shard.entries, k)
 			evict--
 			if evict <= 0 {
 				break
 			}
 		}
 	}
-	h.fpCache[key] = fingerprint
-	h.fpMu.Unlock()
+	shard.entries[key] = fingerprint
+	shard.mu.Unlock()
 	return fingerprint
 }

@@ -114,6 +114,18 @@ func (r compiledRule) applies(source string) bool {
 	return len(r.Sources) == 0 || slices.Contains(r.Sources, source)
 }
 
+func (r *Redactor) hasRewrite(source string) bool {
+	if r == nil {
+		return false
+	}
+	for _, rule := range r.rules {
+		if rule.applies(source) {
+			return true
+		}
+	}
+	return false
+}
+
 // Output masks text with all rules, so a returned line is always fully redacted.
 func (r *Redactor) Output(source, text string) string {
 	if r == nil {

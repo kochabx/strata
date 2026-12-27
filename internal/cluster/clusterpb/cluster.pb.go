@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.12
 // 	protoc        (unknown)
-// source: cluster/v1/cluster.proto
+// source: proto/cluster/cluster.proto
 
 // Internal contract between `strata server` (client) and `strata agent`
 // (server) on cluster.address. Every call carries the metadata
@@ -13,6 +13,7 @@ package clusterpb
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	structpb "google.golang.org/protobuf/types/known/structpb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
@@ -43,7 +44,7 @@ type FileInfo struct {
 
 func (x *FileInfo) Reset() {
 	*x = FileInfo{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[0]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -55,7 +56,7 @@ func (x *FileInfo) String() string {
 func (*FileInfo) ProtoMessage() {}
 
 func (x *FileInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[0]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -68,7 +69,7 @@ func (x *FileInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileInfo.ProtoReflect.Descriptor instead.
 func (*FileInfo) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{0}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *FileInfo) GetSource() string {
@@ -137,7 +138,7 @@ type RedactRule struct {
 
 func (x *RedactRule) Reset() {
 	*x = RedactRule{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[1]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -149,7 +150,7 @@ func (x *RedactRule) String() string {
 func (*RedactRule) ProtoMessage() {}
 
 func (x *RedactRule) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[1]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -162,7 +163,7 @@ func (x *RedactRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RedactRule.ProtoReflect.Descriptor instead.
 func (*RedactRule) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{1}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *RedactRule) GetName() string {
@@ -226,7 +227,7 @@ type ScanPosition struct {
 
 func (x *ScanPosition) Reset() {
 	*x = ScanPosition{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[2]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -238,7 +239,7 @@ func (x *ScanPosition) String() string {
 func (*ScanPosition) ProtoMessage() {}
 
 func (x *ScanPosition) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[2]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -251,7 +252,7 @@ func (x *ScanPosition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanPosition.ProtoReflect.Descriptor instead.
 func (*ScanPosition) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{2}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ScanPosition) GetOffset() int64 {
@@ -279,7 +280,7 @@ type TextLine struct {
 
 func (x *TextLine) Reset() {
 	*x = TextLine{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[3]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -291,7 +292,7 @@ func (x *TextLine) String() string {
 func (*TextLine) ProtoMessage() {}
 
 func (x *TextLine) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[3]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -304,7 +305,7 @@ func (x *TextLine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TextLine.ProtoReflect.Descriptor instead.
 func (*TextLine) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{3}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *TextLine) GetLine() int64 {
@@ -336,14 +337,14 @@ type Match struct {
 	Truncated     bool                   `protobuf:"varint,3,opt,name=truncated,proto3" json:"truncated,omitempty"`
 	Before        []*TextLine            `protobuf:"bytes,4,rep,name=before,proto3" json:"before,omitempty"`
 	After         []*TextLine            `protobuf:"bytes,5,rep,name=after,proto3" json:"after,omitempty"`
-	FieldsJson    []byte                 `protobuf:"bytes,6,opt,name=fields_json,json=fieldsJson,proto3" json:"fields_json,omitempty"`
+	Fields        *structpb.Struct       `protobuf:"bytes,6,opt,name=fields,proto3" json:"fields,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Match) Reset() {
 	*x = Match{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[4]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -355,7 +356,7 @@ func (x *Match) String() string {
 func (*Match) ProtoMessage() {}
 
 func (x *Match) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[4]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -368,7 +369,7 @@ func (x *Match) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Match.ProtoReflect.Descriptor instead.
 func (*Match) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{4}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Match) GetLine() int64 {
@@ -406,9 +407,9 @@ func (x *Match) GetAfter() []*TextLine {
 	return nil
 }
 
-func (x *Match) GetFieldsJson() []byte {
+func (x *Match) GetFields() *structpb.Struct {
 	if x != nil {
-		return x.FieldsJson
+		return x.Fields
 	}
 	return nil
 }
@@ -431,7 +432,7 @@ type ListFilesRequest struct {
 
 func (x *ListFilesRequest) Reset() {
 	*x = ListFilesRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[5]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -443,7 +444,7 @@ func (x *ListFilesRequest) String() string {
 func (*ListFilesRequest) ProtoMessage() {}
 
 func (x *ListFilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[5]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -456,7 +457,7 @@ func (x *ListFilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFilesRequest.ProtoReflect.Descriptor instead.
 func (*ListFilesRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{5}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ListFilesRequest) GetSource() string {
@@ -525,7 +526,7 @@ type ListFilesResponse struct {
 
 func (x *ListFilesResponse) Reset() {
 	*x = ListFilesResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[6]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -537,7 +538,7 @@ func (x *ListFilesResponse) String() string {
 func (*ListFilesResponse) ProtoMessage() {}
 
 func (x *ListFilesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[6]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -550,7 +551,7 @@ func (x *ListFilesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFilesResponse.ProtoReflect.Descriptor instead.
 func (*ListFilesResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{6}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ListFilesResponse) GetFiles() []*FileInfo {
@@ -590,7 +591,7 @@ type ScanRequest struct {
 
 func (x *ScanRequest) Reset() {
 	*x = ScanRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[7]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -602,7 +603,7 @@ func (x *ScanRequest) String() string {
 func (*ScanRequest) ProtoMessage() {}
 
 func (x *ScanRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[7]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -615,7 +616,7 @@ func (x *ScanRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanRequest.ProtoReflect.Descriptor instead.
 func (*ScanRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{7}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ScanRequest) GetSource() string {
@@ -724,7 +725,7 @@ type ScanResponse struct {
 
 func (x *ScanResponse) Reset() {
 	*x = ScanResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[8]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -736,7 +737,7 @@ func (x *ScanResponse) String() string {
 func (*ScanResponse) ProtoMessage() {}
 
 func (x *ScanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[8]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -749,7 +750,7 @@ func (x *ScanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScanResponse.ProtoReflect.Descriptor instead.
 func (*ScanResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{8}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ScanResponse) GetHits() []*Match {
@@ -802,7 +803,7 @@ type ReadRequest struct {
 
 func (x *ReadRequest) Reset() {
 	*x = ReadRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[9]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -814,7 +815,7 @@ func (x *ReadRequest) String() string {
 func (*ReadRequest) ProtoMessage() {}
 
 func (x *ReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[9]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -827,7 +828,7 @@ func (x *ReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadRequest.ProtoReflect.Descriptor instead.
 func (*ReadRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{9}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ReadRequest) GetSource() string {
@@ -882,7 +883,7 @@ type ReadResponse struct {
 
 func (x *ReadResponse) Reset() {
 	*x = ReadResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[10]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -894,7 +895,7 @@ func (x *ReadResponse) String() string {
 func (*ReadResponse) ProtoMessage() {}
 
 func (x *ReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[10]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -907,7 +908,7 @@ func (x *ReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadResponse.ProtoReflect.Descriptor instead.
 func (*ReadResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{10}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ReadResponse) GetFile() *FileInfo {
@@ -936,7 +937,7 @@ type FollowRequest struct {
 
 func (x *FollowRequest) Reset() {
 	*x = FollowRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[11]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +949,7 @@ func (x *FollowRequest) String() string {
 func (*FollowRequest) ProtoMessage() {}
 
 func (x *FollowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[11]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +962,7 @@ func (x *FollowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowRequest.ProtoReflect.Descriptor instead.
 func (*FollowRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{11}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *FollowRequest) GetSource() string {
@@ -1002,7 +1003,7 @@ type FollowChunk struct {
 
 func (x *FollowChunk) Reset() {
 	*x = FollowChunk{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[12]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1014,7 +1015,7 @@ func (x *FollowChunk) String() string {
 func (*FollowChunk) ProtoMessage() {}
 
 func (x *FollowChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[12]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1027,7 +1028,7 @@ func (x *FollowChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FollowChunk.ProtoReflect.Descriptor instead.
 func (*FollowChunk) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{12}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *FollowChunk) GetLines() []*TextLine {
@@ -1052,7 +1053,7 @@ type InfoRequest struct {
 
 func (x *InfoRequest) Reset() {
 	*x = InfoRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[13]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1064,7 +1065,7 @@ func (x *InfoRequest) String() string {
 func (*InfoRequest) ProtoMessage() {}
 
 func (x *InfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[13]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1077,7 +1078,7 @@ func (x *InfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InfoRequest.ProtoReflect.Descriptor instead.
 func (*InfoRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{13}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{13}
 }
 
 type InfoResponse struct {
@@ -1092,7 +1093,7 @@ type InfoResponse struct {
 
 func (x *InfoResponse) Reset() {
 	*x = InfoResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[14]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1104,7 +1105,7 @@ func (x *InfoResponse) String() string {
 func (*InfoResponse) ProtoMessage() {}
 
 func (x *InfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[14]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1117,7 +1118,7 @@ func (x *InfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InfoResponse.ProtoReflect.Descriptor instead.
 func (*InfoResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{14}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *InfoResponse) GetMachineId() string {
@@ -1174,7 +1175,7 @@ type AggregateRequest struct {
 
 func (x *AggregateRequest) Reset() {
 	*x = AggregateRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[15]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1186,7 +1187,7 @@ func (x *AggregateRequest) String() string {
 func (*AggregateRequest) ProtoMessage() {}
 
 func (x *AggregateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[15]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1199,7 +1200,7 @@ func (x *AggregateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AggregateRequest.ProtoReflect.Descriptor instead.
 func (*AggregateRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{15}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *AggregateRequest) GetSource() string {
@@ -1340,7 +1341,7 @@ type AggregateBucket struct {
 
 func (x *AggregateBucket) Reset() {
 	*x = AggregateBucket{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[16]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1352,7 +1353,7 @@ func (x *AggregateBucket) String() string {
 func (*AggregateBucket) ProtoMessage() {}
 
 func (x *AggregateBucket) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[16]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1365,7 +1366,7 @@ func (x *AggregateBucket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AggregateBucket.ProtoReflect.Descriptor instead.
 func (*AggregateBucket) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{16}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *AggregateBucket) GetValues() []string {
@@ -1407,7 +1408,7 @@ type AggregateIdentity struct {
 
 func (x *AggregateIdentity) Reset() {
 	*x = AggregateIdentity{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[17]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1419,7 +1420,7 @@ func (x *AggregateIdentity) String() string {
 func (*AggregateIdentity) ProtoMessage() {}
 
 func (x *AggregateIdentity) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[17]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1432,7 +1433,7 @@ func (x *AggregateIdentity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AggregateIdentity.ProtoReflect.Descriptor instead.
 func (*AggregateIdentity) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{17}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *AggregateIdentity) GetSource() string {
@@ -1474,7 +1475,7 @@ type AggregateResponse struct {
 
 func (x *AggregateResponse) Reset() {
 	*x = AggregateResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[18]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1486,7 +1487,7 @@ func (x *AggregateResponse) String() string {
 func (*AggregateResponse) ProtoMessage() {}
 
 func (x *AggregateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[18]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1499,7 +1500,7 @@ func (x *AggregateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AggregateResponse.ProtoReflect.Descriptor instead.
 func (*AggregateResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{18}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *AggregateResponse) GetKeys() []string {
@@ -1596,7 +1597,7 @@ type SearchRequest struct {
 
 func (x *SearchRequest) Reset() {
 	*x = SearchRequest{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[19]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1608,7 +1609,7 @@ func (x *SearchRequest) String() string {
 func (*SearchRequest) ProtoMessage() {}
 
 func (x *SearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[19]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1621,7 +1622,7 @@ func (x *SearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchRequest.ProtoReflect.Descriptor instead.
 func (*SearchRequest) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{19}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *SearchRequest) GetSource() string {
@@ -1750,7 +1751,7 @@ type SearchFileResult struct {
 
 func (x *SearchFileResult) Reset() {
 	*x = SearchFileResult{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[20]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1762,7 +1763,7 @@ func (x *SearchFileResult) String() string {
 func (*SearchFileResult) ProtoMessage() {}
 
 func (x *SearchFileResult) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[20]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1775,7 +1776,7 @@ func (x *SearchFileResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchFileResult.ProtoReflect.Descriptor instead.
 func (*SearchFileResult) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{20}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *SearchFileResult) GetFile() *FileInfo {
@@ -1833,7 +1834,7 @@ type SearchResponse struct {
 
 func (x *SearchResponse) Reset() {
 	*x = SearchResponse{}
-	mi := &file_cluster_v1_cluster_proto_msgTypes[21]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1845,7 +1846,7 @@ func (x *SearchResponse) String() string {
 func (*SearchResponse) ProtoMessage() {}
 
 func (x *SearchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cluster_v1_cluster_proto_msgTypes[21]
+	mi := &file_proto_cluster_cluster_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1858,7 +1859,7 @@ func (x *SearchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchResponse.ProtoReflect.Descriptor instead.
 func (*SearchResponse) Descriptor() ([]byte, []int) {
-	return file_cluster_v1_cluster_proto_rawDescGZIP(), []int{21}
+	return file_proto_cluster_cluster_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SearchResponse) GetFiles() []*SearchFileResult {
@@ -1896,12 +1897,11 @@ func (x *SearchResponse) GetNext() string {
 	return ""
 }
 
-var File_cluster_v1_cluster_proto protoreflect.FileDescriptor
+var File_proto_cluster_cluster_proto protoreflect.FileDescriptor
 
-const file_cluster_v1_cluster_proto_rawDesc = "" +
+const file_proto_cluster_cluster_proto_rawDesc = "" +
 	"\n" +
-	"\x18cluster/v1/cluster.proto\x12\n" +
-	"cluster.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc8\x01\n" +
+	"\x1bproto/cluster/cluster.proto\x12\acluster\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc8\x01\n" +
 	"\bFileInfo\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1930,15 +1930,14 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\bTextLine\x12\x12\n" +
 	"\x04line\x18\x01 \x01(\x03R\x04line\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x1c\n" +
-	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"\xc8\x01\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"\xd2\x01\n" +
 	"\x05Match\x12\x12\n" +
 	"\x04line\x18\x01 \x01(\x03R\x04line\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x1c\n" +
-	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x12,\n" +
-	"\x06before\x18\x04 \x03(\v2\x14.cluster.v1.TextLineR\x06before\x12*\n" +
-	"\x05after\x18\x05 \x03(\v2\x14.cluster.v1.TextLineR\x05after\x12\x1f\n" +
-	"\vfields_json\x18\x06 \x01(\fR\n" +
-	"fieldsJson\"\xf8\x01\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x12)\n" +
+	"\x06before\x18\x04 \x03(\v2\x11.cluster.TextLineR\x06before\x12'\n" +
+	"\x05after\x18\x05 \x03(\v2\x11.cluster.TextLineR\x05after\x12/\n" +
+	"\x06fields\x18\x06 \x01(\v2\x17.google.protobuf.StructR\x06fields\"\xf8\x01\n" +
 	"\x10ListFilesRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -1948,10 +1947,10 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\bend_unix\x18\x05 \x01(\x03R\aendUnix\x12\x14\n" +
 	"\x05after\x18\x06 \x01(\fR\x05after\x12\x1b\n" +
 	"\tpage_size\x18\a \x01(\rR\bpageSize\x12/\n" +
-	"\x13include_fingerprint\x18\b \x01(\bR\x12includeFingerprint\"S\n" +
-	"\x11ListFilesResponse\x12*\n" +
-	"\x05files\x18\x01 \x03(\v2\x14.cluster.v1.FileInfoR\x05files\x12\x12\n" +
-	"\x04next\x18\x02 \x01(\fR\x04next\"\xa1\x03\n" +
+	"\x13include_fingerprint\x18\b \x01(\bR\x12includeFingerprint\"P\n" +
+	"\x11ListFilesResponse\x12'\n" +
+	"\x05files\x18\x01 \x03(\v2\x11.cluster.FileInfoR\x05files\x12\x12\n" +
+	"\x04next\x18\x02 \x01(\fR\x04next\"\x9b\x03\n" +
 	"\vScanRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1964,36 +1963,36 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"maxMatches\x12\x1b\n" +
 	"\tmax_bytes\x18\b \x01(\x03R\bmaxBytes\x12\x1d\n" +
 	"\n" +
-	"timeout_ms\x18\t \x01(\x03R\ttimeoutMs\x12.\n" +
+	"timeout_ms\x18\t \x01(\x03R\ttimeoutMs\x12+\n" +
 	"\x05start\x18\n" +
-	" \x01(\v2\x18.cluster.v1.ScanPositionR\x05start\x12.\n" +
-	"\x06redact\x18\v \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\x12#\n" +
+	" \x01(\v2\x15.cluster.ScanPositionR\x05start\x12+\n" +
+	"\x06redact\x18\v \x03(\v2\x13.cluster.RedactRuleR\x06redact\x12#\n" +
 	"\rfile_identity\x18\x0e \x01(\tR\ffileIdentity\x12\x16\n" +
-	"\x06fields\x18\x0f \x03(\tR\x06fields\"\xc1\x01\n" +
-	"\fScanResponse\x12%\n" +
-	"\x04hits\x18\x01 \x03(\v2\x11.cluster.v1.MatchR\x04hits\x12\x12\n" +
-	"\x04more\x18\x02 \x01(\bR\x04more\x12,\n" +
-	"\x04next\x18\x03 \x01(\v2\x18.cluster.v1.ScanPositionR\x04next\x12#\n" +
+	"\x06fields\x18\x0f \x03(\tR\x06fields\"\xbb\x01\n" +
+	"\fScanResponse\x12\"\n" +
+	"\x04hits\x18\x01 \x03(\v2\x0e.cluster.MatchR\x04hits\x12\x12\n" +
+	"\x04more\x18\x02 \x01(\bR\x04more\x12)\n" +
+	"\x04next\x18\x03 \x01(\v2\x15.cluster.ScanPositionR\x04next\x12#\n" +
 	"\rscanned_bytes\x18\x04 \x01(\x03R\fscannedBytes\x12#\n" +
-	"\rfile_identity\x18\x06 \x01(\tR\ffileIdentity\"\xa7\x01\n" +
+	"\rfile_identity\x18\x06 \x01(\tR\ffileIdentity\"\xa4\x01\n" +
 	"\vReadRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
 	"\x04from\x18\x03 \x01(\x03R\x04from\x12\x14\n" +
 	"\x05count\x18\x04 \x01(\x05R\x05count\x12\x12\n" +
-	"\x04tail\x18\x05 \x01(\x05R\x04tail\x12.\n" +
-	"\x06redact\x18\x06 \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\"d\n" +
-	"\fReadResponse\x12(\n" +
-	"\x04file\x18\x01 \x01(\v2\x14.cluster.v1.FileInfoR\x04file\x12*\n" +
-	"\x05lines\x18\x02 \x03(\v2\x14.cluster.v1.TextLineR\x05lines\"\x9b\x01\n" +
+	"\x04tail\x18\x05 \x01(\x05R\x04tail\x12+\n" +
+	"\x06redact\x18\x06 \x03(\v2\x13.cluster.RedactRuleR\x06redact\"^\n" +
+	"\fReadResponse\x12%\n" +
+	"\x04file\x18\x01 \x01(\v2\x11.cluster.FileInfoR\x04file\x12'\n" +
+	"\x05lines\x18\x02 \x03(\v2\x11.cluster.TextLineR\x05lines\"\x95\x01\n" +
 	"\rFollowRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\x12.\n" +
-	"\x05start\x18\x03 \x01(\v2\x18.cluster.v1.ScanPositionR\x05start\x12.\n" +
-	"\x06redact\x18\x04 \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\"g\n" +
-	"\vFollowChunk\x12*\n" +
-	"\x05lines\x18\x01 \x03(\v2\x14.cluster.v1.TextLineR\x05lines\x12,\n" +
-	"\x04next\x18\x02 \x01(\v2\x18.cluster.v1.ScanPositionR\x04next\"\r\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
+	"\x05start\x18\x03 \x01(\v2\x15.cluster.ScanPositionR\x05start\x12+\n" +
+	"\x06redact\x18\x04 \x03(\v2\x13.cluster.RedactRuleR\x06redact\"a\n" +
+	"\vFollowChunk\x12'\n" +
+	"\x05lines\x18\x01 \x03(\v2\x11.cluster.TextLineR\x05lines\x12)\n" +
+	"\x04next\x18\x02 \x01(\v2\x15.cluster.ScanPositionR\x04next\"\r\n" +
 	"\vInfoRequest\"\x82\x01\n" +
 	"\fInfoResponse\x12\x1d\n" +
 	"\n" +
@@ -2001,7 +2000,7 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
 	"instanceId\x12\x18\n" +
 	"\asources\x18\x03 \x03(\tR\asources\x12\x18\n" +
-	"\aversion\x18\x04 \x01(\tR\aversion\"\xb9\x04\n" +
+	"\aversion\x18\x04 \x01(\tR\aversion\"\xb6\x04\n" +
 	"\x10AggregateRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -2010,8 +2009,8 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"start_unix\x18\x04 \x01(\x03R\tstartUnix\x12\x19\n" +
 	"\bend_unix\x18\x05 \x01(\x03R\aendUnix\x12\x12\n" +
 	"\x04text\x18\x06 \x01(\tR\x04text\x12\x14\n" +
-	"\x05regex\x18\a \x01(\tR\x05regex\x12.\n" +
-	"\x06redact\x18\b \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\x12\x19\n" +
+	"\x05regex\x18\a \x01(\tR\x05regex\x12+\n" +
+	"\x06redact\x18\b \x03(\v2\x13.cluster.RedactRuleR\x06redact\x12\x19\n" +
 	"\bgroup_by\x18\t \x03(\tR\agroupBy\x12#\n" +
 	"\rextract_regex\x18\n" +
 	" \x01(\tR\fextractRegex\x12\x1f\n" +
@@ -2035,20 +2034,20 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"\x11AggregateIdentity\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
-	"\vfingerprint\x18\x03 \x01(\tR\vfingerprint\"\x95\x03\n" +
+	"\vfingerprint\x18\x03 \x01(\tR\vfingerprint\"\x8f\x03\n" +
 	"\x11AggregateResponse\x12\x12\n" +
-	"\x04keys\x18\x01 \x03(\tR\x04keys\x125\n" +
-	"\abuckets\x18\x02 \x03(\v2\x1b.cluster.v1.AggregateBucketR\abuckets\x12#\n" +
+	"\x04keys\x18\x01 \x03(\tR\x04keys\x122\n" +
+	"\abuckets\x18\x02 \x03(\v2\x18.cluster.AggregateBucketR\abuckets\x12#\n" +
 	"\rtotal_matched\x18\x03 \x01(\x03R\ftotalMatched\x12\x1f\n" +
 	"\vother_count\x18\x04 \x01(\x03R\n" +
 	"otherCount\x12)\n" +
 	"\x10groups_truncated\x18\x05 \x01(\bR\x0fgroupsTruncated\x12#\n" +
 	"\rscanned_files\x18\x06 \x01(\x05R\fscannedFiles\x12#\n" +
 	"\rmatched_files\x18\a \x01(\x05R\fmatchedFiles\x12#\n" +
-	"\rscanned_bytes\x18\b \x01(\x03R\fscannedBytes\x12A\n" +
-	"\ffingerprints\x18\t \x03(\v2\x1d.cluster.v1.AggregateIdentityR\ffingerprints\x12\x12\n" +
+	"\rscanned_bytes\x18\b \x01(\x03R\fscannedBytes\x12>\n" +
+	"\ffingerprints\x18\t \x03(\v2\x1a.cluster.AggregateIdentityR\ffingerprints\x12\x12\n" +
 	"\x04next\x18\n" +
-	" \x01(\tR\x04next\"\xed\x03\n" +
+	" \x01(\tR\x04next\"\xea\x03\n" +
 	"\rSearchRequest\x12\x16\n" +
 	"\x06source\x18\x01 \x01(\tR\x06source\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -2066,135 +2065,137 @@ const file_cluster_v1_cluster_proto_rawDesc = "" +
 	"maxMatches\x12\x1b\n" +
 	"\tmax_bytes\x18\v \x01(\x03R\bmaxBytes\x12\x1d\n" +
 	"\n" +
-	"timeout_ms\x18\f \x01(\x03R\ttimeoutMs\x12.\n" +
-	"\x06redact\x18\r \x03(\v2\x16.cluster.v1.RedactRuleR\x06redact\x12\x16\n" +
+	"timeout_ms\x18\f \x01(\x03R\ttimeoutMs\x12+\n" +
+	"\x06redact\x18\r \x03(\v2\x13.cluster.RedactRuleR\x06redact\x12\x16\n" +
 	"\x06fields\x18\x0e \x03(\tR\x06fields\x12\x14\n" +
 	"\x05after\x18\x0f \x01(\tR\x05after\x121\n" +
-	"\x14include_fingerprints\x18\x10 \x01(\bR\x13includeFingerprints\"\xca\x01\n" +
-	"\x10SearchFileResult\x12(\n" +
-	"\x04file\x18\x01 \x01(\v2\x14.cluster.v1.FileInfoR\x04file\x12%\n" +
-	"\x04hits\x18\x02 \x03(\v2\x11.cluster.v1.MatchR\x04hits\x12\x12\n" +
+	"\x14include_fingerprints\x18\x10 \x01(\bR\x13includeFingerprints\"\xc4\x01\n" +
+	"\x10SearchFileResult\x12%\n" +
+	"\x04file\x18\x01 \x01(\v2\x11.cluster.FileInfoR\x04file\x12\"\n" +
+	"\x04hits\x18\x02 \x03(\v2\x0e.cluster.MatchR\x04hits\x12\x12\n" +
 	"\x04more\x18\x03 \x01(\bR\x04more\x12\x14\n" +
 	"\x05error\x18\x04 \x01(\tR\x05error\x12#\n" +
 	"\rfile_identity\x18\x05 \x01(\tR\ffileIdentity\x12\x16\n" +
-	"\x06resume\x18\x06 \x01(\tR\x06resume\"\xc7\x01\n" +
-	"\x0eSearchResponse\x122\n" +
-	"\x05files\x18\x01 \x03(\v2\x1c.cluster.v1.SearchFileResultR\x05files\x12#\n" +
+	"\x06resume\x18\x06 \x01(\tR\x06resume\"\xc4\x01\n" +
+	"\x0eSearchResponse\x12/\n" +
+	"\x05files\x18\x01 \x03(\v2\x19.cluster.SearchFileResultR\x05files\x12#\n" +
 	"\rscanned_files\x18\x02 \x01(\x05R\fscannedFiles\x12#\n" +
 	"\rmatched_files\x18\x03 \x01(\x05R\fmatchedFiles\x12#\n" +
 	"\rscanned_bytes\x18\x04 \x01(\x03R\fscannedBytes\x12\x12\n" +
-	"\x04next\x18\x05 \x01(\tR\x04next2\xd4\x03\n" +
-	"\fAgentService\x129\n" +
-	"\x04Info\x12\x17.cluster.v1.InfoRequest\x1a\x18.cluster.v1.InfoResponse\x12H\n" +
-	"\tListFiles\x12\x1c.cluster.v1.ListFilesRequest\x1a\x1d.cluster.v1.ListFilesResponse\x129\n" +
-	"\x04Scan\x12\x17.cluster.v1.ScanRequest\x1a\x18.cluster.v1.ScanResponse\x12?\n" +
-	"\x06Search\x12\x19.cluster.v1.SearchRequest\x1a\x1a.cluster.v1.SearchResponse\x12H\n" +
-	"\tAggregate\x12\x1c.cluster.v1.AggregateRequest\x1a\x1d.cluster.v1.AggregateResponse\x129\n" +
-	"\x04Read\x12\x17.cluster.v1.ReadRequest\x1a\x18.cluster.v1.ReadResponse\x12>\n" +
-	"\x06Follow\x12\x19.cluster.v1.FollowRequest\x1a\x17.cluster.v1.FollowChunk0\x01B6Z4github.com/kochabx/strata/internal/cluster/clusterpbb\x06proto3"
+	"\x04next\x18\x05 \x01(\tR\x04next2\xb0\x03\n" +
+	"\fAgentService\x123\n" +
+	"\x04Info\x12\x14.cluster.InfoRequest\x1a\x15.cluster.InfoResponse\x12D\n" +
+	"\tListFiles\x12\x19.cluster.ListFilesRequest\x1a\x1a.cluster.ListFilesResponse0\x01\x123\n" +
+	"\x04Scan\x12\x14.cluster.ScanRequest\x1a\x15.cluster.ScanResponse\x12;\n" +
+	"\x06Search\x12\x16.cluster.SearchRequest\x1a\x17.cluster.SearchResponse0\x01\x12B\n" +
+	"\tAggregate\x12\x19.cluster.AggregateRequest\x1a\x1a.cluster.AggregateResponse\x125\n" +
+	"\x04Read\x12\x14.cluster.ReadRequest\x1a\x15.cluster.ReadResponse0\x01\x128\n" +
+	"\x06Follow\x12\x16.cluster.FollowRequest\x1a\x14.cluster.FollowChunk0\x01B6Z4github.com/kochabx/strata/internal/cluster/clusterpbb\x06proto3"
 
 var (
-	file_cluster_v1_cluster_proto_rawDescOnce sync.Once
-	file_cluster_v1_cluster_proto_rawDescData []byte
+	file_proto_cluster_cluster_proto_rawDescOnce sync.Once
+	file_proto_cluster_cluster_proto_rawDescData []byte
 )
 
-func file_cluster_v1_cluster_proto_rawDescGZIP() []byte {
-	file_cluster_v1_cluster_proto_rawDescOnce.Do(func() {
-		file_cluster_v1_cluster_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_cluster_v1_cluster_proto_rawDesc), len(file_cluster_v1_cluster_proto_rawDesc)))
+func file_proto_cluster_cluster_proto_rawDescGZIP() []byte {
+	file_proto_cluster_cluster_proto_rawDescOnce.Do(func() {
+		file_proto_cluster_cluster_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_cluster_cluster_proto_rawDesc), len(file_proto_cluster_cluster_proto_rawDesc)))
 	})
-	return file_cluster_v1_cluster_proto_rawDescData
+	return file_proto_cluster_cluster_proto_rawDescData
 }
 
-var file_cluster_v1_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
-var file_cluster_v1_cluster_proto_goTypes = []any{
-	(*FileInfo)(nil),              // 0: cluster.v1.FileInfo
-	(*RedactRule)(nil),            // 1: cluster.v1.RedactRule
-	(*ScanPosition)(nil),          // 2: cluster.v1.ScanPosition
-	(*TextLine)(nil),              // 3: cluster.v1.TextLine
-	(*Match)(nil),                 // 4: cluster.v1.Match
-	(*ListFilesRequest)(nil),      // 5: cluster.v1.ListFilesRequest
-	(*ListFilesResponse)(nil),     // 6: cluster.v1.ListFilesResponse
-	(*ScanRequest)(nil),           // 7: cluster.v1.ScanRequest
-	(*ScanResponse)(nil),          // 8: cluster.v1.ScanResponse
-	(*ReadRequest)(nil),           // 9: cluster.v1.ReadRequest
-	(*ReadResponse)(nil),          // 10: cluster.v1.ReadResponse
-	(*FollowRequest)(nil),         // 11: cluster.v1.FollowRequest
-	(*FollowChunk)(nil),           // 12: cluster.v1.FollowChunk
-	(*InfoRequest)(nil),           // 13: cluster.v1.InfoRequest
-	(*InfoResponse)(nil),          // 14: cluster.v1.InfoResponse
-	(*AggregateRequest)(nil),      // 15: cluster.v1.AggregateRequest
-	(*AggregateBucket)(nil),       // 16: cluster.v1.AggregateBucket
-	(*AggregateIdentity)(nil),     // 17: cluster.v1.AggregateIdentity
-	(*AggregateResponse)(nil),     // 18: cluster.v1.AggregateResponse
-	(*SearchRequest)(nil),         // 19: cluster.v1.SearchRequest
-	(*SearchFileResult)(nil),      // 20: cluster.v1.SearchFileResult
-	(*SearchResponse)(nil),        // 21: cluster.v1.SearchResponse
+var file_proto_cluster_cluster_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_proto_cluster_cluster_proto_goTypes = []any{
+	(*FileInfo)(nil),              // 0: cluster.FileInfo
+	(*RedactRule)(nil),            // 1: cluster.RedactRule
+	(*ScanPosition)(nil),          // 2: cluster.ScanPosition
+	(*TextLine)(nil),              // 3: cluster.TextLine
+	(*Match)(nil),                 // 4: cluster.Match
+	(*ListFilesRequest)(nil),      // 5: cluster.ListFilesRequest
+	(*ListFilesResponse)(nil),     // 6: cluster.ListFilesResponse
+	(*ScanRequest)(nil),           // 7: cluster.ScanRequest
+	(*ScanResponse)(nil),          // 8: cluster.ScanResponse
+	(*ReadRequest)(nil),           // 9: cluster.ReadRequest
+	(*ReadResponse)(nil),          // 10: cluster.ReadResponse
+	(*FollowRequest)(nil),         // 11: cluster.FollowRequest
+	(*FollowChunk)(nil),           // 12: cluster.FollowChunk
+	(*InfoRequest)(nil),           // 13: cluster.InfoRequest
+	(*InfoResponse)(nil),          // 14: cluster.InfoResponse
+	(*AggregateRequest)(nil),      // 15: cluster.AggregateRequest
+	(*AggregateBucket)(nil),       // 16: cluster.AggregateBucket
+	(*AggregateIdentity)(nil),     // 17: cluster.AggregateIdentity
+	(*AggregateResponse)(nil),     // 18: cluster.AggregateResponse
+	(*SearchRequest)(nil),         // 19: cluster.SearchRequest
+	(*SearchFileResult)(nil),      // 20: cluster.SearchFileResult
+	(*SearchResponse)(nil),        // 21: cluster.SearchResponse
 	(*timestamppb.Timestamp)(nil), // 22: google.protobuf.Timestamp
+	(*structpb.Struct)(nil),       // 23: google.protobuf.Struct
 }
-var file_cluster_v1_cluster_proto_depIdxs = []int32{
-	22, // 0: cluster.v1.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
-	3,  // 1: cluster.v1.Match.before:type_name -> cluster.v1.TextLine
-	3,  // 2: cluster.v1.Match.after:type_name -> cluster.v1.TextLine
-	0,  // 3: cluster.v1.ListFilesResponse.files:type_name -> cluster.v1.FileInfo
-	2,  // 4: cluster.v1.ScanRequest.start:type_name -> cluster.v1.ScanPosition
-	1,  // 5: cluster.v1.ScanRequest.redact:type_name -> cluster.v1.RedactRule
-	4,  // 6: cluster.v1.ScanResponse.hits:type_name -> cluster.v1.Match
-	2,  // 7: cluster.v1.ScanResponse.next:type_name -> cluster.v1.ScanPosition
-	1,  // 8: cluster.v1.ReadRequest.redact:type_name -> cluster.v1.RedactRule
-	0,  // 9: cluster.v1.ReadResponse.file:type_name -> cluster.v1.FileInfo
-	3,  // 10: cluster.v1.ReadResponse.lines:type_name -> cluster.v1.TextLine
-	2,  // 11: cluster.v1.FollowRequest.start:type_name -> cluster.v1.ScanPosition
-	1,  // 12: cluster.v1.FollowRequest.redact:type_name -> cluster.v1.RedactRule
-	3,  // 13: cluster.v1.FollowChunk.lines:type_name -> cluster.v1.TextLine
-	2,  // 14: cluster.v1.FollowChunk.next:type_name -> cluster.v1.ScanPosition
-	1,  // 15: cluster.v1.AggregateRequest.redact:type_name -> cluster.v1.RedactRule
-	16, // 16: cluster.v1.AggregateResponse.buckets:type_name -> cluster.v1.AggregateBucket
-	17, // 17: cluster.v1.AggregateResponse.fingerprints:type_name -> cluster.v1.AggregateIdentity
-	1,  // 18: cluster.v1.SearchRequest.redact:type_name -> cluster.v1.RedactRule
-	0,  // 19: cluster.v1.SearchFileResult.file:type_name -> cluster.v1.FileInfo
-	4,  // 20: cluster.v1.SearchFileResult.hits:type_name -> cluster.v1.Match
-	20, // 21: cluster.v1.SearchResponse.files:type_name -> cluster.v1.SearchFileResult
-	13, // 22: cluster.v1.AgentService.Info:input_type -> cluster.v1.InfoRequest
-	5,  // 23: cluster.v1.AgentService.ListFiles:input_type -> cluster.v1.ListFilesRequest
-	7,  // 24: cluster.v1.AgentService.Scan:input_type -> cluster.v1.ScanRequest
-	19, // 25: cluster.v1.AgentService.Search:input_type -> cluster.v1.SearchRequest
-	15, // 26: cluster.v1.AgentService.Aggregate:input_type -> cluster.v1.AggregateRequest
-	9,  // 27: cluster.v1.AgentService.Read:input_type -> cluster.v1.ReadRequest
-	11, // 28: cluster.v1.AgentService.Follow:input_type -> cluster.v1.FollowRequest
-	14, // 29: cluster.v1.AgentService.Info:output_type -> cluster.v1.InfoResponse
-	6,  // 30: cluster.v1.AgentService.ListFiles:output_type -> cluster.v1.ListFilesResponse
-	8,  // 31: cluster.v1.AgentService.Scan:output_type -> cluster.v1.ScanResponse
-	21, // 32: cluster.v1.AgentService.Search:output_type -> cluster.v1.SearchResponse
-	18, // 33: cluster.v1.AgentService.Aggregate:output_type -> cluster.v1.AggregateResponse
-	10, // 34: cluster.v1.AgentService.Read:output_type -> cluster.v1.ReadResponse
-	12, // 35: cluster.v1.AgentService.Follow:output_type -> cluster.v1.FollowChunk
-	29, // [29:36] is the sub-list for method output_type
-	22, // [22:29] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+var file_proto_cluster_cluster_proto_depIdxs = []int32{
+	22, // 0: cluster.FileInfo.modify_time:type_name -> google.protobuf.Timestamp
+	3,  // 1: cluster.Match.before:type_name -> cluster.TextLine
+	3,  // 2: cluster.Match.after:type_name -> cluster.TextLine
+	23, // 3: cluster.Match.fields:type_name -> google.protobuf.Struct
+	0,  // 4: cluster.ListFilesResponse.files:type_name -> cluster.FileInfo
+	2,  // 5: cluster.ScanRequest.start:type_name -> cluster.ScanPosition
+	1,  // 6: cluster.ScanRequest.redact:type_name -> cluster.RedactRule
+	4,  // 7: cluster.ScanResponse.hits:type_name -> cluster.Match
+	2,  // 8: cluster.ScanResponse.next:type_name -> cluster.ScanPosition
+	1,  // 9: cluster.ReadRequest.redact:type_name -> cluster.RedactRule
+	0,  // 10: cluster.ReadResponse.file:type_name -> cluster.FileInfo
+	3,  // 11: cluster.ReadResponse.lines:type_name -> cluster.TextLine
+	2,  // 12: cluster.FollowRequest.start:type_name -> cluster.ScanPosition
+	1,  // 13: cluster.FollowRequest.redact:type_name -> cluster.RedactRule
+	3,  // 14: cluster.FollowChunk.lines:type_name -> cluster.TextLine
+	2,  // 15: cluster.FollowChunk.next:type_name -> cluster.ScanPosition
+	1,  // 16: cluster.AggregateRequest.redact:type_name -> cluster.RedactRule
+	16, // 17: cluster.AggregateResponse.buckets:type_name -> cluster.AggregateBucket
+	17, // 18: cluster.AggregateResponse.fingerprints:type_name -> cluster.AggregateIdentity
+	1,  // 19: cluster.SearchRequest.redact:type_name -> cluster.RedactRule
+	0,  // 20: cluster.SearchFileResult.file:type_name -> cluster.FileInfo
+	4,  // 21: cluster.SearchFileResult.hits:type_name -> cluster.Match
+	20, // 22: cluster.SearchResponse.files:type_name -> cluster.SearchFileResult
+	13, // 23: cluster.AgentService.Info:input_type -> cluster.InfoRequest
+	5,  // 24: cluster.AgentService.ListFiles:input_type -> cluster.ListFilesRequest
+	7,  // 25: cluster.AgentService.Scan:input_type -> cluster.ScanRequest
+	19, // 26: cluster.AgentService.Search:input_type -> cluster.SearchRequest
+	15, // 27: cluster.AgentService.Aggregate:input_type -> cluster.AggregateRequest
+	9,  // 28: cluster.AgentService.Read:input_type -> cluster.ReadRequest
+	11, // 29: cluster.AgentService.Follow:input_type -> cluster.FollowRequest
+	14, // 30: cluster.AgentService.Info:output_type -> cluster.InfoResponse
+	6,  // 31: cluster.AgentService.ListFiles:output_type -> cluster.ListFilesResponse
+	8,  // 32: cluster.AgentService.Scan:output_type -> cluster.ScanResponse
+	21, // 33: cluster.AgentService.Search:output_type -> cluster.SearchResponse
+	18, // 34: cluster.AgentService.Aggregate:output_type -> cluster.AggregateResponse
+	10, // 35: cluster.AgentService.Read:output_type -> cluster.ReadResponse
+	12, // 36: cluster.AgentService.Follow:output_type -> cluster.FollowChunk
+	30, // [30:37] is the sub-list for method output_type
+	23, // [23:30] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
-func init() { file_cluster_v1_cluster_proto_init() }
-func file_cluster_v1_cluster_proto_init() {
-	if File_cluster_v1_cluster_proto != nil {
+func init() { file_proto_cluster_cluster_proto_init() }
+func file_proto_cluster_cluster_proto_init() {
+	if File_proto_cluster_cluster_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cluster_v1_cluster_proto_rawDesc), len(file_cluster_v1_cluster_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_cluster_cluster_proto_rawDesc), len(file_proto_cluster_cluster_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_cluster_v1_cluster_proto_goTypes,
-		DependencyIndexes: file_cluster_v1_cluster_proto_depIdxs,
-		MessageInfos:      file_cluster_v1_cluster_proto_msgTypes,
+		GoTypes:           file_proto_cluster_cluster_proto_goTypes,
+		DependencyIndexes: file_proto_cluster_cluster_proto_depIdxs,
+		MessageInfos:      file_proto_cluster_cluster_proto_msgTypes,
 	}.Build()
-	File_cluster_v1_cluster_proto = out.File
-	file_cluster_v1_cluster_proto_goTypes = nil
-	file_cluster_v1_cluster_proto_depIdxs = nil
+	File_proto_cluster_cluster_proto = out.File
+	file_proto_cluster_cluster_proto_goTypes = nil
+	file_proto_cluster_cluster_proto_depIdxs = nil
 }
