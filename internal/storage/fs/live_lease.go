@@ -9,18 +9,18 @@ import (
 )
 
 const (
-	hotLeaseTTL     = 60 * time.Second
-	hotLeaseMaxOpen = 64
+	liveLeaseTTL     = 60 * time.Second
+	liveLeaseMaxOpen = 64
 )
 
-type hotLeaseKey struct {
+type liveLeaseKey struct {
 	source   string
 	name     string
 	identity string
 }
 
-type hotLeaseEntry struct {
-	key      hotLeaseKey
+type liveLeaseEntry struct {
+	key      liveLeaseKey
 	file     *os.File
 	identity string
 	refs     int
@@ -29,28 +29,28 @@ type hotLeaseEntry struct {
 	lastUsed time.Time
 }
 
-// hotLeases holds short-lived read-only file descriptors for active intra-file
+// liveLeases holds short-lived read-only file descriptors for active intra-file
 // search continuations so rename and unlink do not break paging.
-type hotLeases struct {
+type liveLeases struct {
 	mu      sync.Mutex
 	now     func() time.Time
 	ttl     time.Duration
 	maxOpen int
 	closed  bool
-	entries map[hotLeaseKey]*hotLeaseEntry
+	entries map[liveLeaseKey]*liveLeaseEntry
 	timer   *time.Timer
 }
 
-func newHotLeases(now func() time.Time) *hotLeases {
-	return &hotLeases{
+func newLiveLeases(now func() time.Time) *liveLeases {
+	return &liveLeases{
 		now:     now,
-		ttl:     hotLeaseTTL,
-		maxOpen: hotLeaseMaxOpen,
-		entries: make(map[hotLeaseKey]*hotLeaseEntry),
+		ttl:     liveLeaseTTL,
+		maxOpen: liveLeaseMaxOpen,
+		entries: make(map[liveLeaseKey]*liveLeaseEntry),
 	}
 }
 
-func (l *hotLeases) pruneExpiredLocked(now time.Time) []*os.File {
+func (l *liveLeases) pruneExpiredLocked(now time.Time) []*os.File {
 	var toClose []*os.File
 	for key, entry := range l.entries {
 		if !now.Before(entry.expires) {
@@ -64,7 +64,7 @@ func (l *hotLeases) pruneExpiredLocked(now time.Time) []*os.File {
 	return toClose
 }
 
-func (l *hotLeases) resetTimerLocked(now time.Time) {
+func (l *liveLeases) resetTimerLocked(now time.Time) {
 	if l.closed || len(l.entries) == 0 {
 		if l.timer != nil {
 			l.timer.Stop()
@@ -92,8 +92,8 @@ func closeFiles(files []*os.File) {
 	}
 }
 
-func (l *hotLeases) evictOldestLocked() []*os.File {
-	var oldestIdle, oldestAny *hotLeaseEntry
+func (l *liveLeases) evictOldestLocked() []*os.File {
+	var oldestIdle, oldestAny *liveLeaseEntry
 	for _, candidate := range l.entries {
 		if candidate.refs == 0 && (oldestIdle == nil || candidate.lastUsed.Before(oldestIdle.lastUsed)) {
 			oldestIdle = candidate
@@ -120,7 +120,7 @@ func (l *hotLeases) evictOldestLocked() []*os.File {
 // retain registers file under fullIdentity with an initial caller ref.
 // If an entry for the same key is already leased, retain refreshes it and
 // returns nil so the caller closes its own descriptor.
-func (l *hotLeases) retain(source, name, fullIdentity string, file *os.File, inodeIdentity string) *hotLeaseEntry {
+func (l *liveLeases) retain(source, name, fullIdentity string, file *os.File, inodeIdentity string) *liveLeaseEntry {
 	if l == nil || file == nil || fullIdentity == "" {
 		return nil
 	}
@@ -131,7 +131,7 @@ func (l *hotLeases) retain(source, name, fullIdentity string, file *os.File, ino
 	}
 	now := l.now()
 	toClose := l.pruneExpiredLocked(now)
-	key := hotLeaseKey{source: source, name: name, identity: fullIdentity}
+	key := liveLeaseKey{source: source, name: name, identity: fullIdentity}
 	if existing, ok := l.entries[key]; ok {
 		existing.expires = now.Add(l.ttl)
 		existing.lastUsed = now
@@ -143,7 +143,7 @@ func (l *hotLeases) retain(source, name, fullIdentity string, file *os.File, ino
 	if l.maxOpen > 0 && len(l.entries) >= l.maxOpen {
 		toClose = append(toClose, l.evictOldestLocked()...)
 	}
-	entry := &hotLeaseEntry{
+	entry := &liveLeaseEntry{
 		key:      key,
 		file:     file,
 		identity: inodeIdentity,
@@ -158,7 +158,7 @@ func (l *hotLeases) retain(source, name, fullIdentity string, file *os.File, ino
 	return entry
 }
 
-func (l *hotLeases) touch(entry *hotLeaseEntry) {
+func (l *liveLeases) touch(entry *liveLeaseEntry) {
 	if l == nil || entry == nil {
 		return
 	}
@@ -190,7 +190,7 @@ func (l *hotLeases) touch(entry *hotLeaseEntry) {
 	closeFiles(toClose)
 }
 
-func (l *hotLeases) borrow(ctx context.Context, source, name, fullIdentity string, limiter *ByteLimiter) (*HotFile, bool) {
+func (l *liveLeases) borrow(ctx context.Context, source, name, fullIdentity string, limiter *ByteLimiter) (*LiveFile, bool) {
 	if l == nil || fullIdentity == "" {
 		return nil, false
 	}
@@ -201,7 +201,7 @@ func (l *hotLeases) borrow(ctx context.Context, source, name, fullIdentity strin
 	}
 	now := l.now()
 	toClose := l.pruneExpiredLocked(now)
-	key := hotLeaseKey{source: source, name: name, identity: fullIdentity}
+	key := liveLeaseKey{source: source, name: name, identity: fullIdentity}
 	entry := l.entries[key]
 	if entry == nil {
 		l.resetTimerLocked(now)
@@ -222,7 +222,7 @@ func (l *hotLeases) borrow(ctx context.Context, source, name, fullIdentity strin
 		_ = l.releaseRef(entry)
 		return nil, false
 	}
-	return &HotFile{
+	return &LiveFile{
 		file:     entry.file,
 		size:     info.Size(),
 		read:     limitedReaderAt{ctx: ctx, r: entry.file, limiter: limiter},
@@ -234,7 +234,7 @@ func (l *hotLeases) borrow(ctx context.Context, source, name, fullIdentity strin
 	}, true
 }
 
-func (l *hotLeases) evict(key hotLeaseKey) {
+func (l *liveLeases) evict(key liveLeaseKey) {
 	if l == nil {
 		return
 	}
@@ -257,7 +257,7 @@ func (l *hotLeases) evict(key hotLeaseKey) {
 	}
 }
 
-func (l *hotLeases) releaseRef(entry *hotLeaseEntry) error {
+func (l *liveLeases) releaseRef(entry *liveLeaseEntry) error {
 	if l == nil || entry == nil {
 		return nil
 	}
@@ -274,7 +274,7 @@ func (l *hotLeases) releaseRef(entry *hotLeaseEntry) error {
 	return nil
 }
 
-func (l *hotLeases) expire() {
+func (l *liveLeases) expire() {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -287,7 +287,7 @@ func (l *hotLeases) expire() {
 	closeFiles(toClose)
 }
 
-func (l *hotLeases) close() error {
+func (l *liveLeases) close() error {
 	if l == nil {
 		return nil
 	}

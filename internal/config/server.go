@@ -59,11 +59,16 @@ var bearerTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]{32,256}={0,2}$`)
 
 func (s Server) validate() error {
 	names := map[string]bool{}
+	values := map[string]bool{}
 	var api bool
 	for _, token := range s.Auth.Tokens {
 		if !bearerTokenPattern.MatchString(token.Value) {
 			return fmt.Errorf("%w: token %q must be a Bearer token with at least 32 characters", strata.ErrInvalidInput, token.Name)
 		}
+		if values[token.Value] {
+			return fmt.Errorf("%w: duplicate token value for %q", strata.ErrInvalidInput, token.Name)
+		}
+		values[token.Value] = true
 		if token.Name != "" && names[token.Name] {
 			return fmt.Errorf("%w: duplicate token name %q", strata.ErrInvalidInput, token.Name)
 		}

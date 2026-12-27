@@ -22,6 +22,14 @@ type Query struct {
 	hint    hint             // regex search: required literals, when usable
 }
 
+// Literal returns the exact substring for text searches, or nil for regex.
+func (q *Query) Literal() []byte {
+	if q == nil {
+		return nil
+	}
+	return q.literal
+}
+
 // Compile validates the matcher.
 func (m Matcher) Compile() (*Query, error) {
 	if m.Regex != "" {
@@ -66,8 +74,7 @@ func (q *Query) admits(raw []byte, r *Redactor, source string, view *foldView) b
 	case q.literal != nil:
 		return bytes.Contains(raw, q.literal)
 	case q.hint.lits != nil:
-		view.reset()
-		return q.hint.may(raw, view) || r.mayRewrite(source, raw, view)
+		return q.hint.may(raw, view) || r.mayRewrite(source, raw, q.hint, view)
 	}
 	return true
 }

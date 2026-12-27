@@ -4,8 +4,15 @@ import (
 	"fmt"
 
 	"github.com/kochabx/strata/internal/output"
+	"github.com/kochabx/strata/internal/strata"
 	"github.com/spf13/cobra"
 )
+
+func warnNodes(cmd *cobra.Command, warnings []strata.NodeWarning) {
+	for _, w := range warnings {
+		_ = output.Warn(cmd.ErrOrStderr(), "节点 %s 未响应：%s", w.MachineID, w.Error)
+	}
+}
 
 const (
 	flagOutput     = "output"

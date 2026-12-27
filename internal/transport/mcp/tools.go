@@ -21,12 +21,8 @@ const (
 	toolListSources      = "list_sources"
 	toolListFiles        = "list_files"
 	toolReadFile         = "read_file"
-	toolInspectSchema    = "inspect_schema"
 	toolSearchContent    = "search_content"
 	toolAggregateContent = "aggregate_content"
-
-	outputContent   = "content"
-	outputFilesOnly = "files_only"
 
 	defaultListLimit = 200
 	defaultReadCount = 200
@@ -142,7 +138,6 @@ type searchArgs struct {
 	Text        string   `json:"text,omitzero" jsonschema:"Case-sensitive literal substring. Supply either text or regex"`
 	Regex       string   `json:"regex,omitzero" jsonschema:"Go (RE2) regular expression matched per line. Supply either regex or text"`
 	Fields      []string `json:"fields,omitzero" jsonschema:"Optional JSON field paths (e.g. [\"url\", \"errno\", \"method\"]) to project from matching JSON lines instead of returning full raw text"`
-	OutputMode  string   `json:"output_mode,omitzero" jsonschema:"content (default) returns matching lines; files_only returns per-file match counts and line ranges without line text"`
 	BeforeLines int      `json:"before_lines,omitzero" jsonschema:"Context lines before each match, 0 to 5"`
 	AfterLines  int      `json:"after_lines,omitzero" jsonschema:"Context lines after each match, 0 to 5"`
 	MaxMatches  int      `json:"max_matches,omitzero"`

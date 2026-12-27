@@ -274,7 +274,7 @@ func (w *spaceWriter) Write(p []byte) (int, error) {
 			}
 		}
 		n, err := w.file.Write(p[:size])
-		if w.budget != nil {
+		if w.budget != nil && n < size {
 			w.budget.refund(w.name, int64(size-n))
 		}
 		written += n

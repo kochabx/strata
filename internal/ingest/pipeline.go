@@ -57,7 +57,7 @@ const diskPressureCheckInterval = 200 * time.Millisecond
 // diskPressureCheck serializes checks across the workers of a single archive task.
 func (s *Service) diskPressureCheck(taskID string, req *Command, errs *pipeline.Errors, stopStream context.CancelFunc) (func() bool, *bool) {
 	var stopped bool
-	if req == nil || req.Mode != strata.ArchiveModeDiskPressure {
+	if req == nil || !req.Policy.StopAtWatermark {
 		return func() bool { return false }, &stopped
 	}
 	var mu sync.Mutex

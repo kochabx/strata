@@ -124,7 +124,7 @@ func setIntBounds(schema *jsonschema.Schema, field string, minVal, maxVal float6
 func (t *tools) registerSourceTools(server *mcpsdk.Server) {
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolListSources,
-		Description: "Discover readable file sources and the live nodes currently serving them. Call first when source names are unknown.",
+		Description: "Discover readable file sources and live nodes serving them. Call first when source names or machine_ids are unknown.",
 		Annotations: &mcpsdk.ToolAnnotations{
 			ReadOnlyHint:   true,
 			IdempotentHint: true,
@@ -150,9 +150,9 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 	setIntBounds(listSchema, "limit", 1, float64(query.MaxFilesPageLimit))
 	listSchema.Properties["limit"].Description = fmt.Sprintf("Page size, 1 to %d (default %d)", query.MaxFilesPageLimit, defaultListLimit)
 
-	listDesc := "Find live and archived files (including empty files) by source, path, or time window. Paginate via non-null cursor with identical args; check coverage and issues."
+	listDesc := "List live and archived files (including empty files) by source, path fragment, or time window. Call before broad searches to discover service/path prefixes; follow non-null cursor."
 	if t.opts.OnlineOnly {
-		listDesc = "Find live files (including empty files) by source, path, or time window. Paginate via non-null cursor with identical args; check coverage and issues."
+		listDesc = "List live files (including empty files) by source, path fragment, or time window. Call before broad searches to discover service/path prefixes; follow non-null cursor."
 	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolListFiles,
@@ -175,9 +175,9 @@ func (t *tools) registerFileTools(server *mcpsdk.Server) {
 	readSchema.Properties["count"].Description = fmt.Sprintf("Number of lines to read, 1 to %d (default %d). May return fewer lines if the byte budget is reached; use next_from to continue", query.MaxReadLines, defaultReadCount)
 	setIntBounds(readSchema, "tail", 1, float64(query.MaxReadLines))
 
-	readDesc := "Read redacted lines from a live or archived file by range (from/count) or end (tail). Call list_files first if path, machine_id, or archive_id is unknown; follow next_from to page forward."
+	readDesc := "Read redacted lines from a live or archived file by range (from/count) or end (tail). Use to inspect file format, JSON fields, or context around a match; follow next_from to page forward."
 	if t.opts.OnlineOnly {
-		readDesc = "Read redacted lines from a live file by range (from/count) or end (tail). Call list_files first if path or machine_id is unknown; follow next_from to page forward. Use search_content for keyword lookup."
+		readDesc = "Read redacted lines from a live file by range (from/count) or end (tail). Use to inspect file format, JSON fields, or context around a match; follow next_from to page forward."
 	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolReadFile,

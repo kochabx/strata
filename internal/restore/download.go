@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -34,7 +35,8 @@ func (s *Service) startDownloads(
 	session *restoreSession,
 ) restoreDownloads {
 	jobs := make(chan *restoreDownload)
-	ordered := make(chan *restoreDownload, cfg.Workers)
+	unordered := cfg.Mode == ModeLatest
+	ordered := make(chan *restoreDownload, cfg.Workers*2)
 	slots := make(chan struct{}, cfg.Workers*2)
 	var workers sync.WaitGroup
 	for range cfg.Workers {
@@ -42,6 +44,10 @@ func (s *Service) startDownloads(
 			for job := range jobs {
 				job.err = s.download(ctx, session, job, cfg)
 				close(job.done)
+				if unordered {
+					// Emit independent ModeLatest jobs as soon as they finish to eliminate head-of-line blocking.
+					ordered <- job
+				}
 			}
 		})
 	}
@@ -84,7 +90,9 @@ func (s *Service) startDownloads(
 				return context.Cause(ctx)
 			}
 			// The consumer owns dispatched jobs even during cancellation, and drains them.
-			ordered <- job
+			if !unordered {
+				ordered <- job
+			}
 			return nil
 		})
 		close(jobs)
@@ -107,15 +115,21 @@ func (s *Service) download(ctx context.Context, session *restoreSession, job *re
 	}
 	defer cancel()
 	writer := &spaceWriter{ctx: fileCtx, file: file, minFree: cfg.MinFreeBytes, diskSpace: cfg.DiskSpace, budget: &session.budget, name: job.path}
+	bufWriter := bufio.NewWriterSize(writer, 256<<10)
 	if cfg.Mode == ModeLatest && cfg.Decompress && job.entry.Object.Compressed {
-		err = s.downloadDecompressed(fileCtx, job.entry.Object.Key, writer)
+		err = s.downloadDecompressed(fileCtx, job.entry.Object.Key, bufWriter)
 		if err == nil {
 			job.decompressed = true
 		}
 	} else {
-		err = s.storage.Get(fileCtx, job.entry.Object.Key, writer)
+		err = s.storage.Get(fileCtx, job.entry.Object.Key, bufWriter)
 	}
-	if err == nil && session.durable {
+	if err == nil {
+		err = bufWriter.Flush()
+	}
+	// Intermediate ModeMerge temp files are merged into a final fsynced output
+	// and then deleted; only ModeLatest downloaded files need per-download fsync.
+	if err == nil && session.durable && cfg.Mode == ModeLatest {
 		err = file.Sync()
 	}
 	return errors.Join(err, file.Close())

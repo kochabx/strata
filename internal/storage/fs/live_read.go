@@ -19,20 +19,20 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// HotFile is an open local file with its size frozen at open time, so reads
+// LiveFile is an open local file with its size frozen at open time, so reads
 // never chase concurrent appends past the snapshot boundary.
-type HotFile struct {
+type LiveFile struct {
 	file     *os.File
 	size     int64
 	read     io.ReaderAt
 	identity string
 	source   string
 	name     string
-	leases   *hotLeases
-	lease    *hotLeaseEntry
+	leases   *liveLeases
+	lease    *liveLeaseEntry
 }
 
-func (h *HotFile) ReadAt(p []byte, off int64) (int, error) {
+func (h *LiveFile) ReadAt(p []byte, off int64) (int, error) {
 	if off >= h.size {
 		return 0, io.EOF
 	}
@@ -47,9 +47,9 @@ func (h *HotFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // Size is the snapshot size taken at open.
-func (h *HotFile) Size() int64 { return h.size }
+func (h *LiveFile) Size() int64 { return h.size }
 
-func (h *HotFile) Close() error {
+func (h *LiveFile) Close() error {
 	if h.lease != nil {
 		entry := h.lease
 		h.lease = nil
@@ -66,7 +66,7 @@ func (h *HotFile) Close() error {
 
 // Retain keeps the open descriptor leased under fullIdentity for a short window
 // so intra-file search continuation survives rename and unlink.
-func (h *HotFile) Retain(fullIdentity string) {
+func (h *LiveFile) Retain(fullIdentity string) {
 	if h.leases == nil || fullIdentity == "" {
 		return
 	}
@@ -80,16 +80,16 @@ func (h *HotFile) Retain(fullIdentity string) {
 }
 
 // Release evicts any active lease for fullIdentity.
-func (h *HotFile) Release(fullIdentity string) {
+func (h *LiveFile) Release(fullIdentity string) {
 	if h.leases == nil || fullIdentity == "" {
 		return
 	}
-	h.leases.evict(hotLeaseKey{source: h.source, name: h.name, identity: fullIdentity})
+	h.leases.evict(liveLeaseKey{source: h.source, name: h.name, identity: fullIdentity})
 }
 
 // FileIdentity combines the opened inode with a checkpoint of its original
 // prefix. Keep the checkpoint length fixed on continuation so appends are safe.
-func (h *HotFile) FileIdentity(previous string) (string, error) {
+func (h *LiveFile) FileIdentity(previous string) (string, error) {
 	const checkpointBytes = 4096
 	size := min(h.size, checkpointBytes)
 	if previous != "" {
@@ -115,12 +115,12 @@ func (h *HotFile) FileIdentity(previous string) (string, error) {
 
 // OpenLeased borrows an active FD lease for fullIdentity when available,
 // falling back to opening source/name from the sandbox.
-func (h *HotFiles) OpenLeased(ctx context.Context, source, name, fullIdentity string) (*HotFile, error) {
+func (h *LiveFiles) OpenLeased(ctx context.Context, source, name, fullIdentity string) (*LiveFile, error) {
 	if !iofs.ValidPath(name) || name == "." {
 		return nil, fmt.Errorf("%w: invalid local file name %q", strata.ErrInvalidInput, name)
 	}
 	if _, ok := h.sources[source]; !ok {
-		return nil, fmt.Errorf("%w: unknown local source %q", strata.ErrNotFound, source)
+		return nil, fmt.Errorf("%w: unknown live source %q", strata.ErrNotFound, source)
 	}
 	if fullIdentity != "" && h.leases != nil {
 		if leased, ok := h.leases.borrow(ctx, source, name, fullIdentity, h.limiter); ok {
@@ -131,7 +131,7 @@ func (h *HotFiles) OpenLeased(ctx context.Context, source, name, fullIdentity st
 }
 
 // Open opens source/name read-only inside the source sandbox.
-func (h *HotFiles) Open(ctx context.Context, source, name string) (*HotFile, error) {
+func (h *LiveFiles) Open(ctx context.Context, source, name string) (*LiveFile, error) {
 	if !iofs.ValidPath(name) || name == "." {
 		return nil, fmt.Errorf("%w: invalid local file name %q", strata.ErrInvalidInput, name)
 	}
@@ -165,7 +165,7 @@ func (h *HotFiles) Open(ctx context.Context, source, name string) (*HotFile, err
 	if err := unix.Statx(int(file.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_BTIME, &birth); err == nil && birth.Mask&unix.STATX_BTIME != 0 {
 		identity += ":" + strconv.FormatInt(birth.Btime.Sec, 36) + ":" + strconv.FormatUint(uint64(birth.Btime.Nsec), 36)
 	}
-	return &HotFile{
+	return &LiveFile{
 		file:     file,
 		size:     info.Size(),
 		identity: strconv.FormatUint(xxhash.Sum64String(identity), 36),

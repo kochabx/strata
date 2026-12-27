@@ -32,7 +32,13 @@ func NewRemote(server, token string) (*Remote, error) {
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
 		return nil, fmt.Errorf("%w: --server must be an http(s) URL", strata.ErrInvalidInput)
 	}
-	return &Remote{base: base, token: token, http: &http.Client{Timeout: 90 * time.Second}}, nil
+	transport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return &Remote{base: base, token: token, http: &http.Client{Timeout: 90 * time.Second, Transport: transport}}, nil
 }
 
 type envelope[T any] struct {

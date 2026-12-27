@@ -240,10 +240,6 @@ func (c *Config) cloneForValidation() *Config {
 	return &out
 }
 
-func LoadScope(ctx context.Context, path string, scope Scope) (*Config, error) {
-	return loadConfig(ctx, path, scope)
-}
-
 func Load(ctx context.Context, path string) (*Config, error) {
 	return loadConfig(ctx, path, ScopeRun)
 }

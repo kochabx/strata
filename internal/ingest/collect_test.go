@@ -31,7 +31,7 @@ func TestCollectFileStreamRejectsMissingManualPath(t *testing.T) {
 
 	missingPath := filepath.Join(t.TempDir(), "missing.log")
 	_, err = push.planner.Discover(context.Background(), &Command{
-		Mode:  strata.ArchiveModeOnDemand,
+		Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(),
 		Paths: []string{missingPath},
 	})
 	if err == nil {
@@ -210,7 +210,7 @@ func TestArchiveServiceCloseCancelsAndWaitsForRunningTask(t *testing.T) {
 	pushDone := make(chan error, 1)
 	go func() {
 		_, err := push.Run(context.Background(), &Command{
-			Mode:  strata.ArchiveModeOnDemand,
+			Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(),
 			Paths: []string{path},
 		})
 		pushDone <- err
@@ -304,7 +304,7 @@ func TestRunPipelineScanErrorDoesNotCancelPushContext(t *testing.T) {
 	close(fileCh)
 	scanErr := errors.New("scan /data/log: failed to get file stats for /data/log/missing.log: no such file or directory")
 
-	trackedTask, err := push.taskTracker.Create(archiveProgress{Mode: strata.ArchiveModeScheduled})
+	trackedTask, err := push.taskTracker.Create(archiveProgress{Trigger: strata.TriggerScheduled, SkipEmptyAudit: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +375,7 @@ func TestPushTimeoutAppliesPerFileTransferNotWholeTask(t *testing.T) {
 	}
 
 	if _, err := push.Run(context.Background(), &Command{
-		Mode:  strata.ArchiveModeOnDemand,
+		Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(),
 		Paths: paths,
 	}); err != nil {
 		t.Fatalf("Push() error = %v", err)

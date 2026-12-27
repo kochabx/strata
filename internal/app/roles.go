@@ -27,7 +27,7 @@ import (
 	"github.com/kochabx/strata/internal/transport/mcp"
 )
 
-// clusterAgent is the agent side of the cluster: the internal hot-read
+// clusterAgent is the agent side of the cluster: the internal live-read
 // listener and the lease heartbeat. Both are nil when the cluster is disabled.
 type clusterAgent struct {
 	server    *cluster.Server
@@ -38,7 +38,7 @@ func provideClusterAgent(
 	mode strata.Mode,
 	cfg config.Cluster,
 	id machineID,
-	local *query.Local,
+	reader *query.NodeReader,
 	sources []config.Source,
 	store cluster.NodeStore,
 ) (*clusterAgent, error) {
@@ -68,7 +68,7 @@ func provideClusterAgent(
 		agent.heartbeat = heartbeat
 		cfgRPC.InstanceID = heartbeat.Lease().InstanceID
 	}
-	server, err := cluster.NewServer(cfgRPC, local)
+	server, err := cluster.NewServer(cfgRPC, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -120,27 +120,27 @@ func (a *clusterAgent) Err() error {
 	return a.server.Err()
 }
 
-type hotReadLimit int64
+type liveReadLimit int64
 
-func queryReadLimit(cfg config.Query) hotReadLimit {
-	return hotReadLimit(cfg.ReadBytesPerSecond.Int64())
+func queryReadLimit(cfg config.Query) liveReadLimit {
+	return liveReadLimit(cfg.ReadBytesPerSecond.Int64())
 }
-func agentReadLimit(cfg config.Query) hotReadLimit {
-	return hotReadLimit(cfg.ReadBytesPerSecond.Int64())
+func agentReadLimit(cfg config.Query) liveReadLimit {
+	return liveReadLimit(cfg.ReadBytesPerSecond.Int64())
 }
 
-func provideLocal(mode strata.Mode, id machineID, sources []config.Source, limit hotReadLimit) (*query.Local, func()) {
+func provideNodeReader(mode strata.Mode, id machineID, sources []config.Source, limit liveReadLimit) (*query.NodeReader, func()) {
 	if !mode.HasOnline() {
 		return nil, func() {}
 	}
-	return newLocal(id, sources, int64(limit))
+	return newNodeReader(id, sources, int64(limit))
 }
 
 // provideStandaloneRouter serves `strata run`: live files in process, no network hop.
 func provideStandaloneRouter(
 	cfg query.Config,
 	mode strata.Mode,
-	local *query.Local,
+	reader *query.NodeReader,
 	repo *postgres.Repository,
 	store *s3.Store,
 	service *ingest.Service,
@@ -148,7 +148,7 @@ func provideStandaloneRouter(
 	cfg.Mode = mode
 	var nodes query.Nodes
 	if mode.HasOnline() {
-		nodes = query.NewLocalNodes(local)
+		nodes = query.NewDirectNodes(reader)
 	}
 	return newRouter(cfg, repo, objectOpener{store}, store, nodes, serviceJobs{service})
 }
@@ -218,7 +218,30 @@ func withQuery(
 }
 
 func schemaReady(db *pg.Client) func(context.Context) error {
-	return func(ctx context.Context) error { return postgres.CheckSchema(ctx, db.Pool()) }
+	return cacheReady(2*time.Second, func(ctx context.Context) error {
+		return postgres.CheckSchema(ctx, db.Pool())
+	})
+}
+
+func cacheReady(ttl time.Duration, check func(context.Context) error) func(context.Context) error {
+	var mu sync.Mutex
+	var expires time.Time
+	var lastErr error
+	return func(ctx context.Context) error {
+		mu.Lock()
+		if time.Now().Before(expires) {
+			err := lastErr
+			mu.Unlock()
+			return err
+		}
+		mu.Unlock()
+		err := check(ctx)
+		mu.Lock()
+		lastErr = err
+		expires = time.Now().Add(ttl)
+		mu.Unlock()
+		return err
+	}
 }
 
 // provideRunHTTPConfig: `strata run` checks the schema and local sources.
@@ -244,14 +267,14 @@ func addDiskCounters(out *api.Config, service *ingest.Service) {
 }
 
 func roleReady(db *pg.Client, sources []config.Source) func(context.Context) error {
-	return func(ctx context.Context) error {
+	return cacheReady(2*time.Second, func(ctx context.Context) error {
 		if db != nil {
-			if err := schemaReady(db)(ctx); err != nil {
+			if err := postgres.CheckSchema(ctx, db.Pool()); err != nil {
 				return err
 			}
 		}
 		return sourcesReady(sources)
-	}
+	})
 }
 
 func provideAgentHTTPConfig(cfg *config.Config, db *pg.Client, metrics *runtimeMetrics, service *ingest.Service) api.Config {
@@ -308,14 +331,14 @@ func buildApplication(
 	)
 }
 
-type localCloser struct {
+type liveCloser struct {
 	once  sync.Once
 	close func()
 }
 
-func (l *localCloser) Start(context.Context) error { return nil }
+func (l *liveCloser) Start(context.Context) error { return nil }
 
-func (l *localCloser) Stop(context.Context) error {
+func (l *liveCloser) Stop(context.Context) error {
 	if l != nil && l.close != nil {
 		l.once.Do(l.close)
 	}
@@ -324,14 +347,14 @@ func (l *localCloser) Stop(context.Context) error {
 
 var databaseKey = cx.NewKey[*pg.Client]("db")
 var archiveServiceKey = cx.NewKey[*ingest.Service]("archive-service")
-var localFilesKey = cx.NewKey[*localCloser]("local-files")
+var liveFilesKey = cx.NewKey[*liveCloser]("live-files")
 
 // newArchiveWorkerApplication registers the shared lifecycle for run and agent.
 func newArchiveWorkerApplication(
 	cfg config.Archive,
 	db *pg.Client,
 	metrics *runtimeMetrics,
-	localClose *localCloser,
+	liveClose *liveCloser,
 	service *ingest.Service,
 	scheduler *scheduler.Scheduler,
 	agent *clusterAgent,
@@ -340,10 +363,10 @@ func newArchiveWorkerApplication(
 	return buildApplication(cfg.ShutdownTimeout, server,
 		supply("db", db),
 		supply("runtime-metrics", metrics),
-		supply("local-files", localClose),
+		supply("live-files", liveClose),
 		supply("archive-service", service),
 		supply("scheduler", scheduler, cx.DependsOn(databaseKey, archiveServiceKey)),
-		supply("cluster-agent", agent, cx.DependsOn(databaseKey, archiveServiceKey, localFilesKey)),
+		supply("cluster-agent", agent, cx.DependsOn(databaseKey, archiveServiceKey, liveFilesKey)),
 	)
 }
 
@@ -362,11 +385,11 @@ func newServerApplication(
 	)
 }
 
-func newOnlineWorkerApplication(metrics *runtimeMetrics, localClose *localCloser, agent *clusterAgent, server *kithttp.Server) (*kitapp.Application, error) {
+func newOnlineWorkerApplication(metrics *runtimeMetrics, liveClose *liveCloser, agent *clusterAgent, server *kithttp.Server) (*kitapp.Application, error) {
 	return buildApplication(0, server,
 		supply("runtime-metrics", metrics),
-		supply("local-files", localClose),
-		supply("cluster-agent", agent, cx.DependsOn(localFilesKey)),
+		supply("live-files", liveClose),
+		supply("cluster-agent", agent, cx.DependsOn(liveFilesKey)),
 	)
 }
 

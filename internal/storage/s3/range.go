@@ -14,7 +14,7 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-const tailCacheBytes = 64 << 10
+const tailCacheBytes = 256 << 10
 
 type rangeClient interface {
 	GetObject(context.Context, *awss3.GetObjectInput, ...func(*awss3.Options)) (*awss3.GetObjectOutput, error)

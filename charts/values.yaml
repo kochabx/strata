@@ -65,8 +65,8 @@ agent:
           threshold: 80
       shutdownTimeout: 30s
       workers:
-        process: 1
-        upload: 1
+        process: 2
+        upload: 4
       timeout: 1h
       limits:
         readBytesPerSecond: 20MiB
@@ -154,6 +154,8 @@ server:
       cache:
         maxBytes: 256MiB
         ttl: 10m
+        diskPath: /var/cache/strata # 单文件 cache.slab（pread/pwrite），无需预留额外 inode
+        diskMaxBytes: 10GiB
       redact:
         enabled: true
         builtins:
@@ -204,4 +206,5 @@ server:
       drop:
       - ALL
   replicaCount: 2
+  cacheSizeLimit: 12Gi # 高于 diskMaxBytes，留出槽位回收余量防止 Pod 驱逐
   terminationGracePeriodSeconds: 105

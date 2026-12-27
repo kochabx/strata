@@ -386,33 +386,6 @@ func TestPlainTailPreservesTerminatedBlankLine(t *testing.T) {
 	}
 }
 
-func TestScanSummaryPreservesRedactedMatchSemantics(t *testing.T) {
-	r, err := NewRedactor(nil, []RedactRule{{Name: "mask", Pattern: "hunter2", Replacement: "masked", Searchable: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, matcher := range []Matcher{{Text: "hunter2"}, {Text: "masked"}, {Regex: "hunter2"}, {Regex: "masked"}} {
-		query, err := matcher.Compile()
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts := ScanOptions{Query: query, Redactor: r, MaxMatches: 4}
-		log := "miss\npassword=hunter2\nmiss\npassword=hunter2\n"
-		content, err := Scan(t.Context(), strings.NewReader(log), Position{}, opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts.SummaryOnly = true
-		summary, err := Scan(t.Context(), strings.NewReader(log), Position{}, opts)
-		if err != nil || summary.Summary == nil || summary.Summary.Count != len(content.Hits) || len(summary.Hits) != 0 {
-			t.Fatalf("matcher=%+v content=%+v summary=%+v err=%v", matcher, content, summary, err)
-		}
-		if n := len(content.Hits); n > 0 && (summary.Summary.FirstLine != content.Hits[0].Line || summary.Summary.LastLine != content.Hits[n-1].Line) {
-			t.Fatalf("matcher=%+v summary=%+v content=%+v", matcher, summary.Summary, content.Hits)
-		}
-	}
-}
-
 func TestDecodeCloserDoubleCloseIsIdempotent(t *testing.T) {
 	data := sampleLog(100)
 	var compressed bytes.Buffer
@@ -528,27 +501,11 @@ func TestExtractorAndAggregatorMonoid(t *testing.T) {
 	}
 }
 
-func TestScanSummaryOnlyAndAggregateUnboundedByMaxMatches(t *testing.T) {
+func TestAggregateUnboundedByMaxMatches(t *testing.T) {
 	var buf strings.Builder
 	for i := range 1500 {
 		fmt.Fprintf(&buf, `{"url":"/u/%d","errno":500}`+"\n", i%3)
 	}
-	q, err := Matcher{Text: "500"}.Compile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sumRes, err := Scan(t.Context(), strings.NewReader(buf.String()), Position{}, ScanOptions{
-		Query:       q,
-		SummaryOnly: true,
-		MaxMatches:  10, // must not cap SummaryOnly
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sumRes.Summary == nil || sumRes.Summary.Count != 1500 || sumRes.Next != nil {
-		t.Fatalf("SummaryOnly should scan all 1500 matches, got %+v", sumRes)
-	}
-
 	ext, err := CompileExtractor(strata.AggregateSpec{GroupBy: []string{"url"}})
 	if err != nil {
 		t.Fatal(err)
@@ -775,18 +732,180 @@ func TestScanFieldsWithRedactorPrefixedAndTruncatedJSON(t *testing.T) {
 	}
 }
 
-func TestInspectSample(t *testing.T) {
-	summary := InspectSample([]string{
-		`{"URL":"/api/a","time":0.045,"REQUEST_DATE":"2026-12-25 16:45:10","errno":200}`,
-		`{"URL":"/api/b","time":0.012,"REQUEST_DATE":"2026-12-25 16:46:10","errno":500}`,
+func TestChunkPreScanEdgeCases(t *testing.T) {
+	redactor, err := NewRedactor([]string{strata.RedactKVSecret}, []RedactRule{
+		{Name: "phone", Searchable: true, Pattern: `1[3-9]\d{9}`, KeepPrefix: 3, KeepSuffix: 4},
 	})
-	if summary.Format != "json" || summary.SampledLines != 2 || summary.JSONLines != 2 {
-		t.Fatalf("unexpected format/counts: %+v", summary)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(summary.TimeCandidates) != 1 || summary.TimeCandidates[0].Field != "REQUEST_DATE" || summary.TimeCandidates[0].Matches != 2 {
-		t.Fatalf("expected only REQUEST_DATE as time candidate (numeric time excluded), got %+v", summary.TimeCandidates)
+
+	// Build a payload spanning multiple 64 KiB bufio chunks with:
+	// - long lines (> 64 KiB)
+	// - matches near buffer boundaries
+	// - matches inside unsearchable secrets (must NOT match)
+	// - matches inside searchable phone numbers (MUST match)
+	var b strings.Builder
+	for i := 1; i <= 3000; i++ {
+		switch {
+		case i == 100 || i == 1500 || i == 2999:
+			fmt.Fprintf(&b, "%05d needle-hit phone=13812345678\n", i)
+		case i == 200 || i == 2000:
+			fmt.Fprintf(&b, "%05d password=needle-hit\n", i)
+		case i == 700:
+			// > 64 KiB line with match at the end
+			b.WriteString(strings.Repeat("a", 70*1024))
+			b.WriteString(" needle-hit\n")
+		case i == 1200:
+			// > 64 KiB line with no match
+			b.WriteString(strings.Repeat("b", 70*1024))
+			b.WriteByte('\n')
+		default:
+			fmt.Fprintf(&b, "%05d INFO ordinary log line number %d\n", i, i)
+		}
 	}
-	if len(summary.Fields) != 4 {
-		t.Fatalf("expected 4 fields, got %+v", summary.Fields)
+	payload := b.String()
+
+	for _, needle := range []string{"needle-hit", "13812345678", "not-present"} {
+		q, err := Matcher{Text: needle}.Compile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, withRedactor := range []*Redactor{nil, redactor} {
+			// Full content scan
+			want, err := Scan(t.Context(), strings.NewReader(payload), Position{}, ScanOptions{
+				Query:      q,
+				Redactor:   withRedactor,
+				MaxMatches: 1000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Paged with MaxBytes (smaller than 64 KiB)
+			pagedHits := []Hit{}
+			pos := Position{}
+			for {
+				res, err := Scan(t.Context(), strings.NewReader(payload[pos.Offset:]), pos, ScanOptions{
+					Query:      q,
+					Redactor:   withRedactor,
+					MaxMatches: 1000,
+					MaxBytes:   16 * 1024,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pagedHits = append(pagedHits, res.Hits...)
+				if res.Next == nil {
+					break
+				}
+				pos = *res.Next
+			}
+			if !reflect.DeepEqual(pagedHits, want.Hits) {
+				t.Fatalf("needle=%q paged hits mismatch: got %d want %d", needle, len(pagedHits), len(want.Hits))
+			}
+		}
+	}
+}
+
+func TestScanStreamAndAggregateStreamMatchSeekableReader(t *testing.T) {
+	data := sampleLog(5000)
+	object := seekable(t, data, 1024)
+	r := must(OpenReaderAt(bytes.NewReader(object), int64(len(object)), true))
+
+	q, err := Matcher{Text: "ERROR"}.Compile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ScanOptions{Query: q, Before: 1, After: 1, MaxMatches: 1000}
+	want, err := r.ScanFrom(t.Context(), Position{}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ScanStream(t.Context(), io.NopCloser(bytes.NewReader(object)), true, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Hits, want.Hits) || got.Scanned != want.Scanned {
+		t.Fatalf("ScanStream mismatch: got=%d/%d want=%d/%d", len(got.Hits), got.Scanned, len(want.Hits), want.Scanned)
+	}
+
+	ext, err := CompileExtractor(strata.AggregateSpec{ExtractRegex: `^(?P<seq>\d+) (?P<level>\w+)`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aggOpts := ScanOptions{Query: q, Aggregate: ext, MaxGroups: 100}
+	wantAgg, err := r.ScanAggregateFrom(t.Context(), Position{}, aggOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAgg, err := ScanAggregateStream(t.Context(), io.NopCloser(bytes.NewReader(object)), true, aggOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAgg.Scanned != wantAgg.Scanned || gotAgg.Aggregate.TotalMatched != wantAgg.Aggregate.TotalMatched {
+		t.Fatalf("ScanAggregateStream mismatch: got=%+v want=%+v", gotAgg.Aggregate, wantAgg.Aggregate)
+	}
+}
+
+type countingReaderAt struct {
+	io.ReaderAt
+	reads int
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.reads++
+	return c.ReaderAt.ReadAt(p, off)
+}
+
+func TestTwoLevelBloomSkipsFrames(t *testing.T) {
+	var raw bytes.Buffer
+	var sw *SeekableWriter
+	sw, err := NewSeekableWriter(&bytes.Buffer{}, 1, 8<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	sw, err = NewSeekableWriter(&out, 1, 8<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2000 {
+		if i == 1500 {
+			line := "2026-12-26 INFO unique-needle-10.244.3.106 ok\n"
+			raw.WriteString(line)
+			_, _ = sw.Write([]byte(line))
+		} else {
+			line := fmt.Sprintf("2026-12-26 INFO ordinary log line number %06d status=200\n", i)
+			raw.WriteString(line)
+			_, _ = sw.Write([]byte(line))
+		}
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fileBloom := sw.FileBloom()
+	if !BloomMayContainLiteral(fileBloom, []byte("10.244.3.106")) {
+		t.Fatal("file bloom falsely rejected present IP")
+	}
+	if BloomMayContainLiteral(fileBloom, []byte("99.99.99.999")) {
+		t.Fatal("file bloom failed to reject absent IP")
+	}
+
+	cra := &countingReaderAt{ReaderAt: bytes.NewReader(out.Bytes())}
+	r, err := OpenReaderAt(cra, int64(out.Len()), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.FrameBlooms()) != len(r.Frames()) || len(r.Frames()) < 5 {
+		t.Fatalf("expected frame blooms for multi-frame archive, frames=%d blooms=%d", len(r.Frames()), len(r.FrameBlooms()))
+	}
+	cra.reads = 0
+	q, _ := Matcher{Text: "10.244.3.106"}.Compile()
+	res, err := r.ScanFrom(t.Context(), Position{}, ScanOptions{Query: q, MaxMatches: 10})
+	if err != nil || len(res.Hits) != 1 || res.Hits[0].Line != 1501 {
+		t.Fatalf("expected 1 hit at line 1501, got res=%+v err=%v", res, err)
+	}
+	if cra.reads >= len(r.Frames()) {
+		t.Fatalf("expected frame bloom to skip frames, reads=%d totalFrames=%d", cra.reads, len(r.Frames()))
 	}
 }

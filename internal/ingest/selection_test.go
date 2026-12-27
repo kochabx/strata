@@ -103,7 +103,7 @@ func TestUploadSelectionAndLocalRetention(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer service.Close()
-			_, err = service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}})
+			_, err = service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}})
 			if (err != nil) != (tc.uploadErr != nil) {
 				t.Fatalf("Archive: %v", err)
 			}
@@ -169,7 +169,7 @@ func TestPeriodicReclaimBypassesUploadAgeGatesButHonorsScannerIgnore(t *testing.
 		t.Fatal(err)
 	}
 	defer service.Close()
-	stream, err := service.planner.Discover(context.Background(), &Command{Mode: strata.ArchiveModeScheduled})
+	stream, err := service.planner.Discover(context.Background(), &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestPeriodicReclaimBypassesUploadAgeGatesButHonorsScannerIgnore(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.startArchiveTask(context.Background(), current.ID(), stream, &Command{Mode: strata.ArchiveModeScheduled}, func() {}); err != nil {
+	if _, err := service.startArchiveTask(context.Background(), current.ID(), stream, &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy()}, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"expired.tmp", "empty.tmp", "fresh.tmp", "ignored.tmp", "upload.log"} {

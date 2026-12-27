@@ -74,11 +74,11 @@ func (s *Service) persistJob(ctx context.Context, id string) error {
 	})
 }
 
-// quietScheduledRun is a scheduled or disk-pressure run that has uploaded and
+// quietScheduledRun is a run with SkipEmptyAudit that has uploaded and
 // reclaimed nothing and has seen no error. Manual runs are always audited.
 func quietScheduledRun(snapshot jobSnapshot) bool {
 	progress := snapshot.Progress
-	if progress.Mode != strata.ArchiveModeScheduled && progress.Mode != strata.ArchiveModeDiskPressure {
+	if !progress.SkipEmptyAudit {
 		return false
 	}
 	if snapshot.Status == strata.JobFailed || snapshot.Status == strata.JobCanceled || snapshot.Error != "" {
@@ -196,7 +196,8 @@ func (s *Service) retryReclaim(ctx context.Context, r *strata.ReclaimRecord) str
 	}
 	// Discover resolves containment, symlinks and regular-file restrictions.
 	stream, err := s.planner.Discover(ctx, &Command{
-		Mode:       strata.ArchiveModeOnDemand,
+		Trigger:    strata.TriggerManual,
+		Policy:     strata.ManualPolicy(),
 		SourceName: r.SourceName,
 		Paths:      []string{r.Path},
 	})

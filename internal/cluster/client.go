@@ -13,6 +13,7 @@ import (
 
 	pb "github.com/kochabx/strata/internal/cluster/clusterpb"
 	"github.com/kochabx/strata/internal/content"
+	"github.com/kochabx/strata/internal/pipeline"
 	"github.com/kochabx/strata/internal/strata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -124,6 +125,8 @@ func dialOptions(cfg ClientConfig) ([]grpc.DialOption, error) {
 			Timeout:             cfg.DialTimeout + 4*time.Second,
 			PermitWithoutStream: true,
 		}),
+		grpc.WithInitialWindowSize(4 << 20),
+		grpc.WithInitialConnWindowSize(16 << 20),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessageBytes)),
 	}
 	return dial, nil
@@ -141,8 +144,8 @@ func (b bearer) GetRequestMetadata(context.Context, ...string) (map[string]strin
 
 func (b bearer) RequireTransportSecurity() bool { return b.requireTLS }
 
-// Scan asks one agent to scan one of its local files.
-func (c *Client) Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error) {
+// Scan asks one agent to scan one of its live files.
+func (c *Client) Scan(ctx context.Context, machineID string, req strata.NodeScanRequest) (strata.ScanResult, error) {
 	var result strata.ScanResult
 	node, err := c.node(ctx, machineID)
 	if err != nil {
@@ -159,8 +162,132 @@ func (c *Client) Scan(ctx context.Context, machineID string, req strata.LocalSca
 	return result, err
 }
 
-// Read asks one agent for lines of one of its local files.
-func (c *Client) Read(ctx context.Context, machineID string, req strata.LocalReadRequest) (strata.ReadResult, error) {
+// Search runs a node-level newest-first (modify_time DESC) batch search across
+// matching agents (1 RPC per node) and merges their results.
+func (c *Client) Search(ctx context.Context, machineID string, req strata.NodeSearchRequest) (strata.NodeSearchResult, error) {
+	nodes, err := c.Targets(ctx, machineID, req.Source)
+	if err != nil {
+		return strata.NodeSearchResult{}, err
+	}
+	slices.SortFunc(nodes, func(a, b strata.NodeLease) int { return cmp.Compare(a.MachineID, b.MachineID) })
+	if req.ResumeMachine != "" {
+		first, found := slices.BinarySearchFunc(nodes, req.ResumeMachine, func(node strata.NodeLease, machine string) int {
+			return cmp.Compare(node.MachineID, machine)
+		})
+		if !found {
+			return strata.NodeSearchResult{}, fmt.Errorf("%w: search agent %q is unavailable", strata.ErrNotFound, req.ResumeMachine)
+		}
+		nodes = nodes[first:]
+	}
+	if len(nodes) == 0 {
+		return strata.NodeSearchResult{}, nil
+	}
+	var followingMachine string
+	if req.Cursor != "" && req.ResumeMachine != "" && len(nodes) > 1 {
+		followingMachine = nodes[1].MachineID
+		nodes = nodes[:1]
+	}
+	timeout := cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, 30*time.Second) + 2*time.Second
+
+	type answer struct {
+		res strata.NodeSearchResult
+		err error
+	}
+	baseSearchPB := nodeSearchRequestToPB(req)
+	var freshSearchPB *pb.SearchRequest
+	if req.Cursor != "" && req.ResumeMachine != "" {
+		cleared := req
+		cleared.Cursor = ""
+		freshSearchPB = nodeSearchRequestToPB(cleared)
+	}
+	out := strata.NodeSearchResult{}
+	remaining := cmp.Or(req.MaxMatches, 1000)
+	var resumeErr error
+	pipeline.RunOrdered(ctx, len(nodes), c.cfg.Concurrency,
+		func(runCtx context.Context, i int) answer {
+			node := nodes[i]
+			pbReq := baseSearchPB
+			if freshSearchPB != nil && node.MachineID != req.ResumeMachine {
+				pbReq = freshSearchPB
+			}
+			var nodeRes strata.NodeSearchResult
+			var trailer metadata.MD
+			callErr := c.callWithTimeout(runCtx, node, timeout, false, func(ctx context.Context, agent pb.AgentServiceClient) error {
+				resp, err := agent.Search(ctx, pbReq, grpc.Trailer(&trailer))
+				if err == nil {
+					nodeRes = nodeSearchResponseFromPB(resp, node.MachineID)
+				}
+				return err
+			})
+			if callErr != nil {
+				return answer{err: callErr}
+			}
+			for _, warning := range trailer.Get(aggregateWarningTrailer) {
+				nodeRes.Warnings = append(nodeRes.Warnings, strata.NodeWarning{MachineID: node.MachineID, Error: warning})
+			}
+			return answer{res: nodeRes}
+		},
+		func(i int, a answer) bool {
+			if a.err != nil {
+				machine := nodes[i].MachineID
+				if errors.Is(a.err, context.DeadlineExceeded) {
+					out.NextMachine, out.TimedOut = machine, true
+					if machine == req.ResumeMachine {
+						out.Next = req.Cursor
+					}
+					return false
+				}
+				if machine == req.ResumeMachine {
+					resumeErr = fmt.Errorf("resume search on %q: %w", machine, a.err)
+					return false
+				}
+				out.Warnings = append(out.Warnings, strata.NodeWarning{MachineID: machine, Error: a.err.Error()})
+				return true
+			}
+			out.ScannedFiles += a.res.ScannedFiles
+			out.ScannedBytes += a.res.ScannedBytes
+			out.Warnings = append(out.Warnings, a.res.Warnings...)
+			for _, f := range a.res.Files {
+				if f.Error != "" {
+					out.Files = append(out.Files, f)
+					continue
+				}
+				if remaining <= 0 {
+					break
+				}
+				if len(f.Hits) > remaining {
+					f.Hits = f.Hits[:remaining]
+					f.More = true
+				}
+				remaining -= len(f.Hits)
+				out.MatchedFiles++
+				out.Files = append(out.Files, f)
+			}
+			if a.res.Next != "" {
+				out.Next, out.NextMachine = a.res.Next, nodes[i].MachineID
+				return false
+			}
+			if remaining <= 0 && i+1 < len(nodes) {
+				out.NextMachine = nodes[i+1].MachineID
+				return false
+			}
+			return true
+		},
+	)
+	if err := ctx.Err(); err != nil {
+		return strata.NodeSearchResult{}, err
+	}
+	if resumeErr != nil {
+		return strata.NodeSearchResult{}, resumeErr
+	}
+	if out.NextMachine == "" {
+		out.NextMachine = followingMachine
+	}
+	return out, nil
+}
+
+// Read asks one agent for lines of one of its live files.
+func (c *Client) Read(ctx context.Context, machineID string, req strata.NodeReadRequest) (strata.ReadResult, error) {
 	var result strata.ReadResult
 	node, err := c.node(ctx, machineID)
 	if err != nil {
@@ -211,80 +338,75 @@ func (c *Client) Aggregate(ctx context.Context, machineID string, req strata.Nod
 		res strata.NodeAggregateResult
 		err error
 	}
-	answers := make([]answer, len(nodes))
-	var wg sync.WaitGroup
-	var next atomic.Int64
-	for range min(c.cfg.Concurrency, len(nodes)) {
-		wg.Go(func() {
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				i := int(next.Add(1) - 1)
-				if i >= len(nodes) {
-					return
-				}
-				node := nodes[i]
-				nodeReq := req
-				if node.MachineID != req.ResumeMachine && req.ResumeMachine != "" {
-					nodeReq.After = ""
-				}
-				pbReq := aggregateRequestToPB(nodeReq)
-				var nodeRes strata.NodeAggregateResult
-				var trailer metadata.MD
-				callErr := c.callWithTimeout(ctx, node, timeout, false, func(ctx context.Context, agent pb.AgentServiceClient) error {
-					resp, err := agent.Aggregate(ctx, pbReq, grpc.Trailer(&trailer))
-					if err == nil {
-						nodeRes = aggregateResponseFromPB(resp, node.MachineID)
-					}
-					return err
-				})
-				if callErr != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					answers[i].err = callErr
-					continue
-				}
-				for _, warning := range trailer.Get(aggregateWarningTrailer) {
-					nodeRes.Warnings = append(nodeRes.Warnings, strata.NodeWarning{MachineID: node.MachineID, Error: warning})
-				}
-				answers[i].res = nodeRes
-			}
-		})
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return strata.NodeAggregateResult{}, err
+	baseAggPB := aggregateRequestToPB(req)
+	var freshAggPB *pb.AggregateRequest
+	if req.After != "" && req.ResumeMachine != "" {
+		cleared := req
+		cleared.After = ""
+		freshAggPB = aggregateRequestToPB(cleared)
 	}
 	agg := content.NewAggregator(aggKeys, req.Spec.MaxGroups, req.Spec.IncludeSample)
 	out := strata.NodeAggregateResult{}
-	for i, a := range answers {
-		if a.err != nil {
-			machine := nodes[i].MachineID
-			if errors.Is(a.err, context.DeadlineExceeded) {
-				out.NextMachine, out.TimedOut = machine, true
-				if machine == req.ResumeMachine {
-					out.Next = req.After
+	var resumeErr error
+	pipeline.RunOrdered(ctx, len(nodes), c.cfg.Concurrency,
+		func(runCtx context.Context, i int) answer {
+			node := nodes[i]
+			pbReq := baseAggPB
+			if freshAggPB != nil && node.MachineID != req.ResumeMachine {
+				pbReq = freshAggPB
+			}
+			var nodeRes strata.NodeAggregateResult
+			var trailer metadata.MD
+			callErr := c.callWithTimeout(runCtx, node, timeout, false, func(ctx context.Context, agent pb.AgentServiceClient) error {
+				resp, err := agent.Aggregate(ctx, pbReq, grpc.Trailer(&trailer))
+				if err == nil {
+					nodeRes = aggregateResponseFromPB(resp, node.MachineID)
 				}
-				break
+				return err
+			})
+			if callErr != nil {
+				return answer{err: callErr}
 			}
-			if machine == req.ResumeMachine {
-				return strata.NodeAggregateResult{}, fmt.Errorf("resume aggregation on %q: %w", machine, a.err)
+			for _, warning := range trailer.Get(aggregateWarningTrailer) {
+				nodeRes.Warnings = append(nodeRes.Warnings, strata.NodeWarning{MachineID: node.MachineID, Error: warning})
 			}
-			out.Warnings = append(out.Warnings, strata.NodeWarning{MachineID: machine, Error: a.err.Error()})
-			continue
-		}
-		out.ScannedFiles += a.res.ScannedFiles
-		out.MatchedFiles += a.res.MatchedFiles
-		out.ScannedBytes += a.res.ScannedBytes
-		out.Fingerprints = append(out.Fingerprints, a.res.Fingerprints...)
-		out.Warnings = append(out.Warnings, a.res.Warnings...)
-		agg.Merge(a.res.Aggregate)
-		if a.res.Next != "" {
-			out.Next, out.NextMachine = a.res.Next, nodes[i].MachineID
-			break
-		}
+			return answer{res: nodeRes}
+		},
+		func(i int, a answer) bool {
+			if a.err != nil {
+				machine := nodes[i].MachineID
+				if errors.Is(a.err, context.DeadlineExceeded) {
+					out.NextMachine, out.TimedOut = machine, true
+					if machine == req.ResumeMachine {
+						out.Next = req.After
+					}
+					return false
+				}
+				if machine == req.ResumeMachine {
+					resumeErr = fmt.Errorf("resume aggregation on %q: %w", machine, a.err)
+					return false
+				}
+				out.Warnings = append(out.Warnings, strata.NodeWarning{MachineID: machine, Error: a.err.Error()})
+				return true
+			}
+			out.ScannedFiles += a.res.ScannedFiles
+			out.MatchedFiles += a.res.MatchedFiles
+			out.ScannedBytes += a.res.ScannedBytes
+			out.Fingerprints = append(out.Fingerprints, a.res.Fingerprints...)
+			out.Warnings = append(out.Warnings, a.res.Warnings...)
+			agg.Merge(a.res.Aggregate)
+			if a.res.Next != "" {
+				out.Next, out.NextMachine = a.res.Next, nodes[i].MachineID
+				return false
+			}
+			return true
+		},
+	)
+	if err := ctx.Err(); err != nil {
+		return strata.NodeAggregateResult{}, err
+	}
+	if resumeErr != nil {
+		return strata.NodeAggregateResult{}, resumeErr
 	}
 	if out.NextMachine == "" {
 		out.NextMachine = followingMachine

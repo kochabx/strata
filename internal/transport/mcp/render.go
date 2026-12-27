@@ -32,17 +32,14 @@ type SearchMatch struct {
 	After  []SearchLine   `json:"after,omitzero"`
 }
 
-// SearchedFile groups matching lines (or summary counts) under their source file.
+// SearchedFile groups matching lines under their source file.
 type SearchedFile struct {
-	Source     string          `json:"source"`
-	MachineID  string          `json:"machine_id"`
-	Name       string          `json:"name"`
-	Location   strata.Location `json:"location"`
-	ArchiveID  int64           `json:"archive_id,omitzero"`
-	MatchCount int             `json:"match_count,omitzero"`
-	FirstLine  int64           `json:"first_line,omitzero"`
-	LastLine   int64           `json:"last_line,omitzero"`
-	Matches    []SearchMatch   `json:"matches,omitzero"`
+	Source    string          `json:"source"`
+	MachineID string          `json:"machine_id"`
+	Name      string          `json:"name"`
+	Location  strata.Location `json:"location"`
+	ArchiveID int64           `json:"archive_id,omitzero"`
+	Matches   []SearchMatch   `json:"matches,omitzero"`
 }
 
 // SearchIssue reports a gap in coverage: an unreachable node, an incomplete
@@ -252,9 +249,4 @@ func fileListIssues(warnings []strata.NodeWarning) []SearchIssue {
 		})
 	}
 	return issues
-}
-
-type fileSummaryRef struct {
-	resume   string
-	lastLine int64
 }

@@ -125,7 +125,7 @@ func TestArchiveDedupUsesPersistedObjectAfterCompressionChange(t *testing.T) {
 	}
 	store := &protocolStore{objects: map[string][]byte{"old.log.zst": {1}}}
 	service, path := protocolService(t, repo, store, false)
-	if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}); err != nil {
+	if _, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}); err != nil {
 		t.Fatal(err)
 	}
 	if store.uploads != 0 || len(store.checks) != 1 || store.checks[0] != "old.log.zst" {
@@ -145,7 +145,7 @@ func TestArchiveRepairsMissingObjectBeforeReclaim(t *testing.T) {
 	}
 	store := &protocolStore{objects: map[string][]byte{}}
 	service, path := protocolService(t, repo, store, false)
-	if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}); err != nil {
+	if _, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}); err != nil {
 		t.Fatal(err)
 	}
 	if store.uploads != 1 || repo.entry.State != strata.ArchiveCommitted || repo.entry.Object.Key == "expired.log.zst" || repo.entry.Object.Compressed {
@@ -161,7 +161,7 @@ func TestArchiveResumesUploadedObjectAfterCommitFailure(t *testing.T) {
 	repo := &protocolRepository{commitErr: cause}
 	store := &protocolStore{objects: map[string][]byte{}}
 	service, path := protocolService(t, repo, store, true)
-	command := &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}
+	command := &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}
 	if _, err := service.Run(context.Background(), command); !errors.Is(err, cause) {
 		t.Fatalf("commit failure=%v", err)
 	}
@@ -192,7 +192,7 @@ func TestArchiveDoesNotCleanSourceWhenReservationFails(t *testing.T) {
 	repo := &protocolRepository{reserveErr: strata.ErrArchiveBusy}
 	store := &protocolStore{objects: map[string][]byte{}}
 	service, path := protocolService(t, repo, store, false)
-	if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}); !errors.Is(err, strata.ErrArchiveBusy) {
+	if _, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}); !errors.Is(err, strata.ErrArchiveBusy) {
 		t.Fatalf("reservation failure=%v", err)
 	}
 	if store.uploads != 0 {

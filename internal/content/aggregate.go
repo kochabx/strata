@@ -3,6 +3,7 @@ package content
 import (
 	"cmp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kochabx/strata/internal/strata"
@@ -41,7 +42,26 @@ func NewAggregator(keys []string, maxGroups int, includeSample bool) *Aggregator
 }
 
 func encodeGroupKey(values []string) string {
-	return strings.Join(values, "\x00")
+	if len(values) == 1 {
+		return values[0]
+	}
+	var b strings.Builder
+	size := 0
+	for _, v := range values {
+		size += len(v) + 4
+	}
+	b.Grow(size)
+	for _, v := range values {
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
+	}
+	return b.String()
+}
+
+// TotalMatched returns the running count of matched lines without copying or sorting buckets.
+func (a *Aggregator) TotalMatched() int64 {
+	return a.totalMatched
 }
 
 // Add records one matching line under values.

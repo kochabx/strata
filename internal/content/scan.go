@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -39,22 +42,21 @@ type Position = strata.ScanPosition
 
 // ScanOptions bound one scan slice.
 type ScanOptions struct {
-	SummaryOnly     bool
-	SkipThroughLine int64
-	Query           *Query
-	Source          string
-	Redactor        *Redactor
-	Before          int // context lines before a match (0–5)
-	After           int // context lines after a match (0–5)
-	MaxMatches      int // stop and report More after this many matches (content mode)
-	MaxBytes        int64
-	Deadline        time.Time
+	Query      *Query
+	Source     string
+	Redactor   *Redactor
+	Before     int // context lines before a match (0–5)
+	After      int // context lines after a match (0–5)
+	MaxMatches int // stop and report More after this many matches
+	MaxBytes   int64
+	Deadline   time.Time
 
 	Fields        []string
 	Aggregate     *Extractor
 	AggregateMeta ExtractMeta
 	MaxGroups     int
 	IncludeSample bool
+	SkippedFrames *atomic.Int64
 
 	aggregateInto *Aggregator
 }
@@ -70,11 +72,13 @@ const MaxExcerptBytes = 1024
 
 // ScanFrom seeds context preceding the cursor before scanning new matches.
 func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions) (ScanResult, error) {
-	if opts.SummaryOnly {
-		opts.Before, opts.After = 0, 0
-	}
 	if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
 		return ScanResult{}, context.DeadlineExceeded
+	}
+	if r.kind == KindSeekable && opts.Before == 0 && opts.After == 0 &&
+		opts.Aggregate == nil && opts.Query != nil && len(opts.Query.literal) >= bloomGram &&
+		len(r.frameBlooms) == len(r.frames) && len(r.frames) > 1 {
+		return r.scanFramesWithBloom(ctx, start, opts)
 	}
 	var preceding []Line
 	if start.Line > 1 && opts.Before > 0 {
@@ -97,14 +101,169 @@ func (r *Reader) ScanFrom(ctx context.Context, start Position, opts ScanOptions)
 	return scan(ctx, src, start, opts, preceding)
 }
 
+// scanFramesWithBloom checks each seekable frame's 4-gram Bloom filter from start
+// onward, prefetches candidate frames concurrently (bounded), and decodes only
+// candidate frames (zero Range GET / zstd decode for skipped frames).
+func (r *Reader) scanFramesWithBloom(ctx context.Context, start Position, opts ScanOptions) (ScanResult, error) {
+	lit := opts.Query.literal
+	out := ScanResult{Hits: []Hit{}}
+	maxMatches := opts.MaxMatches
+	if maxMatches <= 0 {
+		maxMatches = 10
+	}
+	firstIdx := 0
+	if start.Offset > 0 {
+		firstIdx = sort.Search(len(r.frames), func(i int) bool {
+			return r.frames[i].Start+r.frames[i].DecompressedSize > start.Offset
+		})
+		if firstIdx == len(r.frames) {
+			return out, nil
+		}
+	}
+	// Collect candidate frame indices starting from firstIdx.
+	candidates := make([]int, 0, min(len(r.frames)-firstIdx, 32))
+	for i := firstIdx; i < len(r.frames); i++ {
+		if i > firstIdx || start.Offset <= r.frames[i].Start {
+			if !r.frameBlooms[i].MayContainLiteral(lit) {
+				if opts.SkippedFrames != nil {
+					opts.SkippedFrames.Add(1)
+				}
+				continue
+			}
+		}
+		candidates = append(candidates, i)
+	}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+
+	// Prefetch and decode candidate frames with bounded lookahead.
+	const maxPrefetch = 4
+	type decodedCandidate struct {
+		idx  int
+		data []byte
+		buf  *[]byte
+		err  error
+	}
+	prefetchCtx, cancelPrefetch := context.WithCancel(ctx)
+	defer cancelPrefetch()
+
+	ch := make(chan chan decodedCandidate, maxPrefetch)
+	go func() {
+		defer close(ch)
+		for _, ci := range candidates {
+			if prefetchCtx.Err() != nil {
+				return
+			}
+			slot := make(chan decodedCandidate, 1)
+			select {
+			case ch <- slot:
+			case <-prefetchCtx.Done():
+				return
+			}
+			go func(idx int, res chan decodedCandidate) {
+				data, buf, err := decodeFrame(prefetchCtx, r.ra, r.frames[idx])
+				res <- decodedCandidate{idx: idx, data: data, buf: buf, err: err}
+			}(ci, slot)
+		}
+	}()
+	drain := func() {
+		cancelPrefetch()
+		go func() {
+			for slot := range ch {
+				if d := <-slot; d.buf != nil {
+					decodedFrames.Put(d.buf)
+				}
+			}
+		}()
+	}
+
+	var sr bytes.Reader
+	var br *bufio.Reader
+	if bp, ok := scanReaders.Get().(*bufio.Reader); ok {
+		br = bp
+	} else {
+		br = bufio.NewReaderSize(&sr, scanBufferSize)
+	}
+	defer func() {
+		br.Reset(nil)
+		scanReaders.Put(br)
+	}()
+
+	for slot := range ch {
+		d := <-slot
+		i := d.idx
+		frame := r.frames[i]
+		if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
+			if d.buf != nil {
+				decodedFrames.Put(d.buf)
+			}
+			drain()
+			pos := Position{Offset: frame.Start, Line: frame.LinesBefore + 1}
+			if i == firstIdx && start.Offset > frame.Start {
+				pos = start
+			}
+			out.Next = &pos
+			return out, nil
+		}
+		if d.err != nil {
+			drain()
+			return ScanResult{}, d.err
+		}
+		frameStart := Position{Offset: frame.Start, Line: frame.LinesBefore + 1}
+		data := d.data
+		if i == firstIdx && start.Offset > frame.Start {
+			drop := min(int64(len(data)), start.Offset-frame.Start)
+			data = data[drop:]
+			frameStart = start
+		}
+		frameOpts := opts
+		frameOpts.MaxMatches = maxMatches - len(out.Hits)
+		frameOpts.MaxBytes = 0 // scan full candidate frame
+		sr.Reset(data)
+		br.Reset(strata.ContextReader(ctx, &sr))
+		res, err := scanBuffered(ctx, br, frameStart, frameOpts, newContextRing(0))
+		if d.buf != nil {
+			decodedFrames.Put(d.buf)
+		}
+		if err != nil {
+			drain()
+			return ScanResult{}, err
+		}
+		out.Scanned += res.Scanned
+		out.Hits = append(out.Hits, res.Hits...)
+		if res.More || len(out.Hits) >= maxMatches {
+			drain()
+			out.More = res.More
+			if res.Next != nil {
+				out.Next = res.Next
+			} else if i+1 < len(r.frames) {
+				next := r.frames[i+1]
+				out.Next = &Position{Offset: next.Start, Line: next.LinesBefore + 1}
+			}
+			return out, nil
+		}
+	}
+	return out, nil
+}
+
 // Scan reads lines from src, which starts at position start, and returns hits.
 // Callers close src after Scan returns; that stops any download.
 func Scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions) (ScanResult, error) {
 	return scan(ctx, src, start, opts, nil)
 }
 
+const scanBufferSize = 256 << 10
+
+var scanReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, scanBufferSize) }}
+
 func scan(ctx context.Context, src io.Reader, start Position, opts ScanOptions, preceding []Line) (ScanResult, error) {
-	br := bufio.NewReaderSize(strata.ContextReader(ctx, src), 64<<10)
+	br := scanReaders.Get().(*bufio.Reader)
+	br.Reset(strata.ContextReader(ctx, src))
+	defer func() {
+		br.Reset(nil)
+		scanReaders.Put(br)
+	}()
 	ring := newContextRing(min(max(opts.Before, 0), 5))
 	for _, line := range preceding {
 		ring.push(line.Number, []byte(line.Text), line.Truncated)
@@ -134,6 +293,10 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 	}
 	q, source := opts.Query, opts.Source
 	redactor := opts.Redactor.ForSource(source)
+	admitRedactor := redactor
+	if q != nil && q.hint.lits != nil && !redactor.anyCanCreate(source, q.hint) {
+		admitRedactor = nil
+	}
 	var outView foldView
 	shown := func(raw []byte) string {
 		if redactor == nil {
@@ -149,8 +312,6 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		if agg == nil {
 			agg = NewAggregator(opts.Aggregate.Keys(), opts.MaxGroups, opts.IncludeSample)
 		}
-	case opts.SummaryOnly:
-		result.Summary = &strata.ScanSummary{}
 	default:
 		result.Hits = []Hit{}
 	}
@@ -160,6 +321,10 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 			result.Aggregate = new(agg.Snapshot(0))
 		}
 		return result, nil
+	}
+	var projTree *fieldNode
+	if len(opts.Fields) > 0 {
+		projTree = buildFieldTree(opts.Fields)
 	}
 	count := 0
 	var view foldView
@@ -172,6 +337,54 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		}
 		if resume != nil && !needAfter {
 			return finish(resume)
+		}
+		if resume == nil && !needAfter && opts.Before == 0 && opts.After == 0 && q != nil && (q.literal != nil || (admitRedactor == nil && q.hint.lits != nil && !q.hint.fold)) {
+			if br.Buffered() == 0 {
+				_, _ = br.Peek(1)
+			}
+			if buffered := br.Buffered(); buffered > 0 {
+				buf, _ := br.Peek(buffered)
+				limit := len(buf)
+				if opts.MaxBytes > 0 {
+					if rem := opts.MaxBytes - result.Scanned; rem <= 0 {
+						limit = 0
+					} else if int64(limit) > rem {
+						limit = int(rem)
+					}
+				}
+				if limit > 0 {
+					if lastNL := bytes.LastIndexByte(buf[:limit], '\n'); lastNL >= 0 {
+						chunk := buf[:lastNL+1]
+						minIdx := -1
+						if q.literal != nil {
+							minIdx = bytes.Index(chunk, q.literal)
+						} else {
+							for _, lit := range q.hint.lits {
+								if idx := bytes.Index(chunk, lit); idx >= 0 && (minIdx < 0 || idx < minIdx) {
+									minIdx = idx
+								}
+							}
+						}
+						skip := 0
+						if minIdx < 0 {
+							skip = len(chunk)
+						} else if prevNL := bytes.LastIndexByte(chunk[:minIdx], '\n'); prevNL >= 0 {
+							skip = prevNL + 1
+						}
+						if skip > 0 {
+							lines := int64(bytes.Count(chunk[:skip], []byte{'\n'}))
+							_, _ = br.Discard(skip)
+							pos.Offset += int64(skip)
+							pos.Line += lines
+							result.Scanned += int64(skip)
+							if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
+								resume = new(pos)
+							}
+							continue
+						}
+					}
+				}
+			}
 		}
 		raw, consumed, truncated, err := readRawLine(br)
 		if consumed == 0 && errors.Is(err, io.EOF) {
@@ -188,16 +401,11 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 		pos.Line++
 		result.Scanned += consumed
 
-		if resume == nil && number > opts.SkipThroughLine {
-			if q == nil || q.admits(raw, redactor, source, &view) {
+		if resume == nil {
+			if q == nil || q.admits(raw, admitRedactor, source, &view) {
 				rawText := decode(raw)
-				var match, out string
 				literalQuery := q != nil && q.literal != nil
-				if opts.SummaryOnly && literalQuery {
-					match = redactor.apply(source, rawText, false, &outView)
-				} else {
-					match, out = redactor.views(source, rawText, literalQuery, &outView)
-				}
+				match, out := redactor.views(source, rawText, literalQuery, &outView)
 				matched := 0
 				if q != nil {
 					matched = q.match(match)
@@ -214,13 +422,6 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 							}
 							agg.Add(values, sample)
 						}
-					case result.Summary != nil:
-						count++
-						result.Summary.Count = count
-						if count == 1 {
-							result.Summary.FirstLine = number
-						}
-						result.Summary.LastLine = number
 					case count == opts.MaxMatches:
 						result.More = true
 						resume = new(lineStart)
@@ -231,8 +432,8 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 							Truncated: truncated || len(out) > MaxExcerptBytes,
 							Before:    ring.lines(shown),
 						}
-						if len(opts.Fields) > 0 {
-							if projected, ok := projectJSONWithRedactor(out, rawText, opts.Fields, redactor, source); ok {
+						if projTree != nil {
+							if projected, ok := projectJSONWithRedactor(out, rawText, projTree, len(opts.Fields), redactor, source); ok {
 								if len(projected) > 0 {
 									hit.Fields = projected
 								} else {
@@ -272,7 +473,12 @@ func scanBuffered(ctx context.Context, br *bufio.Reader, start Position, opts Sc
 }
 
 // decode turns a raw line into text; invalid UTF-8 becomes "?".
-func decode(raw []byte) string { return strings.ToValidUTF8(string(raw), "?") }
+func decode(raw []byte) string {
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	return strings.ToValidUTF8(string(raw), "?")
+}
 
 // contextRing keeps the raw bytes of the last lines for before-context; they
 // are decoded and redacted only when a hit needs them.

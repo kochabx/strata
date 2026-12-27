@@ -15,14 +15,15 @@ import (
 func TestFileSourcePreviewArchiveAndRestore(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
-		mode             strata.ArchiveMode
+		trigger          strata.ArchiveTrigger
+		policy           strata.ArchivePolicy
 		explicit, remove bool
 	}{
-		{name: "source", mode: strata.ArchiveModeOnDemand},
-		{name: "explicit file", mode: strata.ArchiveModeOnDemand, explicit: true},
-		{name: "scheduled", mode: strata.ArchiveModeScheduled},
-		{name: "disk pressure", mode: strata.ArchiveModeDiskPressure},
-		{name: "delete after commit", mode: strata.ArchiveModeOnDemand, remove: true},
+		{name: "source", trigger: strata.TriggerManual, policy: strata.ManualPolicy()},
+		{name: "explicit file", trigger: strata.TriggerManual, policy: strata.ManualPolicy(), explicit: true},
+		{name: "scheduled", trigger: strata.TriggerScheduled, policy: strata.ScheduledPolicy()},
+		{name: "disk pressure", trigger: strata.TriggerDiskPressure, policy: strata.DiskPressurePolicy()},
+		{name: "delete after commit", trigger: strata.TriggerManual, policy: strata.ManualPolicy(), remove: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -40,7 +41,7 @@ func TestFileSourcePreviewArchiveAndRestore(t *testing.T) {
 				cfg,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
-				&Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"},
+				&Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"},
 				func(entry strata.PreviewEntry) error {
 					preview = append(preview, entry)
 					return nil
@@ -56,8 +57,8 @@ func TestFileSourcePreviewArchiveAndRestore(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer service.Close()
-			command := &Command{Mode: tc.mode, SourceName: "logs"}
-			if tc.mode == strata.ArchiveModeDiskPressure {
+			command := &Command{Trigger: tc.trigger, Policy: tc.policy, SourceName: "logs"}
+			if tc.policy.StopAtWatermark {
 				command.DiskLowWatermark = 70
 				service.diskUsage = func(string) (*strata.DiskUsage, error) {
 					return &strata.DiskUsage{UsedPercent: 85, Available: 100}, nil

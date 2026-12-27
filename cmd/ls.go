@@ -43,9 +43,7 @@ func listFiles(cmd *cobra.Command, filter strata.Query, scope string) error {
 		if err != nil {
 			return err
 		}
-		for _, w := range result.Warnings {
-			_ = output.Warn(cmd.ErrOrStderr(), "节点 %s 未响应：%s", w.MachineID, w.Error)
-		}
+		warnNodes(cmd, result.Warnings)
 		if asJSON {
 			return newResultEncoder(cmd).Encode(result)
 		}

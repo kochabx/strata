@@ -28,7 +28,7 @@ type endpointProvider interface {
 }
 
 type cooldownBreaker struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	count    atomic.Int32
 	cooldown time.Duration
 	now      func() time.Time
@@ -50,18 +50,24 @@ func (b *cooldownBreaker) coolingDown(key string) bool {
 	if b.count.Load() == 0 {
 		return false
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
 	failed, ok := b.failing[key]
 	if !ok {
+		b.mu.RUnlock()
 		return false
 	}
-	if b.now().Sub(failed) >= b.cooldown {
+	expired := b.now().Sub(failed) >= b.cooldown
+	b.mu.RUnlock()
+	if !expired {
+		return true
+	}
+	b.mu.Lock()
+	if cur, ok := b.failing[key]; ok && b.now().Sub(cur) >= b.cooldown {
 		delete(b.failing, key)
 		b.count.Store(int32(len(b.failing)))
-		return false
 	}
-	return true
+	b.mu.Unlock()
+	return false
 }
 
 // recordFailure opens the breaker when the node itself is unreachable.

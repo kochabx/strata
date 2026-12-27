@@ -9,6 +9,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/kochabx/strata/internal/strata"
@@ -64,29 +65,47 @@ const (
 
 // Reader gives line-oriented random access to plain and indexed seekable objects.
 type Reader struct {
-	ra     io.ReaderAt
-	size   int64
-	kind   Kind
-	frames []Frame
+	ra          io.ReaderAt
+	size        int64
+	kind        Kind
+	frames      []Frame
+	frameBlooms []Bloom
 }
 
-// OpenReaderAt opens a plain object or a Strata archive with a seek table
-// and line index.
+// OpenReaderAt opens a plain object or a Strata archive with a seek table,
+// line index, and per-frame Bloom filters.
 func OpenReaderAt(ra io.ReaderAt, size int64, compressed bool) (*Reader, error) {
+	return openReaderAt(ra, size, compressed, true)
+}
+
+// OpenReaderAtNoBloom opens a plain object or a Strata archive skipping the
+// per-frame Bloom index (for line/tail/total-line reads that never prune frames).
+func OpenReaderAtNoBloom(ra io.ReaderAt, size int64, compressed bool) (*Reader, error) {
+	return openReaderAt(ra, size, compressed, false)
+}
+
+func openReaderAt(ra io.ReaderAt, size int64, compressed, loadBlooms bool) (*Reader, error) {
 	r := &Reader{ra: ra, size: size, kind: KindPlain}
 	if !compressed {
 		return r, nil
 	}
-	frames, err := readSeekTable(ra, size)
+	frames, blooms, err := readSeekTableWithOptions(ra, size, loadBlooms)
 	if err != nil {
 		return nil, err
 	}
-	r.kind, r.frames = KindSeekable, frames
+	r.kind, r.frames, r.frameBlooms = KindSeekable, frames, blooms
 	return r, nil
 }
 
-func (r *Reader) Kind() Kind      { return r.kind }
-func (r *Reader) Frames() []Frame { return r.frames }
+// NewSeekableReader constructs a Reader reusing a previously parsed seek table
+// and optional per-frame Bloom filters.
+func NewSeekableReader(ra io.ReaderAt, size int64, frames []Frame, blooms []Bloom) *Reader {
+	return &Reader{ra: ra, size: size, kind: KindSeekable, frames: frames, frameBlooms: blooms}
+}
+
+func (r *Reader) Kind() Kind           { return r.kind }
+func (r *Reader) Frames() []Frame      { return r.frames }
+func (r *Reader) FrameBlooms() []Bloom { return r.frameBlooms }
 
 // Size is the decompressed size.
 func (r *Reader) Size() int64 {
@@ -95,6 +114,25 @@ func (r *Reader) Size() int64 {
 	}
 	last := r.frames[len(r.frames)-1]
 	return last.Start + last.DecompressedSize
+}
+
+// ScanStream scans a full plain or seekable-zstd object sequentially from offset 0.
+// Standard zstd decoding automatically skips trailing skippable index frames.
+func ScanStream(ctx context.Context, src io.ReadCloser, compressed bool, opts ScanOptions) (ScanResult, error) {
+	if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
+		_ = src.Close()
+		return ScanResult{}, context.DeadlineExceeded
+	}
+	rc := src
+	if compressed {
+		var err error
+		rc, err = newDecodeCloser(src)
+		if err != nil {
+			return ScanResult{}, err
+		}
+	}
+	defer rc.Close()
+	return scan(ctx, rc, Position{}, opts, nil)
 }
 
 // OpenAt returns the decompressed stream starting at byte offset.

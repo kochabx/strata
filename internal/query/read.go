@@ -12,7 +12,7 @@ import (
 )
 
 // ReadRequest selects one file by archive ID, or by machine, source and name.
-// Without a location, the live local file is preferred and the latest archive
+// Without a location, the live file is preferred and the latest archive
 // is the fallback.
 type ReadRequest struct {
 	ArchiveID int64
@@ -27,12 +27,34 @@ type ReadRequest struct {
 }
 
 func (r *Router) openArchived(ctx context.Context, f strata.FileInfo) (*content.Reader, error) {
+	return r.openArchivedWithOptions(ctx, f, true)
+}
+
+func (r *Router) openArchivedWithOptions(ctx context.Context, f strata.FileInfo, loadBlooms bool) (*content.Reader, error) {
 	if r.deps.Objects == nil {
 		return nil, errors.New("object storage is not configured")
 	}
 	ra := r.deps.Objects.ReaderAt(ctx, f.ObjectKey, f.ObjectSize)
 	ra = r.cache.ReaderAtContext(ctx, f.ObjectKey, ra, f.ObjectSize)
-	return content.OpenReaderAt(ra, f.ObjectSize, f.Compressed)
+	if f.Compressed {
+		if frames, blooms, ok := r.cache.GetIndex(f.ObjectKey); ok && (!loadBlooms || len(blooms) == len(frames)) {
+			return content.NewSeekableReader(ra, f.ObjectSize, frames, blooms), nil
+		}
+	}
+	var reader *content.Reader
+	var err error
+	if loadBlooms {
+		reader, err = content.OpenReaderAt(ra, f.ObjectSize, f.Compressed)
+	} else {
+		reader, err = content.OpenReaderAtNoBloom(ra, f.ObjectSize, f.Compressed)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if f.Compressed && reader.Kind() == content.KindSeekable {
+		r.cache.PutIndex(f.ObjectKey, reader.Frames(), reader.FrameBlooms())
+	}
+	return reader, nil
 }
 
 // Read returns a line range or the tail of one file.
@@ -77,12 +99,12 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 		return strata.ReadResult{}, err
 	}
 	if req.Location != strata.LocationArchived && r.deps.Nodes != nil {
-		result, err := r.readLocal(ctx, req)
+		result, err := r.readLive(ctx, req)
 		if err == nil || req.Location == strata.LocationLive || !errors.Is(err, strata.ErrNotFound) {
 			return result, err
 		}
 	} else if req.Location == strata.LocationLive {
-		return strata.ReadResult{}, errLocalUnavailable
+		return strata.ReadResult{}, errLiveUnavailable
 	}
 	latest := strata.Filter{MachineID: req.MachineID, SourceName: req.Source, Name: req.Name}
 	page, err := r.archives().Query(ctx, latest, strata.PageRequest{Limit: 1})
@@ -95,7 +117,7 @@ func (r *Router) Read(ctx context.Context, req ReadRequest) (strata.ReadResult, 
 	return r.readArchived(ctx, FileInfoOf(page.Files[0]), req)
 }
 
-func (r *Router) readLocal(ctx context.Context, req ReadRequest) (strata.ReadResult, error) {
+func (r *Router) readLive(ctx context.Context, req ReadRequest) (strata.ReadResult, error) {
 	ctx = r.withNodeSnapshot(ctx)
 	machine := req.MachineID
 	if machine == "" {
@@ -113,7 +135,7 @@ func (r *Router) readLocal(ctx context.Context, req ReadRequest) (strata.ReadRes
 			return strata.ReadResult{}, fmt.Errorf("%w: several agents serve source %q; supply machine_id", strata.ErrInvalidInput, req.Source)
 		}
 	}
-	result, err := r.deps.Nodes.Read(ctx, machine, strata.LocalReadRequest{
+	result, err := r.deps.Nodes.Read(ctx, machine, strata.NodeReadRequest{
 		Source: req.Source, Name: req.Name, From: req.From, Count: req.Count, Tail: req.Tail,
 		Redact: r.redactor(req.Raw).Rules(),
 	})
@@ -122,7 +144,7 @@ func (r *Router) readLocal(ctx context.Context, req ReadRequest) (strata.ReadRes
 }
 
 func (r *Router) readArchived(ctx context.Context, f strata.FileInfo, req ReadRequest) (strata.ReadResult, error) {
-	reader, err := r.openArchived(ctx, f)
+	reader, err := r.openArchivedWithOptions(ctx, f, false)
 	if err != nil {
 		return strata.ReadResult{}, err
 	}

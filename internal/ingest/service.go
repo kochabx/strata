@@ -30,15 +30,23 @@ type Service struct {
 	persisted   sync.Map // job IDs already written to the audit store
 	tasks       *pipeline.TaskGroup
 
-	serial              chan struct{}
+	slotMu              sync.Mutex
+	slotCond            *sync.Cond
+	activeAll           bool
+	activeSources       map[string]struct{}
 	diskPressureWaiting atomic.Int32
 	activeMu            sync.Mutex
-	activeMode   strata.ArchiveMode
-	activeCancel context.CancelFunc
-	finalCtx     context.Context
-	stopFinal    context.CancelFunc
-	shutdownOnce sync.Once
-	closeOnce    sync.Once
+	activeRuns          map[*context.CancelFunc]activeRun
+	finalCtx            context.Context
+	stopFinal           context.CancelFunc
+	shutdownOnce        sync.Once
+	closeOnce           sync.Once
+}
+
+type activeRun struct {
+	policy strata.ArchivePolicy
+	source string
+	cancel context.CancelFunc
 }
 
 // NewService creates an archive service
@@ -82,8 +90,10 @@ func NewService(
 		taskTracker: newJobTracker(),
 		tasks:       pipeline.NewTaskGroup(),
 
-		serial: make(chan struct{}, 1),
+		activeSources: make(map[string]struct{}),
+		activeRuns:    make(map[*context.CancelFunc]activeRun),
 	}
+	service.slotCond = sync.NewCond(&service.slotMu)
 	service.finalCtx, service.stopFinal = context.WithCancel(context.Background())
 	service.observations = NewObservations(cfg.Sources)
 	for _, option := range options {
@@ -106,27 +116,29 @@ func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error
 	defer finish()
 	ctx, cancel := s.tasks.Context(ctx)
 	defer cancel()
-	if req.Mode == strata.ArchiveModeDiskPressure {
+	urgent := req.Policy.Priority > 0
+	if urgent {
 		s.diskPressureWaiting.Add(1)
 		s.activeMu.Lock()
-		if s.activeCancel != nil && s.activeMode == strata.ArchiveModeScheduled {
-			s.activeCancel()
+		for _, run := range s.activeRuns {
+			if run.policy.Preemptible && req.Policy.Priority > run.policy.Priority &&
+				(req.SourceName == "" || run.source == "" || run.source == req.SourceName) {
+				run.cancel()
+			}
 		}
 		s.activeMu.Unlock()
 	}
-	select {
-	case s.serial <- struct{}{}:
-		if req.Mode == strata.ArchiveModeDiskPressure {
+	if err := s.acquireSourceSlot(ctx, req.SourceName); err != nil {
+		if urgent {
 			s.diskPressureWaiting.Add(-1)
 		}
-		defer func() { <-s.serial }()
-	case <-ctx.Done():
-		if req.Mode == strata.ArchiveModeDiskPressure {
-			s.diskPressureWaiting.Add(-1)
-		}
-		return nil, ctx.Err()
+		return nil, err
 	}
-	if req.Mode == strata.ArchiveModeScheduled && s.diskPressureWaiting.Load() > 0 {
+	if urgent {
+		s.diskPressureWaiting.Add(-1)
+	}
+	defer s.releaseSourceSlot(req.SourceName)
+	if req.Policy.Preemptible && s.diskPressureWaiting.Load() > 0 {
 		return nil, context.Canceled
 	}
 	if err := ctx.Err(); err != nil {
@@ -136,23 +148,22 @@ func (s *Service) Run(ctx context.Context, req *Command) (*strata.Summary, error
 		return nil, err
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
+	runKey := &cancelRun
 	s.activeMu.Lock()
-	if req.Mode == strata.ArchiveModeScheduled && s.diskPressureWaiting.Load() > 0 {
+	if req.Policy.Preemptible && s.diskPressureWaiting.Load() > 0 {
 		s.activeMu.Unlock()
 		cancelRun()
 		return nil, context.Canceled
 	}
-	s.activeMode = req.Mode
-	s.activeCancel = cancelRun
+	s.activeRuns[runKey] = activeRun{policy: req.Policy, source: req.SourceName, cancel: cancelRun}
 	s.activeMu.Unlock()
 	defer func() {
 		s.activeMu.Lock()
-		s.activeMode = ""
-		s.activeCancel = nil
+		delete(s.activeRuns, runKey)
 		s.activeMu.Unlock()
 		cancelRun()
 	}()
-	job, err := s.taskTracker.Create(archiveProgress{Mode: req.Mode})
+	job, err := s.taskTracker.Create(archiveProgress{Trigger: req.Trigger, SkipEmptyAudit: req.Policy.SkipEmptyAudit})
 	if err != nil {
 		return nil, err
 	}
@@ -177,23 +188,25 @@ func validateArchiveRequest(req *Command) error {
 	if req == nil {
 		return fmt.Errorf("%w: archive request is nil", strata.ErrInvalidInput)
 	}
-	switch req.Mode {
-	case strata.ArchiveModeScheduled:
-		return nil
-	case strata.ArchiveModeDiskPressure:
+	switch req.Trigger {
+	case strata.TriggerManual, strata.TriggerScheduled, strata.TriggerDiskPressure:
+	default:
+		return fmt.Errorf("%w: unknown archive trigger: %q", strata.ErrInvalidInput, req.Trigger)
+	}
+	if req.Policy.Priority < 0 {
+		return fmt.Errorf("%w: archive priority must be non-negative", strata.ErrInvalidInput)
+	}
+	if req.Policy.StopAtWatermark {
 		if req.SourceName == "" || len(req.Paths) != 0 ||
 			req.DiskLowWatermark <= 0 || req.DiskLowWatermark >= 100 {
-			return fmt.Errorf("%w: disk pressure requires a source, no explicit paths, and a low watermark between 0 and 100", strata.ErrInvalidInput)
+			return fmt.Errorf("%w: stop-at-watermark requires a source, no explicit paths, and a low watermark between 0 and 100", strata.ErrInvalidInput)
 		}
 		return nil
-	case strata.ArchiveModeOnDemand:
-		if len(req.Paths) == 0 && req.SourceName == "" {
-			return fmt.Errorf("%w: manual archive requires at least one path", strata.ErrInvalidInput)
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unknown archive mode: %q", strata.ErrInvalidInput, req.Mode)
 	}
+	if req.Trigger == strata.TriggerManual && len(req.Paths) == 0 && req.SourceName == "" {
+		return fmt.Errorf("%w: manual archive requires at least one path", strata.ErrInvalidInput)
+	}
+	return nil
 }
 
 // Status returns the archive job status
@@ -261,4 +274,46 @@ func (s *Service) release() {
 	s.closeOnce.Do(func() {
 		s.taskTracker.Close()
 	})
+}
+
+func (s *Service) acquireSourceSlot(ctx context.Context, source string) error {
+	stop := context.AfterFunc(ctx, func() {
+		s.slotMu.Lock()
+		s.slotCond.Broadcast()
+		s.slotMu.Unlock()
+	})
+	defer stop()
+
+	s.slotMu.Lock()
+	defer s.slotMu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if source == "" {
+			if !s.activeAll && len(s.activeSources) == 0 {
+				s.activeAll = true
+				return nil
+			}
+		} else {
+			if !s.activeAll {
+				if _, busy := s.activeSources[source]; !busy {
+					s.activeSources[source] = struct{}{}
+					return nil
+				}
+			}
+		}
+		s.slotCond.Wait()
+	}
+}
+
+func (s *Service) releaseSourceSlot(source string) {
+	s.slotMu.Lock()
+	if source == "" {
+		s.activeAll = false
+	} else {
+		delete(s.activeSources, source)
+	}
+	s.slotCond.Broadcast()
+	s.slotMu.Unlock()
 }

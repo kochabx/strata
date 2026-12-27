@@ -28,7 +28,8 @@ type discoveryTarget struct {
 }
 
 type EndpointDiscovery struct {
-	routes map[string]discoveryTarget
+	routes    map[string]discoveryTarget
+	instances map[string]string
 	cfg    DiscoveryConfig
 	dial   []grpc.DialOption
 	cb     *cooldownBreaker
@@ -193,6 +194,7 @@ func (d *EndpointDiscovery) refresh(ctx context.Context) ([]strata.NodeLease, er
 	d.nodes = make([]strata.NodeLease, 0, len(leases))
 	active := make(map[discoveryTarget]bool, len(targets))
 	d.routes = make(map[string]discoveryTarget, len(leases))
+	d.instances = make(map[string]string, len(leases))
 	for i, node := range leases {
 		if node.MachineID == "" {
 			continue
@@ -203,6 +205,7 @@ func (d *EndpointDiscovery) refresh(ctx context.Context) ([]strata.NodeLease, er
 		active[targets[i]] = true
 		delete(d.misses, targets[i])
 		d.routes[node.MachineID] = targets[i]
+		d.instances[node.MachineID] = node.InstanceID
 		node.UpdatedAt = now
 		d.nodes = append(d.nodes, node)
 	}
@@ -244,36 +247,45 @@ func cloneLeases(nodes []strata.NodeLease) []strata.NodeLease {
 }
 
 func (d *EndpointDiscovery) targets(ctx context.Context) []discoveryTarget {
-	var targets []discoveryTarget
-	seen := make(map[discoveryTarget]bool)
-	add := func(target discoveryTarget) {
-		if !seen[target] {
-			targets = append(targets, target)
-			seen[target] = true
-		}
-	}
-	for _, endpoint := range d.cfg.Endpoints {
+	resolved := make([][]discoveryTarget, len(d.cfg.Endpoints))
+	var wg sync.WaitGroup
+	for i, endpoint := range d.cfg.Endpoints {
 		address, dns := strings.CutPrefix(endpoint, strata.AgentDNSTargetPrefix)
 		if !dns {
-			add(discoveryTarget{address: address})
+			resolved[i] = []discoveryTarget{{address: address}}
 			continue
 		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			continue
 		}
-		dnsCtx, cancel := context.WithTimeout(ctx, d.cfg.Client.NodeTimeout)
-		hosts, err := d.cfg.Resolver(dnsCtx, host)
-		cancel()
-		if err != nil {
-			log.Warn("Resolve cluster endpoint", "host", host, "error", err)
-			continue
-		}
-		hosts = slices.Clone(hosts)
-		slices.Sort(hosts)
-		for _, ip := range hosts {
-			target := discoveryTarget{address: net.JoinHostPort(ip, port)}
-			add(target)
+		wg.Go(func() {
+			dnsCtx, cancel := context.WithTimeout(ctx, d.cfg.Client.NodeTimeout)
+			hosts, err := d.cfg.Resolver(dnsCtx, host)
+			cancel()
+			if err != nil {
+				log.Warn("Resolve cluster endpoint", "host", host, "error", err)
+				return
+			}
+			hosts = slices.Clone(hosts)
+			slices.Sort(hosts)
+			out := make([]discoveryTarget, 0, len(hosts))
+			for _, ip := range hosts {
+				out = append(out, discoveryTarget{address: net.JoinHostPort(ip, port)})
+			}
+			resolved[i] = out
+		})
+	}
+	wg.Wait()
+
+	var targets []discoveryTarget
+	seen := make(map[discoveryTarget]bool)
+	for _, list := range resolved {
+		for _, target := range list {
+			if !seen[target] {
+				targets = append(targets, target)
+				seen[target] = true
+			}
 		}
 	}
 	return targets
@@ -330,12 +342,8 @@ func (d *EndpointDiscovery) nodeConnection(node strata.NodeLease) (*grpc.ClientC
 		return nil, net.ErrClosed
 	}
 	target := d.routes[node.MachineID]
-	if conn := d.conns[target]; conn != nil && target.address == node.AdvertiseURL {
-		for _, current := range d.nodes {
-			if current.MachineID == node.MachineID && current.InstanceID == node.InstanceID {
-				return conn, nil
-			}
-		}
+	if conn := d.conns[target]; conn != nil && target.address == node.AdvertiseURL && d.instances[node.MachineID] == node.InstanceID {
+		return conn, nil
 	}
 	return nil, strata.ErrNotFound
 }

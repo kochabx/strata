@@ -11,13 +11,13 @@ import (
 )
 
 type periodicArchiveFake struct {
-	started chan strata.ArchiveMode
+	started chan strata.ArchiveTrigger
 	release chan struct{}
 	err     error
 }
 
 func (f *periodicArchiveFake) Run(ctx context.Context, command *ingest.Command) (*strata.Summary, error) {
-	f.started <- command.Mode
+	f.started <- command.Trigger
 	select {
 	case <-f.release:
 		return &strata.Summary{}, f.err
@@ -28,7 +28,7 @@ func (f *periodicArchiveFake) Run(ctx context.Context, command *ingest.Command) 
 
 func TestPeriodicArchiveSkipsTicksUntilItsArchiveCompletes(t *testing.T) {
 	failure := errors.New("archive failed")
-	fake := &periodicArchiveFake{started: make(chan strata.ArchiveMode, 2), release: make(chan struct{}), err: failure}
+	fake := &periodicArchiveFake{started: make(chan strata.ArchiveTrigger, 2), release: make(chan struct{}), err: failure}
 	task := NewPushTask(fake, PushConfig{Schedule: TaskSchedule{Enabled: true, Interval: "@every 1h"}})
 	scheduler := New(Config{Tasks: []Task{task}})
 	if err := scheduler.Start(t.Context()); err != nil {
@@ -40,8 +40,8 @@ func TestPeriodicArchiveSkipsTicksUntilItsArchiveCompletes(t *testing.T) {
 	go func() { job.Run(); close(finished) }()
 	select {
 	case mode := <-fake.started:
-		if mode != strata.ArchiveModeScheduled {
-			t.Fatalf("mode=%s", mode)
+		if mode != strata.TriggerScheduled {
+			t.Fatalf("trigger=%s", mode)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("periodic archive did not start")

@@ -17,6 +17,8 @@ service AgentService {
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
   // Scan searches one bounded slice of one live file; resume from `next`.
   rpc Scan(ScanRequest) returns (ScanResponse);
+  // Search searches matching live files across this node newest-first (modify_time DESC).
+  rpc Search(SearchRequest) returns (SearchResponse);
   // Aggregate runs a node-level Map+Combine aggregation over matching live files.
   rpc Aggregate(AggregateRequest) returns (AggregateResponse);
   // Read returns a line range or the tail of one live file.
@@ -112,8 +114,6 @@ message ScanRequest {
   int64 timeout_ms = 9;
   ScanPosition start = 10;
   repeated RedactRule redact = 11;
-  bool summary_only = 12;
-  int64 skip_through_line = 13;
   string file_identity = 14;
   repeated string fields = 15;
 }
@@ -125,14 +125,7 @@ message ScanResponse {
   // Set when the slice stopped early; scanning from it leaves no gap.
   ScanPosition next = 3;
   int64 scanned_bytes = 4;
-  ScanSummary summary = 5;
   string file_identity = 6;
-}
-
-message ScanSummary {
-  int32 count = 1;
-  int64 first_line = 2;
-  int64 last_line = 3;
 }
 
 message ReadRequest {
@@ -216,4 +209,40 @@ message AggregateResponse {
   int64 scanned_bytes = 8;
   repeated AggregateIdentity fingerprints = 9;
   string next = 10;
+}
+
+message SearchRequest {
+  string source = 1;
+  string name = 2;
+  string contains = 3;
+  int64 start_unix = 4;
+  int64 end_unix = 5;
+  string text = 6;
+  string regex = 7;
+  int32 before_lines = 8;
+  int32 after_lines = 9;
+  int32 max_matches = 10;
+  int64 max_bytes = 11;
+  int64 timeout_ms = 12;
+  repeated RedactRule redact = 13;
+  repeated string fields = 14;
+  string after = 15;
+  bool include_fingerprints = 16;
+}
+
+message SearchFileResult {
+  FileInfo file = 1;
+  repeated Match hits = 2;
+  bool more = 3;
+  string error = 4;
+  string file_identity = 5;
+  string resume = 6;
+}
+
+message SearchResponse {
+  repeated SearchFileResult files = 1;
+  int32 scanned_files = 2;
+  int32 matched_files = 3;
+  int64 scanned_bytes = 4;
+  string next = 5;
 }

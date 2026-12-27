@@ -58,7 +58,7 @@ func TestSourcePreviewPreservesFullPathAndNeverDeletes(t *testing.T) {
 		cfg,
 		fs.NewScanner(fs.ScannerConfig{}, locker),
 		fs.NewProcessor(locker),
-		&Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"},
+		&Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"},
 		emit,
 	); err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestSourcePreviewPreservesFullPathAndNeverDeletes(t *testing.T) {
 		cfg,
 		fs.NewScanner(fs.ScannerConfig{}, locker),
 		fs.NewProcessor(locker),
-		&Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{upload, upload}},
+		&Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{upload, upload}},
 		emit,
 	); err != nil {
 		t.Fatal(err)
@@ -114,7 +114,7 @@ func TestSourcePreviewCancelOnOutputError(t *testing.T) {
 	defer cancel()
 	err := Preview(ctx, Config{
 		Sources: []strata.SourceConfig{{Name: "files", Path: root, Policy: strata.SourcePolicy{Compressed: false}}},
-	}, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Mode: strata.ArchiveModeOnDemand, SourceName: "files"}, func(strata.PreviewEntry) error { return cause })
+	}, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "files"}, func(strata.PreviewEntry) error { return cause })
 	if !errors.Is(err, cause) {
 		t.Fatalf("error=%v", err)
 	}
@@ -202,7 +202,7 @@ func TestSourcePolicyControlsActualArchive(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer service.Close()
-			summary, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, SourceName: "files"})
+			summary, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "files"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -235,7 +235,7 @@ func TestMultipleSourcesKeepIndependentNamespacesAndDefaults(t *testing.T) {
 		},
 	}
 	var entries []strata.PreviewEntry
-	err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Mode: strata.ArchiveModeOnDemand}, func(p strata.PreviewEntry) error {
+	err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy()}, func(p strata.PreviewEntry) error {
 		entries = append(entries, p)
 		return nil
 	})
@@ -262,9 +262,9 @@ func TestSourceRejectsUnknownAndEscapingPaths(t *testing.T) {
 	}
 	locker := fs.NewFileLocker()
 	for _, req := range []*Command{
-		{Mode: strata.ArchiveModeOnDemand, SourceName: "unknown"},
-		{Mode: strata.ArchiveModeOnDemand, Paths: []string{p}},
-		{Mode: strata.ArchiveModeOnDemand, Paths: []string{filepath.Join(root, "escape", "outside.log")}},
+		{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "unknown"},
+		{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{p}},
+		{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{filepath.Join(root, "escape", "outside.log")}},
 	} {
 		if err := Preview(context.Background(), cfg, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), req, func(strata.PreviewEntry) error {
 			t.Fatal("unexpected plan")
@@ -297,7 +297,7 @@ func TestPlannerSnapshotsConfiguration(t *testing.T) {
 	cfg.Sources[0].Policy.Include[0] = "["
 	level = 9
 	file := &strata.SourceFile{Name: "sub/file"}
-	planner.sourceFilter(planner.sourceByName("files"), root, strata.ArchiveModeOnDemand).Configure(file)
+	planner.sourceFilter(planner.sourceByName("files"), root, strata.ManualPolicy()).Configure(file)
 	plan, err := planner.Plan(file)
 	if err != nil {
 		t.Fatal(err)
@@ -339,7 +339,7 @@ func TestDiscoveryCoalescesInternalDirectoryAliases(t *testing.T) {
 	err := Preview(context.Background(), Config{
 		Sources: []strata.SourceConfig{{Name: "global", Path: root, Policy: strata.SourcePolicy{Compressed: false}}},
 	}, fs.NewScanner(fs.ScannerConfig{}, locker), fs.NewProcessor(locker), &Command{
-		Mode:  strata.ArchiveModeOnDemand,
+		Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(),
 		Paths: []string{filepath.Join(root, "alias/sub/file"), filepath.Join(root, "actual")},
 	}, func(p strata.PreviewEntry) error {
 		plans = append(plans, p)
@@ -378,7 +378,7 @@ func TestDisplayCaptureGrouping(t *testing.T) {
 				t.Fatal(err)
 			}
 			file := &strata.SourceFile{Name: tc.path}
-			planner.sourceFilter(planner.sourceByName("logs"), source.Path, strata.ArchiveModeOnDemand).Configure(file)
+			planner.sourceFilter(planner.sourceByName("logs"), source.Path, strata.ManualPolicy()).Configure(file)
 			if file.DisplayGroup != tc.want || file.Name != tc.path {
 				t.Fatalf("unexpected file: %+v", file)
 			}
@@ -409,7 +409,7 @@ func TestDefaultDisplayUsesFirstRelativeDirectory(t *testing.T) {
 			}
 			source := planner.sourceByName("logs")
 			file := &strata.SourceFile{Name: tc.name}
-			planner.sourceFilter(source, source.Path, strata.ArchiveModeOnDemand).Configure(file)
+			planner.sourceFilter(source, source.Path, strata.ManualPolicy()).Configure(file)
 			if file.DisplayGroup != tc.want {
 				t.Fatalf("display=%q want=%q", file.DisplayGroup, tc.want)
 			}

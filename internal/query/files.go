@@ -12,7 +12,7 @@ import (
 
 const MaxFilesPageLimit = 1000
 
-// FilesRequest lists local and archived files.
+// FilesRequest lists live and archived files.
 type FilesRequest struct {
 	PrefixCursors bool // allow the transport to trim this page without another query
 	Scope         strata.Scope
@@ -89,11 +89,11 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 	}
 	if c.Phase == strata.LocationLive {
 		if r.deps.Nodes == nil {
-			return result, errLocalUnavailable
+			return result, errLiveUnavailable
 		}
 		ctx = r.withNodeSnapshot(ctx)
 		for {
-			listing, more, err := r.localCandidates(ctx, req.Filter, req.Scope, c.After, &result.Warnings)
+			listing, more, err := r.liveCandidates(ctx, req.Filter, req.Scope, c.After, &result.Warnings)
 			if err != nil {
 				return result, err
 			}
@@ -101,14 +101,14 @@ func (r *Router) Files(ctx context.Context, req FilesRequest) (FilesResult, erro
 			copies := r.archivedCopies(ctx, req.Scope, req.Filter, batch, &result.Warnings)
 			for _, f := range batch {
 				if copies[archiveIdentity(f)] {
-					c.After = localKey(f)
+					c.After = liveKey(f)
 					continue
 				}
 				if len(result.Files) == limit {
 					result.NextCursor = encodePage(cursor{Phase: strata.LocationLive, After: c.After})
 					return result, nil
 				}
-				c.After = localKey(f)
+				c.After = liveKey(f)
 				result.Files = append(result.Files, f)
 				if req.PrefixCursors {
 					result.prefix = append(result.prefix, cursor{Phase: strata.LocationLive, After: c.After})

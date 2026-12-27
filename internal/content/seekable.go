@@ -18,6 +18,7 @@ import (
 const (
 	seekTableMagic    = 0x184D2A5E // skippable frame holding the seek table (last frame)
 	lineIndexMagic    = 0x184D2A5F // skippable frame holding per-frame newline counts
+	bloomIndexMagic   = 0x184D2A5D // skippable frame holding per-frame 4-gram Bloom filters
 	seekableFooter    = 0x8F92EAB1
 	footerSize        = 9 // number_of_frames u32 + descriptor u8 + magic u32
 	skippableHeader   = 8 // magic u32 + size u32
@@ -36,7 +37,7 @@ type Frame struct {
 }
 
 // SeekableWriter compresses into independent frames of FrameSize raw bytes and
-// appends a line index and a standard seek table when closed.
+// appends a bloom index, line index, and standard seek table when closed.
 type SeekableWriter struct {
 	w           io.Writer
 	encoder     *zstd.Encoder
@@ -45,8 +46,22 @@ type SeekableWriter struct {
 	buf         []byte
 	compBuf     []byte
 	frames      []Frame
+	blooms      []Bloom
+	fileBloom   Bloom
+	hasBloom    bool
 	written     int64
 	closed      bool
+}
+
+// FileBloom returns the OR-merged 4-gram Bloom filter for all frames written so far.
+// Call after Close() to obtain the final file-level filter.
+func (s *SeekableWriter) FileBloom() []byte {
+	if !s.hasBloom {
+		return nil
+	}
+	out := make([]byte, BloomBytes)
+	copy(out, s.fileBloom[:])
+	return out
 }
 
 var seekableEncoders [zstd.SpeedUltraCompression + 1]sync.Pool
@@ -92,7 +107,7 @@ func (s *SeekableWriter) Write(p []byte) (int, error) {
 		s.buf = append(s.buf, p[:n]...)
 		p = p[n:]
 		if len(s.buf) == s.frameSize {
-			if err := s.flushFrame(); err != nil {
+			if err := s.flushAlignedFrame(); err != nil {
 				return total - len(p), err
 			}
 		}
@@ -100,28 +115,74 @@ func (s *SeekableWriter) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+// flushAlignedFrame flushes up to the last newline in the second half of buf
+// when available so log lines do not straddle frame boundaries (making
+// per-frame Bloom pruning 100% exact for normal lines).
+func (s *SeekableWriter) flushAlignedFrame() error {
+	if len(s.buf) == 0 {
+		return nil
+	}
+	split := len(s.buf)
+	if nl := bytes.LastIndexByte(s.buf, '\n'); nl >= len(s.buf)/2 {
+		split = nl + 1
+	}
+	if err := s.flushSlice(s.buf[:split]); err != nil {
+		return err
+	}
+	if split < len(s.buf) {
+		n := copy(s.buf, s.buf[split:])
+		s.buf = s.buf[:n]
+	} else {
+		s.buf = s.buf[:0]
+	}
+	return nil
+}
+
 func (s *SeekableWriter) flushFrame() error {
 	if len(s.buf) == 0 {
 		return nil
 	}
-	s.compBuf = s.encoder.EncodeAll(s.buf, s.compBuf[:0])
+	err := s.flushSlice(s.buf)
+	s.buf = s.buf[:0]
+	return err
+}
+
+func (s *SeekableWriter) flushSlice(data []byte) error {
+	var fb Bloom
+	var lines int64
+	if len(data) >= 64<<10 {
+		// Overlap Bloom indexing and newline counting with zstd compression.
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			lines = int64(bytes.Count(data, []byte{'\n'}))
+			fb.AddBytes(data)
+		})
+		s.compBuf = s.encoder.EncodeAll(data, s.compBuf[:0])
+		wg.Wait()
+	} else {
+		s.compBuf = s.encoder.EncodeAll(data, s.compBuf[:0])
+		lines = int64(bytes.Count(data, []byte{'\n'}))
+		fb.AddBytes(data)
+	}
 	if _, err := s.w.Write(s.compBuf); err != nil {
 		return err
 	}
 	frame := Frame{
 		Offset:           s.written,
 		CompressedSize:   int64(len(s.compBuf)),
-		DecompressedSize: int64(len(s.buf)),
-		Lines:            int64(bytes.Count(s.buf, []byte{'\n'})),
+		DecompressedSize: int64(len(data)),
+		Lines:            lines,
 	}
 	if n := len(s.frames); n > 0 {
 		prev := s.frames[n-1]
 		frame.Start = prev.Start + prev.DecompressedSize
 		frame.LinesBefore = prev.LinesBefore + prev.Lines
 	}
+	s.blooms = append(s.blooms, fb)
+	s.fileBloom.Merge(&fb)
+	s.hasBloom = true
 	s.frames = append(s.frames, frame)
 	s.written += frame.CompressedSize
-	s.buf = s.buf[:0]
 	return nil
 }
 
@@ -167,6 +228,18 @@ func (s *SeekableWriter) Close() error {
 		s.written += int64(len(s.compBuf))
 	}
 	var scratch [4]byte
+	if len(s.blooms) == len(s.frames) && len(s.blooms) > 0 {
+		var bloomBuf bytes.Buffer
+		bloomBuf.Grow(len(s.blooms)*BloomBytes + 4)
+		for i := range s.blooms {
+			bloomBuf.Write(s.blooms[i][:])
+		}
+		binary.LittleEndian.PutUint32(scratch[:], uint32(len(s.blooms)))
+		bloomBuf.Write(scratch[:])
+		if err := s.writeSkippable(bloomIndexMagic, bloomBuf.Bytes()); err != nil {
+			return err
+		}
+	}
 	var index bytes.Buffer
 	index.Grow((len(s.frames) + 1) * 4)
 	for _, frame := range s.frames {
@@ -215,35 +288,40 @@ func (s *SeekableWriter) Frames() []Frame { return s.frames }
 // CompressedSize is the number of bytes written, including index frames.
 func (s *SeekableWriter) CompressedSize() int64 { return s.written }
 
-// readSeekTable parses the seek table and mandatory line index written by Strata.
-func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, error) {
+// readSeekTable parses the seek table, mandatory line index, and optional
+// per-frame bloom index written by Strata.
+func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, []Bloom, error) {
+	return readSeekTableWithOptions(ra, size, true)
+}
+
+func readSeekTableWithOptions(ra io.ReaderAt, size int64, loadBlooms bool) ([]Frame, []Bloom, error) {
 	if size < footerSize+skippableHeader {
-		return nil, errors.New("invalid Strata archive seek table")
+		return nil, nil, errors.New("invalid Strata archive seek table")
 	}
 	var footer [footerSize]byte
 	if _, err := ra.ReadAt(footer[:], size-footerSize); err != nil {
-		return nil, fmt.Errorf("read seek table footer: %w", err)
+		return nil, nil, fmt.Errorf("read seek table footer: %w", err)
 	}
 	if binary.LittleEndian.Uint32(footer[5:]) != seekableFooter {
-		return nil, errors.New("invalid Strata archive seek table")
+		return nil, nil, errors.New("invalid Strata archive seek table")
 	}
 	count := int64(binary.LittleEndian.Uint32(footer[:]))
 	if footer[4] != 0 {
-		return nil, errors.New("unsupported Strata archive seek table descriptor")
+		return nil, nil, errors.New("unsupported Strata archive seek table descriptor")
 	}
 	const entry = int64(8)
 	tableSize := count*entry + footerSize
 	const maxSeekFrames = 1 << 20
 	if count == 0 || count > maxSeekFrames || tableSize > maxSeekTableBytes || tableSize+skippableHeader > size {
-		return nil, errors.New("invalid Strata archive seek table")
+		return nil, nil, errors.New("invalid Strata archive seek table")
 	}
 	table := make([]byte, tableSize+skippableHeader)
 	tableStart := size - int64(len(table))
 	if _, err := ra.ReadAt(table, tableStart); err != nil {
-		return nil, fmt.Errorf("read seek table: %w", err)
+		return nil, nil, fmt.Errorf("read seek table: %w", err)
 	}
 	if binary.LittleEndian.Uint32(table) != seekTableMagic || int64(binary.LittleEndian.Uint32(table[4:])) != tableSize {
-		return nil, errors.New("invalid Strata archive seek table")
+		return nil, nil, errors.New("invalid Strata archive seek table")
 	}
 	frames := make([]Frame, count)
 	var offset, start int64
@@ -258,26 +336,34 @@ func readSeekTable(ra io.ReaderAt, size int64) ([]Frame, error) {
 		offset += frames[i].CompressedSize
 		start += frames[i].DecompressedSize
 	}
-	if err := readLineIndex(ra, tableStart, offset, frames); err != nil {
-		return nil, err
+	blooms, err := readLineAndBloomIndex(ra, tableStart, offset, frames, loadBlooms)
+	if err != nil {
+		return nil, nil, err
 	}
-	return frames, nil
+	return frames, blooms, nil
 }
 
-// readLineIndex fills the line counts and checks the frame sizes.
-func readLineIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame) error {
+// readLineAndBloomIndex fills the line counts, checks frame sizes, and reads
+// the optional per-frame bloom index when loadBlooms is true.
+func readLineAndBloomIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame, loadBlooms bool) ([]Bloom, error) {
 	payload := int64(len(frames))*4 + 4
 	start := end - payload - skippableHeader
-	if start < 0 || start != frameBytes {
-		return errors.New("invalid Strata archive line index offset")
+	if start < 0 {
+		return nil, errors.New("invalid Strata archive line index offset")
+	}
+	bloomPayload := int64(len(frames))*BloomBytes + 4
+	bloomFrameSize := bloomPayload + skippableHeader
+	hasBloom := start == frameBytes+bloomFrameSize
+	if start != frameBytes && !hasBloom {
+		return nil, errors.New("invalid Strata archive line index offset")
 	}
 	buf := make([]byte, payload+skippableHeader)
 	if _, err := ra.ReadAt(buf, start); err != nil {
-		return fmt.Errorf("read Strata archive line index: %w", err)
+		return nil, fmt.Errorf("read Strata archive line index: %w", err)
 	}
 	if binary.LittleEndian.Uint32(buf) != lineIndexMagic || int64(binary.LittleEndian.Uint32(buf[4:])) != payload ||
 		int(binary.LittleEndian.Uint32(buf[len(buf)-4:])) != len(frames) {
-		return errors.New("invalid Strata archive line index")
+		return nil, errors.New("invalid Strata archive line index")
 	}
 	var before int64
 	for i := range frames {
@@ -285,5 +371,21 @@ func readLineIndex(ra io.ReaderAt, end, frameBytes int64, frames []Frame) error 
 		frames[i].LinesBefore = before
 		before += frames[i].Lines
 	}
-	return nil
+	if !hasBloom || !loadBlooms {
+		return nil, nil
+	}
+	bloomBuf := make([]byte, bloomFrameSize)
+	if _, err := ra.ReadAt(bloomBuf, frameBytes); err != nil {
+		return nil, fmt.Errorf("read Strata archive bloom index: %w", err)
+	}
+	if binary.LittleEndian.Uint32(bloomBuf) != bloomIndexMagic || int64(binary.LittleEndian.Uint32(bloomBuf[4:])) != bloomPayload ||
+		int(binary.LittleEndian.Uint32(bloomBuf[len(bloomBuf)-4:])) != len(frames) {
+		return nil, errors.New("invalid Strata archive bloom index")
+	}
+	blooms := make([]Bloom, len(frames))
+	for i := range blooms {
+		off := skippableHeader + i*BloomBytes
+		copy(blooms[i][:], bloomBuf[off:off+BloomBytes])
+	}
+	return blooms, nil
 }

@@ -86,7 +86,7 @@ type errReaderAt struct{ err error }
 
 func (e errReaderAt) ReadAt([]byte, int64) (int, error) { return 0, e.err }
 
-// dirStore is a HotStore over a temp directory per source.
+// dirStore is a LiveStore over a temp directory per source.
 type dirStore map[string]string
 
 func (d dirStore) Sources() []string {
@@ -99,7 +99,7 @@ func (d dirStore) Sources() []string {
 	})
 }
 
-func (d dirStore) List(_ context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+func (d dirStore) List(_ context.Context, req strata.NodeFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		for name, dir := range d {
 			if req.Source != "" && name != req.Source {
@@ -126,18 +126,18 @@ func (d dirStore) SnapshotFingerprint(_ context.Context, f strata.FileInfo) stri
 	return fingerprint
 }
 
-type osHotFile struct {
+type osLiveFile struct {
 	*os.File
 	size int64
 }
 
-func (f osHotFile) Size() int64 { return f.size }
+func (f osLiveFile) Size() int64 { return f.size }
 
-func (f osHotFile) FileIdentity(_ string) (string, error) {
+func (f osLiveFile) FileIdentity(_ string) (string, error) {
 	return f.Name(), nil
 }
 
-func (d dirStore) Open(_ context.Context, source, name string) (HotFile, error) {
+func (d dirStore) Open(_ context.Context, source, name string) (LiveFile, error) {
 	file, err := os.Open(filepath.Join(d[source], name))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, strata.ErrNotFound
@@ -146,7 +146,7 @@ func (d dirStore) Open(_ context.Context, source, name string) (HotFile, error) 
 		return nil, err
 	}
 	info, _ := file.Stat()
-	return osHotFile{file, info.Size()}, nil
+	return osLiveFile{file, info.Size()}, nil
 }
 
 func seekable(t *testing.T, text string, frame int) []byte {
@@ -205,7 +205,7 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 	}}
 	store := dirStore{"api": dir}
 	archives.files[1].Fingerprint = store.SnapshotFingerprint(t.Context(), strata.FileInfo{Source: "api", Name: "same.log"})
-	nodes := NewLocalNodes(NewLocal("m1", store))
+	nodes := NewDirectNodes(NewNodeReader("m1", store))
 	return &fixture{
 		router:   NewRouter(cfg, Deps{Archives: archives, Objects: objects, Nodes: nodes}),
 		dir:      dir,
@@ -598,7 +598,7 @@ func TestSearchResumeAfterSkipsReturnedMatches(t *testing.T) {
 
 type incompleteStore struct{ dirStore }
 
-func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+func (s incompleteStore) List(ctx context.Context, req strata.NodeFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		if !yield(strata.FileInfo{}, errors.New("directory not readable")) {
 			return
@@ -609,7 +609,7 @@ func (s incompleteStore) List(ctx context.Context, req strata.LocalFilesRequest)
 
 func TestSearchReportsIncompleteLocalDiscoveryAndRetainsHits(t *testing.T) {
 	f := newFixture(t, Config{})
-	f.router.deps.Nodes = NewLocalNodes(NewLocal("m1", incompleteStore{dirStore{"api": f.dir}}))
+	f.router.deps.Nodes = NewDirectNodes(NewNodeReader("m1", incompleteStore{dirStore{"api": f.dir}}))
 	result, err := f.router.Search(t.Context(), SearchRequest{
 		Scope: strata.ScopeLive, Filter: strata.Filter{SourceName: "api"}, Text: "ERROR",
 	})
@@ -864,7 +864,7 @@ func TestSearchScansMoreThanTenFilesAndTracksProgress(t *testing.T) {
 		}
 	}
 	router := NewRouter(Config{Mode: strata.ModeOnline}, Deps{
-		Nodes: NewLocalNodes(NewLocal("m1", dirStore{"api": dir})),
+		Nodes: NewDirectNodes(NewNodeReader("m1", dirStore{"api": dir})),
 	})
 	var progressCalls int
 	var lastScanned, lastMatches int
@@ -901,7 +901,7 @@ func TestSearchMaxBytesStopsAndResumes(t *testing.T) {
 		}
 	}
 	router := NewRouter(Config{Mode: strata.ModeOnline}, Deps{
-		Nodes: NewLocalNodes(NewLocal("m1", dirStore{"api": dir})),
+		Nodes: NewDirectNodes(NewNodeReader("m1", dirStore{"api": dir})),
 	})
 	var seen []string
 	cursor := ""
@@ -947,7 +947,7 @@ func TestSearchSkipsZeroByteFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	router := NewRouter(Config{Mode: strata.ModeOnline}, Deps{
-		Nodes: NewLocalNodes(NewLocal("m1", dirStore{"api": dir})),
+		Nodes: NewDirectNodes(NewNodeReader("m1", dirStore{"api": dir})),
 	})
 	var scanned int
 	res, err := router.Search(t.Context(), SearchRequest{
@@ -1007,33 +1007,6 @@ func TestCompactSearchAcrossScanChunks(t *testing.T) {
 	}
 }
 
-func TestArchivedSummaryIgnoresMatchLimitAndReportsStats(t *testing.T) {
-	f := newFixture(t, Config{ScanChunkBytes: 300})
-	req := SearchRequest{
-		Scope: strata.ScopeArchived, Filter: strata.Filter{Name: "old.log", TimeRange: strata.TimeRange{Start: 1}},
-		Text: "ERROR", MaxMatches: 7, SummaryOnly: true, CompactPage: true,
-	}
-	result, err := f.router.Search(t.Context(), req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.NextCursor != "" || result.StopReason != PageStopComplete {
-		t.Fatalf("expected 1-page completion, got cursor=%q reason=%q", result.NextCursor, result.StopReason)
-	}
-	var total int
-	for _, file := range result.Files {
-		if file.Summary != nil {
-			total += file.Summary.Count
-		}
-	}
-	if total != 50 {
-		t.Fatalf("expected 50 total matches in 1 page, got %d (%+v)", total, result.Files)
-	}
-	if result.Stats.ScannedFiles != 1 || result.Stats.MatchedFiles != 3 || result.Stats.ReturnedMatches != 50 || result.Stats.StopReason != string(PageStopComplete) {
-		t.Fatalf("unexpected stats: %+v", result.Stats)
-	}
-}
-
 func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 	dir := t.TempDir()
 	localBody := strings.Join([]string{
@@ -1058,11 +1031,11 @@ func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 		},
 	}}
 	objs := &memObjects{data: map[string][]byte{"k-arch": []byte(archivedBody)}}
-	local := NewLocal("m1", dirStore{"logs": dir})
+	local := NewNodeReader("m1", dirStore{"logs": dir})
 	router := NewRouter(Config{Mode: strata.ModeHybrid}, Deps{
 		Archives: arch,
 		Objects:  objs,
-		Nodes:    NewLocalNodes(local),
+		Nodes:    NewDirectNodes(local),
 	})
 
 	// 1. Search with Fields projection.
@@ -1128,7 +1101,7 @@ func TestSearchFieldsAndRouterAggregate(t *testing.T) {
 	}, Deps{
 		Archives: arch,
 		Objects:  objs,
-		Nodes:    NewLocalNodes(local),
+		Nodes:    NewDirectNodes(local),
 	})
 	configuredRes, err := configuredRouter.Aggregate(t.Context(), AggregateRequest{
 		Scope:  strata.ScopeAll,
@@ -1156,16 +1129,16 @@ func (n *captureTimeoutNodes) Nodes(context.Context) ([]strata.NodeLease, error)
 	return nil, nil
 }
 
-func (n *captureTimeoutNodes) Files(context.Context, string, strata.LocalFilesRequest) (strata.NodeFileListing, error) {
+func (n *captureTimeoutNodes) Files(context.Context, string, strata.NodeFilesRequest) (strata.NodeFileListing, error) {
 	return strata.NodeFileListing{Files: n.files}, nil
 }
 
-func (n *captureTimeoutNodes) Scan(_ context.Context, _ string, req strata.LocalScanRequest) (strata.ScanResult, error) {
+func (n *captureTimeoutNodes) Scan(_ context.Context, _ string, req strata.NodeScanRequest) (strata.ScanResult, error) {
 	n.timeout.Store(req.TimeoutMS)
 	return strata.ScanResult{}, nil
 }
 
-func (n *captureTimeoutNodes) Read(context.Context, string, strata.LocalReadRequest) (strata.ReadResult, error) {
+func (n *captureTimeoutNodes) Read(context.Context, string, strata.NodeReadRequest) (strata.ReadResult, error) {
 	return strata.ReadResult{}, nil
 }
 

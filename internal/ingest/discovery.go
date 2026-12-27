@@ -19,7 +19,7 @@ func (p *Planner) Discover(ctx context.Context, req *Command) (strata.FileStream
 	go func() {
 		defer close(files)
 		for _, scan := range scans {
-			if err := p.discoverScan(ctx, scan, req.Mode, files); err != nil {
+			if err := p.discoverScan(ctx, scan, req.Policy, files); err != nil {
 				done <- err
 				return
 			}
@@ -32,11 +32,11 @@ func (p *Planner) Discover(ctx context.Context, req *Command) (strata.FileStream
 func (p *Planner) discoverScan(
 	ctx context.Context,
 	scan sourceScan,
-	mode strata.ArchiveMode,
+	policy strata.ArchivePolicy,
 	out chan<- *strata.LockedFile,
 ) error {
-	stream := p.scanner.Discover(ctx, p.sourceFilter(scan.source, scan.path, mode))
-	if mode != strata.ArchiveModeDiskPressure {
+	stream := p.scanner.Discover(ctx, p.sourceFilter(scan.source, scan.path, policy))
+	if !policy.StopAtWatermark {
 		return forwardDiscovered(ctx, stream, out)
 	}
 	candidates, err := p.diskCandidates(stream)

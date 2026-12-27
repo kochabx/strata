@@ -28,20 +28,23 @@ func (s *Service) recordReclaim(taskID, path, key, phase string, result strata.R
 			Err:     fmt.Errorf("unknown reclaim outcome %q", result.Outcome),
 		}
 	}
-	issue := strata.ReclaimIssue{
-		SourcePath: path,
-		ObjectKey:  key,
-		Phase:      phase,
-		Outcome:    result.Outcome,
-		Reason:     result.Reason,
-		OccurredAt: time.Now().UTC(),
-	}
-	if result.Err != nil {
-		issue.Error = result.Err.Error()
-	}
 	abnormal := result.Outcome == strata.ReclaimChanged ||
 		result.Outcome == strata.ReclaimCanceled ||
 		result.Outcome == strata.ReclaimFailed
+	var issue strata.ReclaimIssue
+	if abnormal {
+		issue = strata.ReclaimIssue{
+			SourcePath: path,
+			ObjectKey:  key,
+			Phase:      phase,
+			Outcome:    result.Outcome,
+			Reason:     result.Reason,
+			OccurredAt: time.Now().UTC(),
+		}
+		if result.Err != nil {
+			issue.Error = result.Err.Error()
+		}
+	}
 	s.updateArchiveProgress(taskID, func(p *archiveProgress) {
 		c := &p.Reclaim
 		switch result.Outcome {

@@ -99,6 +99,9 @@ func (pusher *Pusher) Push(
 
 	if procFile.Compressed {
 		object.Size = uploadCounter.Count()
+		if bf, ok := reader.(interface{ FileBloom() []byte }); ok {
+			object.Bloom = bf.FileBloom()
+		}
 	}
 	log.Debug("File uploaded to object storage",
 		"file", procFile.OriginalFile.SourcePath,

@@ -1,6 +1,7 @@
 package content
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"slices"
@@ -138,9 +139,9 @@ func (r *Redactor) views(source, text string, literal bool, view *foldView) (mat
 
 const maskChars = "*?"
 
-// mayRewrite reports whether masking raw could create text the raw line does
-// not contain: whether any replacement rule might fire.
-func (r *Redactor) mayRewrite(source string, raw []byte, view *foldView) bool {
+// anyCanCreate reports whether any replacement rule in r (for source) could
+// synthesize one of the literals in qHint. Computed once per file scan.
+func (r *Redactor) anyCanCreate(source string, qHint hint) bool {
 	if r == nil {
 		return false
 	}
@@ -148,7 +149,64 @@ func (r *Redactor) mayRewrite(source string, raw []byte, view *foldView) bool {
 		if (!r.sourceBound && !rule.applies(source)) || rule.keeps() {
 			continue
 		}
+		if rule.canCreate(qHint) {
+			return true
+		}
+	}
+	return false
+}
+
+// mayRewrite reports whether masking raw could create any literal required by
+// qHint: whether any replacement rule whose output can overlap qHint might fire.
+func (r *Redactor) mayRewrite(source string, raw []byte, qHint hint, view *foldView) bool {
+	if r == nil {
+		return false
+	}
+	for _, rule := range r.rules {
+		if (!r.sourceBound && !rule.applies(source)) || rule.keeps() || !rule.canCreate(qHint) {
+			continue
+		}
 		if !rule.screens || rule.hint.may(raw, view) {
+			return true
+		}
+	}
+	return false
+}
+
+// canCreate reports whether inserting rule.Replacement could ever synthesize
+// one of the literals in h that was absent from the raw line.
+func (r compiledRule) canCreate(h hint) bool {
+	if h.lits == nil {
+		return true
+	}
+	// Strip leading/trailing capture group references like "${1}[REDACTED]" or "$1[REDACTED]".
+	rep := r.Replacement
+	for len(rep) > 0 && rep[0] == '$' {
+		i := 1
+		if i < len(rep) && rep[i] == '{' {
+			end := strings.IndexByte(rep[i:], '}')
+			if end < 0 {
+				return true
+			}
+			i += end + 1
+		} else {
+			for i < len(rep) && (('0' <= rep[i] && rep[i] <= '9') || ('a' <= rep[i] && rep[i] <= 'z') || ('A' <= rep[i] && rep[i] <= 'Z') || rep[i] == '_') {
+				i++
+			}
+		}
+		rep = rep[i:]
+	}
+	// If any capture reference remains inside the literal barrier, be conservative.
+	if rep == "" || strings.ContainsRune(rep, '$') {
+		return true
+	}
+	if h.fold {
+		rep = strings.ToLower(rep)
+	}
+	first, last := rep[0], rep[len(rep)-1]
+	repBytes := []byte(rep)
+	for _, lit := range h.lits {
+		if bytes.IndexByte(lit, first) >= 0 || bytes.IndexByte(lit, last) >= 0 || bytes.Contains(repBytes, lit) {
 			return true
 		}
 	}

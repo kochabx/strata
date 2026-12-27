@@ -74,7 +74,7 @@ func TestArchiveReturnsFailuresAndPreservesSourceAndObject(t *testing.T) {
 			if err := os.WriteFile(path, []byte("hello"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			result, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}})
+			result, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}})
 			if !errors.Is(err, cause) {
 				t.Fatalf("Archive error=%v, want %v", err, cause)
 			}
@@ -94,7 +94,7 @@ func TestArchiveReturnsFailuresAndPreservesSourceAndObject(t *testing.T) {
 			// uploaded object, then removes the unchanged local source.
 			store.putErr = nil
 			service.repo = noopFileRepository{}
-			if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}); err != nil {
+			if _, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -139,7 +139,7 @@ func TestExplicitDirectoryCancellationCompletesAndReleasesLocks(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	stream, err := planner.Discover(ctx, &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{root}})
+	stream, err := planner.Discover(ctx, &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{root}})
 	if err != nil {
 		t.Fatal(err)
 	}

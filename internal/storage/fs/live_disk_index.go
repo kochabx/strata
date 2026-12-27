@@ -10,19 +10,20 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	hotDiskIdle       = 2 * time.Minute
-	hotDiskMaxBytes   = 512 << 20
-	hotDiskRecordSize = 32
-	hotDiskReadBuf    = 32 << 10
+	liveDiskIdle       = 2 * time.Minute
+	liveDiskMaxBytes   = 512 << 20
+	liveDiskRecordSize = 32
+	liveDiskReadBuf    = 32 << 10
 )
 
-type hotDiskRun struct {
+type liveDiskRun struct {
 	offset int64
 	end    int64
 	count  int
@@ -30,14 +31,14 @@ type hotDiskRun struct {
 
 // Runs are immutable and share one anonymous file. Each run starts with a
 // table of record offsets, followed by the variable-length records.
-type hotDiskIndex struct {
+type liveDiskIndex struct {
 	file *os.File
-	runs []hotDiskRun
+	runs []liveDiskRun
 	size int64
 }
 
-func newHotDiskIndex() (*hotDiskIndex, error) {
-	f, err := os.CreateTemp("", "strata-hot-index-*")
+func newLiveDiskIndex() (*liveDiskIndex, error) {
+	f, err := os.CreateTemp("", "strata-live-index-*")
 	if err != nil {
 		return nil, err
 	}
@@ -45,32 +46,32 @@ func newHotDiskIndex() (*hotDiskIndex, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &hotDiskIndex{file: f}, nil
+	return &liveDiskIndex{file: f}, nil
 }
 
-func (d *hotDiskIndex) borrow() (*hotDiskIndex, error) {
+func (d *liveDiskIndex) borrow() (*liveDiskIndex, error) {
 	fd, err := unix.FcntlInt(d.file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &hotDiskIndex{file: os.NewFile(uintptr(fd), d.file.Name()), runs: d.runs, size: d.size}, nil
+	return &liveDiskIndex{file: os.NewFile(uintptr(fd), d.file.Name()), runs: d.runs, size: d.size}, nil
 }
 
-func (d *hotDiskIndex) appendRun(ctx context.Context, entries []hotIndexEntry) error {
+func (d *liveDiskIndex) appendRun(ctx context.Context, entries []liveIndexEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
 	offset := d.size + int64(8*len(entries))
 	end := offset
 	for _, e := range entries {
-		end += int64(hotDiskRecordSize + len(e.name))
-		if end > hotDiskMaxBytes {
+		end += int64(liveDiskRecordSize + len(e.name))
+		if end > liveDiskMaxBytes {
 			return errors.New("online file index exceeds disk budget")
 		}
 	}
-	slices.SortFunc(entries, func(a, b hotIndexEntry) int { return cmp.Compare(a.name, b.name) })
+	slices.SortFunc(entries, func(a, b liveIndexEntry) int { return cmp.Compare(a.name, b.name) })
 	w := bufio.NewWriterSize(d.file, 64<<10)
-	var record [hotDiskRecordSize]byte
+	var record [liveDiskRecordSize]byte
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -79,7 +80,7 @@ func (d *hotDiskIndex) appendRun(ctx context.Context, entries []hotIndexEntry) e
 		if _, err := w.Write(record[:8]); err != nil {
 			return err
 		}
-		offset += int64(hotDiskRecordSize + len(e.name))
+		offset += int64(liveDiskRecordSize + len(e.name))
 	}
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
@@ -100,46 +101,46 @@ func (d *hotDiskIndex) appendRun(ctx context.Context, entries []hotIndexEntry) e
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	d.runs = append(d.runs, hotDiskRun{offset: d.size, end: end, count: len(entries)})
+	d.runs = append(d.runs, liveDiskRun{offset: d.size, end: end, count: len(entries)})
 	d.size = end
 	return nil
 }
 
-type hotDiskCursor struct {
+type liveDiskCursor struct {
 	br        *bufio.Reader
 	remaining int
-	entry     hotIndexEntry
+	entry     liveIndexEntry
 	nameBuf   []byte
 }
 
-func (d *hotDiskIndex) offset(run hotDiskRun, i int) (int64, error) {
+func (d *liveDiskIndex) offset(run liveDiskRun, i int) (int64, error) {
 	var raw [8]byte
 	_, err := d.file.ReadAt(raw[:], run.offset+int64(8*i))
 	return int64(binary.LittleEndian.Uint64(raw[:])), err
 }
 
-func (d *hotDiskIndex) readAtEntry(offset int64, scratch *[]byte) (hotIndexEntry, error) {
-	var raw [hotDiskRecordSize]byte
+func (d *liveDiskIndex) readAtEntry(offset int64, scratch *[]byte) (liveIndexEntry, error) {
+	var raw [liveDiskRecordSize]byte
 	if _, err := d.file.ReadAt(raw[:], offset); err != nil {
-		return hotIndexEntry{}, err
+		return liveIndexEntry{}, err
 	}
 	n := int(binary.LittleEndian.Uint32(raw[:]))
-	if n < 0 || n > hotDiskMaxBytes || offset+hotDiskRecordSize+int64(n) > d.size {
-		return hotIndexEntry{}, errors.New("invalid online file index record")
+	if n < 0 || n > liveDiskMaxBytes || offset+liveDiskRecordSize+int64(n) > d.size {
+		return liveIndexEntry{}, errors.New("invalid online file index record")
 	}
 	if cap(*scratch) < n {
 		*scratch = make([]byte, n)
 	} else {
 		*scratch = (*scratch)[:n]
 	}
-	if _, err := d.file.ReadAt(*scratch, offset+hotDiskRecordSize); err != nil {
-		return hotIndexEntry{}, err
+	if _, err := d.file.ReadAt(*scratch, offset+liveDiskRecordSize); err != nil {
+		return liveIndexEntry{}, err
 	}
 	return decodeDiskEntry(raw, string(*scratch)), nil
 }
 
-func decodeDiskEntry(raw [hotDiskRecordSize]byte, name string) hotIndexEntry {
-	return hotIndexEntry{
+func decodeDiskEntry(raw [liveDiskRecordSize]byte, name string) liveIndexEntry {
+	return liveIndexEntry{
 		name:     name,
 		size:     int64(binary.LittleEndian.Uint64(raw[8:])),
 		born:     int64(binary.LittleEndian.Uint64(raw[16:])),
@@ -147,16 +148,16 @@ func decodeDiskEntry(raw [hotDiskRecordSize]byte, name string) hotIndexEntry {
 	}
 }
 
-func (d *hotDiskIndex) advance(c *hotDiskCursor) error {
+func (d *liveDiskIndex) advance(c *liveDiskCursor) error {
 	if c.remaining == 0 {
 		return io.EOF
 	}
-	var raw [hotDiskRecordSize]byte
+	var raw [liveDiskRecordSize]byte
 	if _, err := io.ReadFull(c.br, raw[:]); err != nil {
 		return err
 	}
 	n := int(binary.LittleEndian.Uint32(raw[:]))
-	if n < 0 || n > hotDiskMaxBytes {
+	if n < 0 || n > liveDiskMaxBytes {
 		return errors.New("invalid online file index record")
 	}
 	if cap(c.nameBuf) < n {
@@ -172,13 +173,13 @@ func (d *hotDiskIndex) advance(c *hotDiskCursor) error {
 	return nil
 }
 
-type hotDiskHeap []*hotDiskCursor
+type liveDiskHeap []*liveDiskCursor
 
-func (h hotDiskHeap) Len() int           { return len(h) }
-func (h hotDiskHeap) Less(i, j int) bool { return h[i].entry.name < h[j].entry.name }
-func (h hotDiskHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *hotDiskHeap) Push(x any)        { *h = append(*h, x.(*hotDiskCursor)) }
-func (h *hotDiskHeap) Pop() any {
+func (h liveDiskHeap) Len() int           { return len(h) }
+func (h liveDiskHeap) Less(i, j int) bool { return h[i].entry.name < h[j].entry.name }
+func (h liveDiskHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *liveDiskHeap) Push(x any)        { *h = append(*h, x.(*liveDiskCursor)) }
+func (h *liveDiskHeap) Pop() any {
 	old := *h
 	n := len(old)
 	item := old[n-1]
@@ -187,8 +188,16 @@ func (h *hotDiskHeap) Pop() any {
 	return item
 }
 
-func (d *hotDiskIndex) list(ctx context.Context, after string, visit func(hotIndexEntry) bool) error {
-	cursors := make(hotDiskHeap, 0, len(d.runs))
+var liveDiskReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, liveDiskReadBuf) }}
+
+func (d *liveDiskIndex) list(ctx context.Context, after string, visit func(liveIndexEntry) bool) error {
+	cursors := make(liveDiskHeap, 0, len(d.runs))
+	defer func() {
+		for _, c := range cursors {
+			c.br.Reset(nil)
+			liveDiskReaders.Put(c.br)
+		}
+	}()
 	var scratch []byte
 	for _, run := range d.runs {
 		lo := 0
@@ -222,11 +231,15 @@ func (d *hotDiskIndex) list(ctx context.Context, after string, visit func(hotInd
 			return err
 		}
 		sr := io.NewSectionReader(d.file, offset, run.end-offset)
-		cursor := &hotDiskCursor{
-			br:        bufio.NewReaderSize(sr, hotDiskReadBuf),
+		br := liveDiskReaders.Get().(*bufio.Reader)
+		br.Reset(sr)
+		cursor := &liveDiskCursor{
+			br:        br,
 			remaining: run.count - lo,
 		}
 		if err := d.advance(cursor); err != nil {
+			br.Reset(nil)
+			liveDiskReaders.Put(br)
 			return err
 		}
 		cursors = append(cursors, cursor)

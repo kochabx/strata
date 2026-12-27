@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/kochabx/strata/internal/content"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -24,8 +25,77 @@ type FrameCache struct {
 	ttl                           time.Duration
 	now                           func() time.Time
 	shards                        []frameCacheShard
+	disk                          *diskBlockCache
 	loadSlots                     chan struct{}
 	loads, waiters, inflightBytes atomic.Int64
+
+	indexMu      sync.Mutex
+	indexOrder   *list.List
+	indexEntries map[string]*list.Element
+}
+
+const maxCachedIndexes = 1024
+
+type cachedArchiveIndex struct {
+	key     string
+	frames  []content.Frame
+	blooms  []content.Bloom
+	expires time.Time
+}
+
+// GetIndex returns a cached parsed seek table and per-frame Bloom filters for object.
+func (c *FrameCache) GetIndex(object string) ([]content.Frame, []content.Bloom, bool) {
+	if c == nil || c.indexEntries == nil {
+		return nil, nil, false
+	}
+	now := c.now()
+	c.indexMu.Lock()
+	defer c.indexMu.Unlock()
+	el := c.indexEntries[object]
+	if el == nil {
+		return nil, nil, false
+	}
+	entry := el.Value.(*cachedArchiveIndex)
+	if !now.Before(entry.expires) {
+		c.indexOrder.Remove(el)
+		delete(c.indexEntries, object)
+		return nil, nil, false
+	}
+	c.indexOrder.MoveToFront(el)
+	return entry.frames, entry.blooms, true
+}
+
+// PutIndex caches a parsed seek table and per-frame Bloom filters for object.
+func (c *FrameCache) PutIndex(object string, frames []content.Frame, blooms []content.Bloom) {
+	if c == nil || len(frames) == 0 {
+		return
+	}
+	expires := c.now().Add(c.ttl)
+	c.indexMu.Lock()
+	defer c.indexMu.Unlock()
+	if c.indexEntries == nil {
+		c.indexOrder = list.New()
+		c.indexEntries = make(map[string]*list.Element, 64)
+	}
+	if el := c.indexEntries[object]; el != nil {
+		entry := el.Value.(*cachedArchiveIndex)
+		entry.frames = frames
+		entry.blooms = blooms
+		entry.expires = expires
+		c.indexOrder.MoveToFront(el)
+		return
+	}
+	c.indexEntries[object] = c.indexOrder.PushFront(&cachedArchiveIndex{
+		key:     object,
+		frames:  frames,
+		blooms:  blooms,
+		expires: expires,
+	})
+	for c.indexOrder.Len() > maxCachedIndexes {
+		back := c.indexOrder.Back()
+		entry := c.indexOrder.Remove(back).(*cachedArchiveIndex)
+		delete(c.indexEntries, entry.key)
+	}
 }
 
 type frameCacheShard struct {
@@ -54,12 +124,22 @@ func NewFrameCache(maxBytes int64, ttl time.Duration) *FrameCache {
 	return newFrameCache(maxBytes, ttl, cacheBlockBytes)
 }
 
+// NewFrameCacheWithDisk constructs a two-tier cache: L1 memory LRU backed by
+// an optional ephemeral L2 local disk LRU.
+func NewFrameCacheWithDisk(maxBytes int64, ttl time.Duration, diskPath string, diskMaxBytes int64) *FrameCache {
+	c := NewFrameCache(maxBytes, ttl)
+	if c != nil && diskPath != "" && diskMaxBytes > 0 {
+		c.disk = newDiskBlockCache(diskPath, diskMaxBytes)
+	}
+	return c
+}
+
 func newFrameCache(maxBytes int64, ttl time.Duration, blockBytes int64) *FrameCache {
 	if maxBytes <= 0 || ttl <= 0 {
 		return nil
 	}
 	count := min(max(maxBytes/(4*blockBytes), 1), 16)
-	slots := min(max(maxBytes/blockBytes, 1), 16)
+	slots := min(max(maxBytes/blockBytes, 1), 64)
 	c := &FrameCache{blockBytes: blockBytes, ttl: ttl, now: time.Now, shards: make([]frameCacheShard, count), loadSlots: make(chan struct{}, slots)}
 	for i := range c.shards {
 		c.shards[i] = frameCacheShard{maxBytes: maxBytes / count, order: list.New(), entries: make(map[blockKey]*list.Element), loading: make(map[blockKey]*inflight)}
@@ -79,6 +159,22 @@ func (c *FrameCache) Stats() (hits, misses, bytes int64) {
 		shard.mu.Unlock()
 	}
 	return hits, misses, bytes
+}
+
+// DiskStats reports L2 disk cache hits, misses and used bytes.
+func (c *FrameCache) DiskStats() (hits, misses, bytes int64) {
+	if c == nil || c.disk == nil {
+		return 0, 0, 0
+	}
+	return c.disk.stats()
+}
+
+// Close flushes and stops any background L2 disk cache workers.
+func (c *FrameCache) Close() {
+	if c == nil || c.disk == nil {
+		return
+	}
+	c.disk.Close()
 }
 
 // LoadStats reports backing reads, merged waiters, evictions and active bytes.
@@ -224,6 +320,11 @@ func (r *cachedReaderAt) block(ctx context.Context, index int64) ([]byte, error)
 				shard.finish(key, call, nil, errCachePanic, r.cache.now().Add(r.cache.ttl))
 			}
 		}()
+		if diskData, ok := r.cache.disk.get(key, r.cache.now()); ok {
+			finished = true
+			shard.finish(key, call, diskData, nil, r.cache.now().Add(r.cache.ttl))
+			return diskData, nil
+		}
 		select {
 		case r.cache.loadSlots <- struct{}{}:
 		case <-ctx.Done():
@@ -253,8 +354,12 @@ func (r *cachedReaderAt) block(ctx context.Context, index int64) ([]byte, error)
 		} else {
 			err = nil
 		}
+		expires := r.cache.now().Add(r.cache.ttl)
+		if err == nil && r.cache.disk != nil {
+			r.cache.disk.put(key, data, expires)
+		}
 		finished = true
-		shard.finish(key, call, data, err, r.cache.now().Add(r.cache.ttl))
+		shard.finish(key, call, data, err, expires)
 		return data, err
 	}
 }

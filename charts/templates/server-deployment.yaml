@@ -41,6 +41,12 @@ spec:
         ports:
         - name: http
           containerPort: 8080
+        startupProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 5
+          failureThreshold: 12
         readinessProbe:
           httpGet:
             path: /ready
@@ -60,8 +66,13 @@ spec:
         - name: config
           mountPath: /etc/strata
           readOnly: true
+        - name: cache
+          mountPath: /var/cache/strata
       volumes:
       - name: config
         configMap:
           name: {{ include "strata.fullname" . }}-server
+      - name: cache
+        emptyDir:
+          sizeLimit: {{ .Values.server.cacheSizeLimit | default "10Gi" }}
 {{- end }}

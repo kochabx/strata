@@ -46,7 +46,7 @@ func TestScheduledRunYieldsWhenDiskPressureWaitingUnderActiveLock(t *testing.T) 
 	// Simulate a DiskPressure caller that incremented diskPressureWaiting after
 	// Scheduled passed the pre-lock check.
 	s.diskPressureWaiting.Store(1)
-	_, err = s.Run(t.Context(), &Command{Mode: strata.ArchiveModeScheduled})
+	_, err = s.Run(t.Context(), &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy()})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run(Scheduled) with diskPressureWaiting=1 err = %v, want context.Canceled", err)
 	}

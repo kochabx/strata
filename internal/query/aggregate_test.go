@@ -20,7 +20,7 @@ type aggregateTimeoutReader struct {
 }
 
 func (r aggregateTimeoutReader) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	if off >= 64<<10 && r.blocked.CompareAndSwap(false, true) {
+	if off >= 256<<10 && r.blocked.CompareAndSwap(false, true) {
 		<-ctx.Done()
 		return 0, ctx.Err()
 	}
@@ -41,27 +41,27 @@ type aggregateTimeoutStore struct {
 	blocked *atomic.Bool
 }
 
-func (s aggregateTimeoutStore) Open(ctx context.Context, source, name string) (HotFile, error) {
+func (s aggregateTimeoutStore) Open(ctx context.Context, source, name string) (LiveFile, error) {
 	f, err := s.dirStore.Open(ctx, source, name)
 	if err != nil {
 		return nil, err
 	}
-	return aggregateTimeoutHotFile{f.(osHotFile), s.blocked}, nil
+	return aggregateTimeoutHotFile{f.(osLiveFile), s.blocked}, nil
 }
 
 type aggregateTimeoutHotFile struct {
-	osHotFile
+	osLiveFile
 	blocked *atomic.Bool
 }
 
 func (f aggregateTimeoutHotFile) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	return (aggregateTimeoutReader{f.osHotFile, f.blocked}).ReadAtContext(ctx, p, off)
+	return (aggregateTimeoutReader{f.osLiveFile, f.blocked}).ReadAtContext(ctx, p, off)
 }
 
 func TestAggregateResumesTimedOutFile(t *testing.T) {
 	for _, scope := range []strata.Scope{strata.ScopeLive, strata.ScopeArchived, strata.ScopeAll} {
 		t.Run(string(scope), func(t *testing.T) {
-			const pairs = 6000
+			const pairs = 12000
 			a, b := "{\"status\":\"a\"}\n", "{\"status\":\"b\"}\n"
 			log := []byte(strings.Repeat(a+b, pairs) + strings.TrimSpace(a))
 			other := []byte(b)
@@ -84,7 +84,7 @@ func TestAggregateResumesTimedOutFile(t *testing.T) {
 					Object:   strata.ArchivedObject{Key: "only", Size: int64(len(archivedOnly)), Compressed: true}},
 			}}
 			router := NewRouter(Config{ScanChunkBytes: 16 << 10, ScanChunkTimeout: 150 * time.Millisecond}, Deps{
-				Nodes:    NewLocalNodes(NewLocal("m1", aggregateTimeoutStore{store, &blocked})),
+				Nodes:    NewDirectNodes(NewNodeReader("m1", aggregateTimeoutStore{store, &blocked})),
 				Archives: archives,
 				Objects:  aggregateTimeoutObjects{map[string][]byte{"a": log, "only": archivedOnly}, &blocked},
 			})

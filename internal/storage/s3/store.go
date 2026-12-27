@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -91,9 +92,13 @@ func NewFromClient(client *awss3.Client, cfg Config) (*Store, error) {
 // NewClient creates a shared AWS S3 client with tuned HTTP connection pooling and timeouts.
 func NewClient(ctx context.Context, cfg Config) (*awss3.Client, error) {
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
 		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   64,
+		MaxIdleConnsPerHost:   128,
 		MaxConnsPerHost:       128,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -160,25 +165,35 @@ func (s *Store) Put(ctx context.Context, key string, reader io.Reader, metadata 
 	return nil
 }
 
-// abortKeyUploads performs a best-effort multipart abort when an upload context is canceled.
+// abortKeyUploads performs a best-effort paginated multipart abort when an upload context is canceled.
 func (s *Store) abortKeyUploads(ctx context.Context, key string) {
 	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
 	defer cancel()
-	listed, err := s.client.ListMultipartUploads(abortCtx, &awss3.ListMultipartUploadsInput{
-		Bucket: aws.String(s.bucket),
-		Prefix: aws.String(key),
-	})
-	if err != nil {
-		return
-	}
-	for _, u := range listed.Uploads {
-		if aws.ToString(u.Key) == key && u.UploadId != nil {
-			_, _ = s.client.AbortMultipartUpload(abortCtx, &awss3.AbortMultipartUploadInput{
-				Bucket:   aws.String(s.bucket),
-				Key:      u.Key,
-				UploadId: u.UploadId,
-			})
+	var keyMarker, uploadIDMarker *string
+	for {
+		listed, err := s.client.ListMultipartUploads(abortCtx, &awss3.ListMultipartUploadsInput{
+			Bucket:         aws.String(s.bucket),
+			Prefix:         aws.String(key),
+			KeyMarker:      keyMarker,
+			UploadIdMarker: uploadIDMarker,
+		})
+		if err != nil {
+			return
 		}
+		for _, u := range listed.Uploads {
+			if aws.ToString(u.Key) == key && u.UploadId != nil {
+				_, _ = s.client.AbortMultipartUpload(abortCtx, &awss3.AbortMultipartUploadInput{
+					Bucket:   aws.String(s.bucket),
+					Key:      u.Key,
+					UploadId: u.UploadId,
+				})
+			}
+		}
+		if !aws.ToBool(listed.IsTruncated) {
+			return
+		}
+		keyMarker = listed.NextKeyMarker
+		uploadIDMarker = listed.NextUploadIdMarker
 	}
 }
 

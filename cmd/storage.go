@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kochabx/strata/internal/app"
+	"github.com/kochabx/strata/internal/output"
 	"github.com/spf13/cobra"
 )
 
@@ -255,7 +256,9 @@ func uploadFilter(prefix string, age time.Duration, now time.Time) (app.UploadFi
 
 func writeStorageJSON(cmd *cobra.Command, value any) error {
 	enc := newResultEncoder(cmd)
-	enc.SetIndent("", "  ")
+	if format, _ := cmd.Flags().GetString(flagOutput); format != output.FormatNDJSON {
+		enc.SetIndent("", "  ")
+	}
 	return enc.Encode(value)
 }
 

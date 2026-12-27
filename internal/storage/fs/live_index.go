@@ -11,40 +11,40 @@ import (
 )
 
 const (
-	hotIndexTTL          = 2 * time.Second
-	hotIndexMaxFiles     = 100000
-	hotIndexMaxNameBytes = 16 << 20
-	hotBuildTimeout      = 30 * time.Second
+	liveIndexTTL          = 2 * time.Second
+	liveIndexMaxFiles     = 100000
+	liveIndexMaxNameBytes = 16 << 20
+	liveBuildTimeout      = 30 * time.Second
 )
 
-// hotIndex caches a source's directory listing for hotIndexTTL. An unsuccessful
+// liveIndex caches a source's directory listing for liveIndexTTL. An unsuccessful
 // refresh falls back to walking the source and is never published.
-type hotIndex struct {
+type liveIndex struct {
 	mu         sync.Mutex
 	now        func() time.Time
 	closed     bool
-	files      []hotIndexEntry
-	disk       *hotDiskIndex
+	files      []liveIndexEntry
+	disk       *liveDiskIndex
 	expires    time.Time
 	refreshing chan struct{}
 	diskTimer  *time.Timer
 	diskUntil  time.Time
 }
 
-type hotIndexEntry struct {
+type liveIndexEntry struct {
 	name       string
 	size, born int64
 	modified   time.Time
 }
 
-func (i *hotIndex) clock() time.Time {
+func (i *liveIndex) clock() time.Time {
 	if i.now != nil {
 		return i.now()
 	}
 	return time.Now()
 }
 
-func (i *hotIndex) close() error {
+func (i *liveIndex) close() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.closed = true
@@ -63,8 +63,8 @@ func (i *hotIndex) close() error {
 	return err
 }
 
-func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.LocalFilesRequest, yield func(strata.FileInfo, error) bool) bool {
-	prefix := strata.LocalFileCursor(source, "")
+func (h *LiveFiles) indexedSource(ctx context.Context, source string, req strata.NodeFilesRequest, yield func(strata.FileInfo, error) bool) bool {
+	prefix := strata.LiveFileCursor(source, "")
 	after, sameSource := strings.CutPrefix(req.After, prefix)
 	if !sameSource {
 		if prefix < req.After {
@@ -72,13 +72,13 @@ func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.
 		}
 		after = ""
 	}
-	files, disk := h.snapshot(ctx, source, hotIndexMaxFiles, req.After != "")
+	files, disk := h.snapshot(ctx, source, liveIndexMaxFiles, req.After != "")
 	if files == nil && disk == nil {
-		return h.listSourceWithWalk(ctx, source, req, yield, walkHotIndex)
+		return h.listSourceWithWalk(ctx, source, req, yield, walkLiveIndex)
 	}
 	remaining := req.Limit
 	keepGoing := true
-	visit := func(f hotIndexEntry) bool {
+	visit := func(f liveIndexEntry) bool {
 		if req.Name != "" && f.name != req.Name || !strings.Contains(f.name, req.Contains) || !req.TimeRange.Overlaps(f.born, f.modified.Unix()) {
 			return true
 		}
@@ -93,7 +93,7 @@ func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.
 		}
 		return keepGoing
 	}
-	start, found := slices.BinarySearchFunc(files, after, func(f hotIndexEntry, name string) int {
+	start, found := slices.BinarySearchFunc(files, after, func(f liveIndexEntry, name string) int {
 		return strings.Compare(f.name, name)
 	})
 	if found {
@@ -110,20 +110,20 @@ func (h *HotFiles) indexedSource(ctx context.Context, source string, req strata.
 	return keepGoing
 }
 
-func (f hotIndexEntry) file(source string) strata.FileInfo {
+func (f liveIndexEntry) file(source string) strata.FileInfo {
 	return strata.FileInfo{Location: strata.LocationLive, Source: source, Name: f.name, Size: f.size, BirthTime: f.born, ModifyTime: f.modified}
 }
 
 // retainDisk is called with the index locked. Only the owner descriptor is
 // closed at expiration; active readers own duplicated descriptors.
-func (i *hotIndex) retainDisk() {
-	i.diskUntil = i.clock().Add(hotDiskIdle)
+func (i *liveIndex) retainDisk() {
+	i.diskUntil = i.clock().Add(liveDiskIdle)
 	if i.diskTimer == nil {
-		i.diskTimer = time.AfterFunc(hotDiskIdle, i.expireDisk)
+		i.diskTimer = time.AfterFunc(liveDiskIdle, i.expireDisk)
 	}
 }
 
-func (i *hotIndex) expireDisk() {
+func (i *liveIndex) expireDisk() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.closed {
@@ -142,7 +142,7 @@ func (i *hotIndex) expireDisk() {
 	}
 }
 
-func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, continuing bool) ([]hotIndexEntry, *hotDiskIndex) {
+func (h *LiveFiles) snapshot(ctx context.Context, source string, maxFiles int, continuing bool) ([]liveIndexEntry, *liveDiskIndex) {
 	index := h.indexes[source]
 	for ctx.Err() == nil {
 		index.mu.Lock()
@@ -171,6 +171,13 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			return files, nil
 		}
 		if pending := index.refreshing; pending != nil {
+			// Stale-while-revalidate: serve existing snapshot immediately rather
+			// than blocking concurrent callers during a background rebuild.
+			if index.files != nil {
+				files := index.files
+				index.mu.Unlock()
+				return files, nil
+			}
 			index.mu.Unlock()
 			select {
 			case <-pending:
@@ -187,7 +194,7 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 		if base == nil {
 			base = context.Background()
 		}
-		buildCtx, cancelBuild := context.WithTimeout(base, hotBuildTimeout)
+		buildCtx, cancelBuild := context.WithTimeout(base, liveBuildTimeout)
 		files, disk := h.buildSnapshot(buildCtx, source, maxFiles)
 		valid := buildCtx.Err() == nil
 		cancelBuild()
@@ -202,7 +209,7 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			index.mu.Unlock()
 			return nil, nil
 		}
-		var reader *hotDiskIndex
+		var reader *liveDiskIndex
 		if valid && disk != nil {
 			var borrowErr error
 			reader, borrowErr = disk.borrow()
@@ -219,7 +226,7 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 			}
 			index.disk = disk
 			index.files = files
-			index.expires = now.Add(hotIndexTTL)
+			index.expires = now.Add(liveIndexTTL)
 			if disk != nil {
 				index.retainDisk()
 			} else {
@@ -240,15 +247,15 @@ func (h *HotFiles) snapshot(ctx context.Context, source string, maxFiles int, co
 	return nil, nil
 }
 
-func (h *HotFiles) buildSnapshot(ctx context.Context, source string, maxFiles int) ([]hotIndexEntry, *hotDiskIndex) {
-	files := []hotIndexEntry{}
-	var disk *hotDiskIndex
+func (h *LiveFiles) buildSnapshot(ctx context.Context, source string, maxFiles int) ([]liveIndexEntry, *liveDiskIndex) {
+	files := []liveIndexEntry{}
+	var disk *liveDiskIndex
 	nameBytes := 0
-	complete := h.listSourceWithWalk(ctx, source, strata.LocalFilesRequest{}, func(f strata.FileInfo, err error) bool {
+	complete := h.listSourceWithWalk(ctx, source, strata.NodeFilesRequest{}, func(f strata.FileInfo, err error) bool {
 		if err != nil {
 			return false
 		}
-		if len(files) >= maxFiles || nameBytes+len(f.Name) > hotIndexMaxNameBytes {
+		if len(files) >= maxFiles || nameBytes+len(f.Name) > liveIndexMaxNameBytes {
 			if disk == nil {
 				disk, err = h.newDiskIndex()
 				if err != nil {
@@ -262,13 +269,13 @@ func (h *HotFiles) buildSnapshot(ctx context.Context, source string, maxFiles in
 			files = files[:0]
 			nameBytes = 0
 		}
-		files = append(files, hotIndexEntry{f.Name, f.Size, f.BirthTime, f.ModifyTime})
+		files = append(files, liveIndexEntry{f.Name, f.Size, f.BirthTime, f.ModifyTime})
 		nameBytes += len(f.Name)
 		return true
-	}, walkHotIndex)
+	}, walkLiveIndex)
 	if complete && ctx.Err() == nil {
 		if disk == nil {
-			slices.SortFunc(files, func(a, b hotIndexEntry) int { return strings.Compare(a.name, b.name) })
+			slices.SortFunc(files, func(a, b liveIndexEntry) int { return strings.Compare(a.name, b.name) })
 			return files, nil
 		}
 		if disk.appendRun(ctx, files) == nil {

@@ -55,7 +55,7 @@ func checkSchema(ctx context.Context, q schemaChecker) error {
 	rows, err := q.Query(ctx, `SELECT
  a.id,a.machine_id,a.source_name,a.display_group,a.name,a.fingerprint,
  a.meta_size,a.meta_birth_time,a.meta_modify_time,a.meta_change_time,a.meta_access_time,
- a.object_key,a.object_size,a.object_compressed,a.object_availability,a.object_checked_at,a.object_expires_at,
+ a.object_key,a.object_size,a.object_compressed,a.bloom,a.object_availability,a.object_checked_at,a.object_expires_at,
  a.state,a.lease_token,a.lease_until,a.created_at,a.updated_at,
  j.id,j.machine_id,j.status,j.updated_at,j.payload,
  r.id,r.task_id,r.phase,r.machine_id,r.source_name,r.name,r.path,r.fingerprint,r.object_key,

@@ -47,7 +47,7 @@ func runTestService(t *testing.T) (*Service, *workerObjectStore, func(string) *C
 		if err := os.WriteFile(path, []byte(name), 0600); err != nil {
 			t.Fatal(err)
 		}
-		return &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}
+		return &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}
 	}
 	return service, store, command
 }
@@ -222,7 +222,7 @@ func TestDiskArchiveReturnsExecutionSpaceBaseline(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		summary, err := s.Run(t.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "default", DiskLowWatermark: 70})
+		summary, err := s.Run(t.Context(), &Command{Trigger: strata.TriggerDiskPressure, Policy: strata.DiskPressurePolicy(), SourceName: "default", DiskLowWatermark: 70})
 		done <- outcome{summary, err}
 	}()
 	expectWorkerStart(t, store, "candidate.log")
@@ -244,7 +244,7 @@ func TestDiskArchiveRecheckFailureDoesNotBlockNextTask(t *testing.T) {
 	s, store, command := runTestService(t)
 	failure := errors.New("statfs failed")
 	s.diskUsage = func(string) (*strata.DiskUsage, error) { return nil, failure }
-	if _, err := s.Run(t.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "default", DiskLowWatermark: 70}); !errors.Is(err, failure) {
+	if _, err := s.Run(t.Context(), &Command{Trigger: strata.TriggerDiskPressure, Policy: strata.DiskPressurePolicy(), SourceName: "default", DiskLowWatermark: 70}); !errors.Is(err, failure) {
 		t.Fatalf("recheck error=%v", err)
 	}
 	if n := s.DiskChecks(); n != 1 {
@@ -269,7 +269,7 @@ func TestDiskRecheckCancellationDoesNotCompleteTheJob(t *testing.T) {
 		cancel()
 		return &strata.DiskUsage{UsedPercent: 65, Available: 500}, nil
 	}
-	summary, err := s.Run(ctx, &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "default", DiskLowWatermark: 70})
+	summary, err := s.Run(ctx, &Command{Trigger: strata.TriggerDiskPressure, Policy: strata.DiskPressurePolicy(), SourceName: "default", DiskLowWatermark: 70})
 	if !errors.Is(err, context.Canceled) || summary == nil {
 		t.Fatalf("canceled recheck result=%+v error=%v", summary, err)
 	}
@@ -414,7 +414,7 @@ func TestDiskArchiveRechecksAfterWaitingAndSkipsRecoveredPressure(t *testing.T) 
 	first := launchRun(s, t.Context(), command("active.log"))
 	expectWorkerStart(t, store, "active.log")
 	command("candidate.log")
-	disk := launchRun(s, t.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "default", DiskLowWatermark: 70})
+	disk := launchRun(s, t.Context(), &Command{Trigger: strata.TriggerDiskPressure, Policy: strata.DiskPressurePolicy(), SourceName: "default", DiskLowWatermark: 70})
 	used.Store(65)
 	store.release <- struct{}{}
 	if result := receiveRun(t, first); result.err != nil {
@@ -436,7 +436,7 @@ func TestScheduledRunYieldsToWaitingDiskPressure(t *testing.T) {
 
 	s.diskPressureWaiting.Store(1)
 	defer s.diskPressureWaiting.Store(0)
-	scheduled := launchRun(s, t.Context(), &Command{Mode: strata.ArchiveModeScheduled})
+	scheduled := launchRun(s, t.Context(), &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy()})
 	time.Sleep(15 * time.Millisecond)
 	store.release <- struct{}{}
 	if result := receiveRun(t, first); result.err != nil {

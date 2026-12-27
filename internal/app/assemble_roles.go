@@ -28,7 +28,7 @@ func initializeApp(ctx context.Context, path string) (*app.Application, func(), 
 	}
 	metrics := provideRuntimeMetrics(cfg.Sources, deps.backend.repository)
 	queryCfg := provideQueryConfig(cfg.Query, cfg.Sources, redactor)
-	router := provideStandaloneRouter(queryCfg, cfg.Mode, deps.local, deps.backend.repository, deps.backend.store, deps.service)
+	router := provideStandaloneRouter(queryCfg, cfg.Mode, deps.reader, deps.backend.repository, deps.backend.store, deps.service)
 	http := api.NewHTTPServer(provideRunHTTPConfig(cfg, deps.backend.db, metrics, router, deps.service), provideFileHandler(router))
 	return finishWorkerApplication(cfg.Mode, cfg.Archive, cfg.Sources, deps, metrics, http, cleanup)
 }
@@ -56,9 +56,9 @@ func finishWorkerApplication(mode strata.Mode, archive config.Archive, sources [
 			cleanup()
 			return nil, nil, scheduleErr
 		}
-		application, err = newArchiveWorkerApplication(archive, deps.backend.db, metrics, deps.localClose, deps.service, tasks, deps.agent, http)
+		application, err = newArchiveWorkerApplication(archive, deps.backend.db, metrics, deps.liveClose, deps.service, tasks, deps.agent, http)
 	} else {
-		application, err = newOnlineWorkerApplication(metrics, deps.localClose, deps.agent, http)
+		application, err = newOnlineWorkerApplication(metrics, deps.liveClose, deps.agent, http)
 	}
 	if err != nil {
 		cleanup()
@@ -69,14 +69,14 @@ func finishWorkerApplication(mode strata.Mode, archive config.Archive, sources [
 
 // agentDependencies are shared by the standalone and dedicated ingest roles.
 type agentDependencies struct {
-	backend    archiveBackend
-	service    *ingest.Service
-	local      *query.Local
-	localClose *localCloser
-	agent      *clusterAgent
+	backend   archiveBackend
+	service   *ingest.Service
+	reader    *query.NodeReader
+	liveClose *liveCloser
+	agent     *clusterAgent
 }
 
-func assembleAgent(ctx context.Context, mode strata.Mode, db config.Database, storage config.Storage, archive config.Archive, sources []config.Source, clusterCfg config.Cluster, limit hotReadLimit) (agentDependencies, func(), error) {
+func assembleAgent(ctx context.Context, mode strata.Mode, db config.Database, storage config.Storage, archive config.Archive, sources []config.Source, clusterCfg config.Cluster, limit liveReadLimit) (agentDependencies, func(), error) {
 	id, err := provideMachineID()
 	if err != nil {
 		return agentDependencies{}, nil, err
@@ -92,15 +92,15 @@ func assembleAgent(ctx context.Context, mode strata.Mode, db config.Database, st
 		}
 		nodes = backend.repository
 	}
-	local, closeLocal := provideLocal(mode, id, sources, limit)
-	lc := &localCloser{close: closeLocal}
-	agent, err := provideClusterAgent(mode, clusterCfg, id, local, sources, nodes)
+	reader, closeReader := provideNodeReader(mode, id, sources, limit)
+	lc := &liveCloser{close: closeReader}
+	agent, err := provideClusterAgent(mode, clusterCfg, id, reader, sources, nodes)
 	if err != nil {
 		_ = lc.Stop(context.Background())
 		cleanup()
 		return agentDependencies{}, nil, err
 	}
-	return agentDependencies{backend: backend, service: service, local: local, localClose: lc, agent: agent}, func() {
+	return agentDependencies{backend: backend, service: service, reader: reader, liveClose: lc, agent: agent}, func() {
 		_ = lc.Stop(context.Background())
 		cleanup()
 	}, nil

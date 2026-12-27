@@ -14,7 +14,7 @@ import (
 func TestEndpointDiscovery(t *testing.T) {
 	agent := func(id string) *Server {
 		t.Helper()
-		srv, err := NewServer(ServerConfig{Address: "127.0.0.1:0", Token: token, MachineID: id, Sources: []string{"api"}, Version: "test"}, &fakeLocal{name: id + ".log"})
+		srv, err := NewServer(ServerConfig{Address: "127.0.0.1:0", Token: token, MachineID: id, Sources: []string{"api"}, Version: "test"}, &fakeNodeReader{name: id + ".log"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +60,7 @@ func TestEndpointDiscovery(t *testing.T) {
 		nodes[1].InstanceID == "" || nodes[1].Version != "test" || !slices.Equal(nodes[1].Sources, []string{"api"}) {
 		t.Fatalf("nodes=%+v err=%v", nodes, err)
 	}
-	listing, err := client.Files(t.Context(), "dns", strata.LocalFilesRequest{Source: "api"})
+	listing, err := client.Files(t.Context(), "dns", strata.NodeFilesRequest{Source: "api"})
 	files, warnings := listing.Files, listing.Warnings
 	if err != nil || len(warnings) != 0 || len(files) != 1 || files[0].Name != "dns.log" || lookups != 1 {
 		t.Fatalf("files=%+v warnings=%+v lookups=%d err=%v", files, warnings, lookups, err)

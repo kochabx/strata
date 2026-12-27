@@ -28,7 +28,7 @@ func (s *Service) runArchive(ctx context.Context, id string, command *Command) (
 	defer func() {
 		s.observations.record(command.SourceName, result.Stats, time.Since(started), resultErr)
 	}()
-	if command.Mode == strata.ArchiveModeDiskPressure {
+	if command.Policy.StopAtWatermark {
 		disk, err := s.recheckDiskPressure(command)
 		result.Disk = disk
 		if canceled := ctx.Err(); canceled != nil {

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/kochabx/strata/internal/strata"
 )
 
@@ -87,6 +88,26 @@ func buildFilterWhere(c strata.Filter) (*whereBuilder, error) {
 	return w, nil
 }
 
+// appendBloomWhere pushes 4-gram Bloom pruning into PostgreSQL while failing
+// open for rows with a missing or differently sized filter.
+func appendBloomWhere(w *whereBuilder, probes []strata.BloomProbe) {
+	if len(probes) == 0 {
+		return
+	}
+	var b strings.Builder
+	args := make([]any, 0, len(probes)*2)
+	b.WriteString("(bloom IS NULL OR octet_length(bloom) <> 4096 OR (")
+	for i, p := range probes {
+		if i > 0 {
+			b.WriteString(" AND ")
+		}
+		fmt.Fprintf(&b, "(get_byte(bloom, $%d) & $%d) = $%d", i*2+1, i*2+2, i*2+2)
+		args = append(args, p.Offset, int(p.Mask))
+	}
+	b.WriteString("))")
+	w.add(b.String(), args...)
+}
+
 func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page strata.PageRequest) (strata.Page, error) {
 	if err := page.Validate(); err != nil {
 		return strata.Page{}, err
@@ -104,10 +125,13 @@ func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page str
 			w.add(archiveCursorSQL, cursor.BirthTime, cursor.ID)
 		}
 	}
+	if len(page.BloomProbes) > 0 {
+		appendBloomWhere(w, page.BloomProbes)
+	}
 	limit := page.EffectiveLimit()
 	limitArg := len(w.args) + 1
 	sql := fmt.Sprintf("SELECT %s FROM archives WHERE %s ORDER BY meta_birth_time DESC, id DESC LIMIT $%d",
-		archiveColumns, w.sql(), limitArg)
+		archiveColumnsNoBloom, w.sql(), limitArg)
 	args := append(w.args, limit+1)
 
 	rows, err := d.pool.Query(ctx, sql, args...)
@@ -139,7 +163,7 @@ func (d *Repository) Query(ctx context.Context, criteria strata.Filter, page str
 // FindByID returns one committed archive.
 func (d *Repository) FindByID(ctx context.Context, id int64) (*strata.File, error) {
 	row := d.pool.QueryRow(ctx,
-		`SELECT `+archiveColumns+` FROM archives WHERE id = $1 AND `+committedArchiveSQL,
+		`SELECT `+archiveColumnsNoBloom+` FROM archives WHERE id = $1 AND `+committedArchiveSQL,
 		id,
 	)
 	f, err := scanFile(row)
@@ -173,27 +197,33 @@ func (d *Repository) MatchingCopies(ctx context.Context, filter strata.Filter, k
 		return nil, err
 	}
 	baseSQL := base.sql()
-	for batch := range slices.Chunk(keys, 500) {
-		machines := make([]string, len(batch))
-		sources := make([]string, len(batch))
-		names := make([]string, len(batch))
-		fps := make([]string, len(batch))
-		for i, key := range batch {
+	argIdx := len(base.args)
+	sql := fmt.Sprintf(
+		`SELECT machine_id, source_name, name, fingerprint FROM archives
+		 WHERE %s AND (machine_id, source_name, name, fingerprint) IN (
+		     SELECT * FROM unnest($%d::text[], $%d::text[], $%d::text[], $%d::text[])
+		 )`,
+		baseSQL, argIdx+1, argIdx+2, argIdx+3, argIdx+4,
+	)
+	var batch pgx.Batch
+	for chunk := range slices.Chunk(keys, 500) {
+		machines := make([]string, len(chunk))
+		sources := make([]string, len(chunk))
+		names := make([]string, len(chunk))
+		fps := make([]string, len(chunk))
+		for i, key := range chunk {
 			machines[i] = key.MachineID
 			sources[i] = key.SourceName
 			names[i] = key.Name
 			fps[i] = key.Fingerprint
 		}
-		argIdx := len(base.args)
-		sql := fmt.Sprintf(
-			`SELECT machine_id, source_name, name, fingerprint FROM archives
-			 WHERE %s AND (machine_id, source_name, name, fingerprint) IN (
-			     SELECT * FROM unnest($%d::text[], $%d::text[], $%d::text[], $%d::text[])
-			 )`,
-			baseSQL, argIdx+1, argIdx+2, argIdx+3, argIdx+4,
-		)
 		args := append(slices.Clone(base.args), machines, sources, names, fps)
-		rows, err := d.pool.Query(ctx, sql, args...)
+		batch.Queue(sql, args...)
+	}
+	br := d.pool.SendBatch(ctx, &batch)
+	defer br.Close()
+	for range batch.Len() {
+		rows, err := br.Query()
 		if err != nil {
 			return nil, queryError(ctx, err)
 		}

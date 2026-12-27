@@ -16,7 +16,7 @@ func TestSubmitRejectsCanceledAdmission(t *testing.T) {
 	defer service.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := service.Run(ctx, &Command{Mode: strata.ArchiveModeScheduled}); !errors.Is(err, context.Canceled) {
+	if _, err := service.Run(ctx, &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy()}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled admission=%v", err)
 	}
 }

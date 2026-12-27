@@ -19,14 +19,14 @@ import (
 
 const restartMachine = "restart-agent"
 
-type restartFixtureStore struct{ *fs.HotFiles }
+type restartFixtureStore struct{ *fs.LiveFiles }
 
-func (s restartFixtureStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
-	return s.HotFiles.Open(ctx, source, name)
+func (s restartFixtureStore) Open(ctx context.Context, source, name string) (query.LiveFile, error) {
+	return s.LiveFiles.Open(ctx, source, name)
 }
 
-func (s restartFixtureStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
-	return s.HotFiles.OpenLeased(ctx, source, name, identity)
+func (s restartFixtureStore) OpenLeased(ctx context.Context, source, name, identity string) (query.LiveFile, error) {
+	return s.LiveFiles.OpenLeased(ctx, source, name, identity)
 }
 
 func TestSnapshotRestartAgentHelper(t *testing.T) {
@@ -34,11 +34,11 @@ func TestSnapshotRestartAgentHelper(t *testing.T) {
 	if root == "" {
 		t.Skip("started by TestFileCursorContinuesAfterRestartedAgent")
 	}
-	store := restartFixtureStore{fs.NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: root}}, 0)}
+	store := restartFixtureStore{fs.NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: root}}, 0)}
 	srv, err := NewServer(ServerConfig{
 		Address: os.Getenv("STRATA_TEST_RESTART_AGENT_ADDR"), Token: token,
 		MachineID: restartMachine, InstanceID: os.Getenv("STRATA_TEST_RESTART_AGENT_ID"), Sources: []string{"logs"},
-	}, query.NewLocal(restartMachine, store))
+	}, query.NewNodeReader(restartMachine, store))
 	if err != nil {
 		t.Fatal(err)
 	}

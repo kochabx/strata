@@ -148,8 +148,15 @@ func (s *Service) uploadReservedFile(
 	return false, nil
 }
 
+type uploadedCommitter interface {
+	CommitUploaded(ctx context.Context, entry *strata.ArchiveReservation) error
+}
+
 func (s *Service) commitFile(ctx context.Context, reservation *strata.ArchiveReservation, markUploaded bool) error {
 	if markUploaded {
+		if fast, ok := s.repo.(uploadedCommitter); ok {
+			return fast.CommitUploaded(ctx, reservation)
+		}
 		if err := s.repo.MarkUploaded(ctx, reservation); err != nil {
 			return err
 		}

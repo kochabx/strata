@@ -9,14 +9,52 @@ import (
 	"time"
 )
 
-// ArchiveMode selects readiness and admission rules for an archive request.
-type ArchiveMode string
+// ArchiveTrigger identifies what initiated an archive run (audit/logging only).
+type ArchiveTrigger string
 
 const (
-	ArchiveModeOnDemand     ArchiveMode = "on-demand"
-	ArchiveModeScheduled    ArchiveMode = "scheduled"
-	ArchiveModeDiskPressure ArchiveMode = "disk-pressure"
+	TriggerManual       ArchiveTrigger = "manual"
+	TriggerScheduled    ArchiveTrigger = "scheduled"
+	TriggerDiskPressure ArchiveTrigger = "disk-pressure"
 )
+
+// ArchivePolicy defines the orthogonal runtime rules for one archive run.
+// Its zero value matches ManualPolicy.
+type ArchivePolicy struct {
+	RequireCreationAge     bool
+	RequireModificationAge bool
+
+	Priority    int
+	Preemptible bool
+
+	StopAtWatermark bool
+	SkipEmptyAudit  bool
+}
+
+// ManualPolicy returns the default policy for manual pushes.
+func ManualPolicy() ArchivePolicy {
+	return ArchivePolicy{}
+}
+
+// ScheduledPolicy returns the default policy for periodic scheduled pushes.
+func ScheduledPolicy() ArchivePolicy {
+	return ArchivePolicy{
+		RequireCreationAge:     true,
+		RequireModificationAge: true,
+		Preemptible:            true,
+		SkipEmptyAudit:         true,
+	}
+}
+
+// DiskPressurePolicy returns the default policy for disk-pressure reclaim runs.
+func DiskPressurePolicy() ArchivePolicy {
+	return ArchivePolicy{
+		RequireModificationAge: true,
+		Priority:               10,
+		StopAtWatermark:        true,
+		SkipEmptyAudit:         true,
+	}
+}
 
 // Archive lease timings are shared by the repository and upload transaction.
 const (
@@ -54,6 +92,7 @@ type ArchivedObject struct {
 	Key          string
 	Size         int64
 	Compressed   bool
+	Bloom        []byte
 }
 
 // SourceFile describes a local candidate; it is never persisted as an archive.

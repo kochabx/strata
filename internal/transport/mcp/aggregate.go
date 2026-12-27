@@ -18,7 +18,7 @@ type aggregateArgs struct {
 	GroupBy       []string `json:"group_by,omitzero" jsonschema:"JSON field paths (e.g. [\"url\", \"errno\", \"method\"]) or virtual fields ($source, $machine, $file) to group by. Supply either group_by or extract_regex"`
 	ExtractRegex  string   `json:"extract_regex,omitzero" jsonschema:"RE2 regex with named capture groups (?P<name>...) for non-JSON text logs. Supply either extract_regex or group_by"`
 	TimeBucket    string   `json:"time_bucket,omitzero" jsonschema:"Optional time bucket duration (e.g. 1m, 5m, 15m, 1h, 6h, 1d) to add $time_bucket dimension"`
-	TimeField     string   `json:"time_field,omitzero" jsonschema:"JSON timestamp field path (or extract_regex named group) for time_bucket. Required when time_bucket is set unless configured on the source; use inspect_schema or read_file to discover field names"`
+	TimeField     string   `json:"time_field,omitzero" jsonschema:"JSON timestamp field path (or extract_regex named group) for time_bucket. Required when time_bucket is set unless configured on the source; use read_file to discover field names"`
 	TopN          int      `json:"top_n,omitzero"`
 	IncludeSample bool     `json:"include_sample,omitzero" jsonschema:"Include one redacted sample line per bucket"`
 }
@@ -51,9 +51,9 @@ func (t *tools) registerAggregateTool(server *mcpsdk.Server, onlineOnly bool) {
 	if prop, ok := schema.Properties["top_n"]; ok {
 		prop.Description = fmt.Sprintf("Maximum number of top groups to return by count, 1 to %d (default %d)", strata.MaxTopNLimit, strata.DefaultTopN)
 	}
-	desc := "Aggregate and count matching lines server-side across live and archived files for Top-N rankings, error distributions, and time trends. Use group_by (JSON/virtual fields) or extract_regex instead of paging raw lines."
+	desc := "Count and rank matching lines server-side across live and archived files (Top-N, distributions, time trends). Supports group_by (JSON fields or $source/$machine/$file), extract_regex, time_bucket, and include_sample."
 	if onlineOnly {
-		desc = "Aggregate and count matching lines server-side across live files for Top-N rankings, error distributions, and time trends. Use group_by (JSON/virtual fields) or extract_regex instead of paging raw lines."
+		desc = "Count and rank matching lines server-side across live files (Top-N, distributions, time trends). Supports group_by (JSON fields or $source/$machine/$file), extract_regex, time_bucket, and include_sample."
 	}
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        toolAggregateContent,
@@ -163,21 +163,33 @@ func (t *tools) fitAggregateResult(result AggregateContentResult) (AggregateCont
 
 	baseOther := result.OtherCount
 	baseTruncated := result.GroupsTruncated
-	for n := range slices.Backward(buckets) {
-		var dropped int64
-		for _, b := range buckets[n:] {
-			dropped += b.Count
-		}
-		result.Buckets = buckets[:n]
-		result.OtherCount = baseOther + dropped
-		result.GroupsTruncated = baseTruncated || n < len(buckets)
+	// Precompute suffix sums so dropping buckets[n:] is O(1), then binary search.
+	suffix := make([]int64, len(buckets)+1)
+	for i := len(buckets) - 1; i >= 0; i-- {
+		suffix[i] = suffix[i+1] + buckets[i].Count
+	}
+	lo, hi, best := 0, len(buckets)-1, -1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		result.Buckets = buckets[:mid]
+		result.OtherCount = baseOther + suffix[mid]
+		result.GroupsTruncated = baseTruncated || mid < len(buckets)
 		fits, err = t.fitsFileResult(result)
 		if err != nil {
 			return AggregateContentResult{}, err
 		}
 		if fits {
-			return result, nil
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
 		}
+	}
+	if best >= 0 {
+		result.Buckets = buckets[:best]
+		result.OtherCount = baseOther + suffix[best]
+		result.GroupsTruncated = baseTruncated || best < len(buckets)
+		return result, nil
 	}
 	return AggregateContentResult{}, fmt.Errorf("%w: aggregation output exceeds the result budget", strata.ErrInvalidInput)
 }

@@ -6,7 +6,6 @@ import "time"
 // for one search call.
 type pageBudget struct {
 	compact      bool
-	summaryOnly  bool
 	stamp        func(cursor) string
 	matches      int
 	bytesLeft    int
@@ -24,9 +23,6 @@ func (b *pageBudget) expired() bool {
 }
 
 func (b *pageBudget) exhausted() bool {
-	if b.summaryOnly {
-		return (b.byteBudgeted && b.bytesLeft <= 0) || b.expired()
-	}
 	return b.matches <= 0 || (b.byteBudgeted && b.bytesLeft <= 0) || b.expired()
 }
 
@@ -35,9 +31,6 @@ const approxFileHeaderBytes = 160
 func (b *pageBudget) parallelism(maximum int) int {
 	if b.expired() {
 		return 1
-	}
-	if b.summaryOnly {
-		return maximum
 	}
 	parallel := min(maximum, b.matches)
 	if b.byteBudgeted {
@@ -62,12 +55,7 @@ func approxFileBytes(f SearchedFile) int {
 
 func (b *pageBudget) append(result *SearchResult, file SearchedFile, at cursor) {
 	count := len(file.Matches)
-	if file.Summary != nil {
-		count = file.Summary.Count
-	}
-	if !b.summaryOnly {
-		b.matches -= count
-	}
+	b.matches -= count
 	b.totalMatches += count
 	if count > 0 {
 		b.matchedFiles++

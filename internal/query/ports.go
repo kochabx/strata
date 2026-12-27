@@ -18,14 +18,25 @@ type ObjectOpener interface {
 	ReaderAt(ctx context.Context, key string, size int64) io.ReaderAt
 }
 
-// Nodes routes hot reads: the cluster client fans out to agents, and
-// LocalNodes serves this process in standalone mode.
+// ObjectStreamOpener streams an entire stored object from offset 0 in one request.
+type ObjectStreamOpener interface {
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+}
+
+// Nodes routes live reads: the cluster client fans out to agents, and
+// DirectNodes serves this process in standalone mode.
 type Nodes interface {
 	Nodes(context.Context) ([]strata.NodeLease, error)
-	Files(ctx context.Context, machineID string, req strata.LocalFilesRequest) (strata.NodeFileListing, error)
-	Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error)
-	Read(ctx context.Context, machineID string, req strata.LocalReadRequest) (strata.ReadResult, error)
+	Files(ctx context.Context, machineID string, req strata.NodeFilesRequest) (strata.NodeFileListing, error)
+	Scan(ctx context.Context, machineID string, req strata.NodeScanRequest) (strata.ScanResult, error)
+	Read(ctx context.Context, machineID string, req strata.NodeReadRequest) (strata.ReadResult, error)
 	Aggregate(ctx context.Context, machineID string, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error)
+}
+
+// BatchSearcher is an optional Nodes capability that executes live search as
+// 1 RPC per agent, scanning newest files first (modify_time DESC).
+type BatchSearcher interface {
+	Search(ctx context.Context, machineID string, req strata.NodeSearchRequest) (strata.NodeSearchResult, error)
 }
 
 // ThawStatusReader reports the cold-storage state of an object.
@@ -50,7 +61,7 @@ type SnapshotContext interface {
 	WithNodeSnapshot(context.Context) context.Context
 }
 
-// FingerprintProvider is an optional local-store capability that computes a
+// FingerprintProvider is an optional live-store capability that computes a
 // file's archive-deduplication fingerprint on demand.
 type FingerprintProvider interface {
 	SnapshotFingerprint(context.Context, strata.FileInfo) string

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -330,7 +331,7 @@ func TestRestoreTargetDoesNotMutateArchive(t *testing.T) {
 	}
 	before := *entry
 	target, err := restorePath(entry, ModeLatest, true)
-	if err != nil || target != "app.log" || *entry != before {
+	if err != nil || target != "app.log" || !reflect.DeepEqual(*entry, before) {
 		t.Fatalf("target=%s error=%v entry=%+v", target, err, entry)
 	}
 }

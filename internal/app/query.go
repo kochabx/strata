@@ -63,6 +63,8 @@ func provideQueryConfig(cfg config.Query, sources []config.Source, redactor *con
 		ScanChunkTimeout:  cfg.ScanChunkTimeout,
 		CacheBytes:        cfg.Cache.MaxBytes.Int64(),
 		CacheTTL:          cfg.Cache.TTL,
+		CacheDiskPath:     cfg.Cache.DiskPath,
+		CacheDiskMaxBytes: cfg.Cache.DiskMaxBytes.Int64(),
 		Redactor:          redactor,
 		SearchConcurrency: cfg.SearchConcurrency,
 		SourceTime:        sourceTime,
@@ -76,22 +78,26 @@ func (o objectOpener) ReaderAt(ctx context.Context, key string, size int64) io.R
 	return o.store.RangeReader(ctx, key, size)
 }
 
+func (o objectOpener) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	return o.store.Open(ctx, key)
+}
+
 func (o objectOpener) RangeReads() int64 { return o.store.RangeReads() }
 
-// hotStore adapts the os.Root sandbox to the query port.
-type hotStore struct{ *fs.HotFiles }
+// liveStore adapts the os.Root sandbox to the query port.
+type liveStore struct{ *fs.LiveFiles }
 
-func (h hotStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
-	return h.HotFiles.Open(ctx, source, name)
+func (h liveStore) Open(ctx context.Context, source, name string) (query.LiveFile, error) {
+	return h.LiveFiles.Open(ctx, source, name)
 }
 
-func (h hotStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
-	return h.HotFiles.OpenLeased(ctx, source, name, identity)
+func (h liveStore) OpenLeased(ctx context.Context, source, name, identity string) (query.LiveFile, error) {
+	return h.LiveFiles.OpenLeased(ctx, source, name, identity)
 }
 
-func newLocal(id machineID, sources []config.Source, readBytesPerSecond int64) (*query.Local, func()) {
-	hot := fs.NewHotFiles(archiveSources(sources), readBytesPerSecond)
-	return query.NewLocal(string(id), hotStore{hot}), func() { _ = hot.Close() }
+func newNodeReader(id machineID, sources []config.Source, readBytesPerSecond int64) (*query.NodeReader, func()) {
+	live := fs.NewLiveFiles(archiveSources(sources), readBytesPerSecond)
+	return query.NewNodeReader(string(id), liveStore{live}), func() { _ = live.Close() }
 }
 
 // repoJobs reads durable job records (server and CLI roles).
@@ -143,7 +149,44 @@ func clusterNodes(mode strata.Mode, cfg config.Cluster, repo *postgres.Repositor
 	if !mode.HasOnline() || !cfg.Enabled {
 		return nil, nil
 	}
-	return clusterClient(cfg, repo)
+	return clusterClient(cfg, &cachedNodeLister{inner: repo, ttl: 2 * time.Second})
+}
+
+// cachedNodeLister caches active agent leases for a short TTL so uncached
+// single-RPC calls do not repeatedly query PostgreSQL and unmarshal JSONB.
+type cachedNodeLister struct {
+	inner   cluster.NodeLister
+	ttl     time.Duration
+	mu      sync.RWMutex
+	nodes   []strata.NodeLease
+	expires time.Time
+}
+
+func (c *cachedNodeLister) ListActiveNodes(ctx context.Context) ([]strata.NodeLease, error) {
+	now := time.Now()
+	c.mu.RLock()
+	if now.Before(c.expires) {
+		nodes := c.nodes
+		c.mu.RUnlock()
+		return nodes, nil
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().Before(c.expires) {
+		return c.nodes, nil
+	}
+	nodes, err := c.inner.ListActiveNodes(ctx)
+	if err != nil {
+		if c.nodes != nil {
+			return c.nodes, nil
+		}
+		return nil, err
+	}
+	c.nodes = nodes
+	c.expires = time.Now().Add(c.ttl)
+	return nodes, nil
 }
 
 func clusterNodesWithDiscovery(cfg config.Cluster) (*cluster.Client, func(), error) {
@@ -193,9 +236,9 @@ func provideServerRouter(cfg query.Config, mode strata.Mode, clusterCfg config.C
 	return &serverQuery{router: newRoleRouter(cfg, repo, store, nodes), client: client, cleanup: cleanup}, cleanup, nil
 }
 
-func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Cluster, sources []config.Source, limit hotReadLimit, repo *postgres.Repository, store *s3.Store) (*query.Router, func(), error) {
+func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Cluster, sources []config.Source, limit liveReadLimit, repo *postgres.Repository, store *s3.Store) (*query.Router, func(), error) {
 	if mode.HasOnline() && !clusterCfg.Enabled && len(sources) > 0 {
-		nodes, closeNodes, err := localNodes(sources, limit)
+		nodes, closeNodes, err := directNodes(sources, limit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -209,23 +252,26 @@ func provideCLIRouter(cfg query.Config, mode strata.Mode, clusterCfg config.Clus
 	return server.router, cleanup, nil
 }
 
-func localNodes(sources []config.Source, limit hotReadLimit) (query.Nodes, func(), error) {
+func directNodes(sources []config.Source, limit liveReadLimit) (query.Nodes, func(), error) {
 	id, err := provideMachineID()
 	if err != nil {
 		return nil, nil, err
 	}
-	local, closeLocal := newLocal(id, sources, int64(limit))
-	return query.NewLocalNodes(local), closeLocal, nil
+	reader, closeReader := newNodeReader(id, sources, int64(limit))
+	return query.NewDirectNodes(reader), closeReader, nil
 }
 
 // queryCounters exposes frame cache and fan-out activity as counters.
 func queryCounters(router *query.Router, client *cluster.Client) func() map[string]float64 {
 	return func() map[string]float64 {
 		files, bytes := router.ScanStats()
+		bloomFiles, bloomFrames := router.BloomStats()
 		values := map[string]float64{
-			"strata_query_scanned_files_total": float64(files),
-			"strata_query_scanned_bytes_total": float64(bytes),
-			"strata_archive_range_reads_total": float64(router.ArchiveRangeReads()),
+			"strata_query_scanned_files_total":       float64(files),
+			"strata_query_scanned_bytes_total":       float64(bytes),
+			"strata_query_bloom_skipped_files_total": float64(bloomFiles),
+			"strata_query_bloom_skipped_frames_total": float64(bloomFrames),
+			"strata_archive_range_reads_total":       float64(router.ArchiveRangeReads()),
 		}
 		if cache := router.Cache(); cache != nil {
 			hits, misses, _ := cache.Stats()
@@ -235,6 +281,9 @@ func queryCounters(router *query.Router, client *cluster.Client) func() map[stri
 			values["strata_query_cache_loads_total"] = float64(loads)
 			values["strata_query_cache_waiters_total"] = float64(waiters)
 			values["strata_query_cache_evictions_total"] = float64(evictions)
+			diskHits, diskMisses, _ := cache.DiskStats()
+			values["strata_query_disk_cache_hits_total"] = float64(diskHits)
+			values["strata_query_disk_cache_misses_total"] = float64(diskMisses)
 		}
 		if client != nil {
 			calls, failures, seconds := client.Stats()
@@ -250,9 +299,11 @@ func queryGauges(router *query.Router) map[string]float64 {
 	if cache := router.Cache(); cache != nil {
 		_, _, bytes := cache.Stats()
 		_, _, _, inflight := cache.LoadStats()
+		_, _, diskBytes := cache.DiskStats()
 		return map[string]float64{
 			"strata_query_cache_bytes":          float64(bytes),
 			"strata_query_cache_inflight_bytes": float64(inflight),
+			"strata_query_disk_cache_bytes":     float64(diskBytes),
 		}
 	}
 	return nil

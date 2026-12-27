@@ -15,7 +15,7 @@ import (
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Reader is the unified hot/cold read path.
+// Reader is the unified live and archived read path.
 type Reader interface {
 	Files(context.Context, query.FilesRequest) (query.FilesResult, error)
 	Read(context.Context, query.ReadRequest) (strata.ReadResult, error)
@@ -66,10 +66,9 @@ func buildServerInstructions(onlineOnly bool) string {
 Tool selection:
 - list_sources (or strata://sources): discover allowed sources and live nodes first when source names are unknown.
 - list_files: locate files by name, path fragment, source, or time window.
-- inspect_schema: sample a file's trailing lines to discover JSON field names and candidate timestamp fields before calling aggregate_content.
-- aggregate_content: compute distributions, Top-N rankings, error counts, and time-bucketed trends server-side. ALWAYS use aggregate_content instead of paging raw lines when the user asks for counts, breakdowns, or statistics.
-- search_content: inspect matching lines across files. Use output_mode="files_only" on broad searches to gauge file spread and match volume first; pass fields=[...] on JSON logs to drop irrelevant fields and reduce payload size.
-- read_file: read a known file by range (from/count) or end (tail). Responses are byte-budgeted; follow next_from to continue reading forward, and note tail returns the newest lines that fit the budget.
+- aggregate_content: compute distributions, file spread (group_by=["$file"]), Top-N rankings, error counts, and time-bucketed trends server-side. ALWAYS use aggregate_content instead of paging raw lines when the user asks for counts, breakdowns, or statistics.
+- search_content: inspect matching lines and optional context across files. Narrow broad searches with source, filename_contains, or since/until, and pass fields=[...] on JSON logs to reduce payload size.
+- read_file: read a known file by range (from/count) or end (tail) to inspect log format, JSON/timestamp fields, or context around a match. Responses are byte-budgeted; follow next_from to continue reading forward, and note tail returns the newest lines that fit the budget.
 
 Rules:
 - Respect source permissions; restricted credentials must pass an allowed source.
@@ -94,11 +93,10 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	}
 	t.registerSourceTools(server)
 	t.registerFileTools(server)
-	t.registerInspectTool(server)
 	t.registerAggregateTool(server, opts.OnlineOnly)
-	searchDesc := "Search live and archived files by substring (text) or RE2 regex. Start with since=24h if no range is implied; use output_mode=\"files_only\" on broad queries and fields=[...] on JSON logs. Follow non-null cursor."
+	searchDesc := "Search live and archived files by text or RE2 regex. Start with since=24h and narrow filename_contains; pass fields=[...] on JSON logs to drop irrelevant fields. Follow non-null cursor."
 	if opts.OnlineOnly {
-		searchDesc = "Search live files by substring (text) or RE2 regex. Optional since narrows the time window; use output_mode=\"files_only\" on broad queries and fields=[...] on JSON logs. Follow non-null cursor."
+		searchDesc = "Search live files by text or RE2 regex. Narrow with filename_contains or since; pass fields=[...] on JSON logs to drop irrelevant fields. Follow non-null cursor."
 	}
 	searchTool := &mcpsdk.Tool{
 		Name:        toolSearchContent,
@@ -118,9 +116,6 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		sinceDesc = "Optional start of the search window: lookback (e.g. 24h, 7d) or RFC 3339 timestamp with timezone"
 	}
 	configureFilterSchema(schema, opts.OnlineOnly, true, sinceDesc)
-	if prop, ok := schema.Properties["output_mode"]; ok {
-		prop.Enum = []any{outputContent, outputFilesOnly}
-	}
 	setIntBounds(schema, "before_lines", 0, query.MaxContextLines)
 	setIntBounds(schema, "after_lines", 0, query.MaxContextLines)
 	setIntBounds(schema, "max_matches", 1, query.MaxMatchesLimit)
@@ -131,12 +126,6 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 	searchTool.InputSchema = schema
 	mcpsdk.AddTool(server, searchTool, func(ctx context.Context, req *mcpsdk.CallToolRequest, args searchArgs) (*mcpsdk.CallToolResult, SearchContentResult, error) {
 		var result SearchContentResult
-		switch args.OutputMode {
-		case "", outputContent, outputFilesOnly:
-		default:
-			return nil, result, fmt.Errorf("%w: output_mode must be content or files_only", strata.ErrInvalidInput)
-		}
-		filesOnly := args.OutputMode == outputFilesOnly
 		scope, filter, err := args.filter(!opts.OnlineOnly)
 		if err != nil {
 			return nil, result, sanitizeError(err)
@@ -149,28 +138,20 @@ func New(reader Reader, opts Options) *mcpsdk.Server {
 		if err != nil {
 			return nil, result, sanitizeError(err)
 		}
-		before, after, maxBytes := args.BeforeLines, args.AfterLines, t.opts.MaxResultBytes
-		if filesOnly {
-			before, after, maxBytes = 0, 0, 0
-		}
 		var page query.SearchResult
 		err = t.run(ctx, func(ctx context.Context) error {
 			page, err = reader.Search(strata.WithPrincipal(ctx, principal), query.SearchRequest{
 				Scope: scope, Filter: filter, Text: args.Text, Regex: args.Regex, Fields: args.Fields,
-				Before: before, After: after,
+				Before: args.BeforeLines, After: args.AfterLines,
 				MaxMatches: args.MaxMatches, Cursor: token.Position,
-				MaxBytes: maxBytes, SummaryOnly: filesOnly, CompactPage: true, OnProgress: progressReporter(ctx, req),
+				MaxBytes: t.opts.MaxResultBytes, CompactPage: true, OnProgress: progressReporter(ctx, req),
 			})
 			return err
 		})
 		if err != nil {
 			return nil, result, sanitizeError(err)
 		}
-		if filesOnly {
-			result, err = t.renderFilesOnlyPage(page, token.Partial)
-		} else {
-			result, err = t.renderSearchPage(page, token.Partial)
-		}
+		result, err = t.renderSearchPage(page, token.Partial)
 		if err == nil && opts.Metrics != nil {
 			reason := page.StopReason
 			switch {

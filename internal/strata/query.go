@@ -13,7 +13,7 @@ const AgentDNSTargetPrefix = "dns:///"
 // FileCursorSeparator delimits components of the existing online file cursor.
 const FileCursorSeparator = "\x00"
 
-func LocalFileCursor(source, name string) string {
+func LiveFileCursor(source, name string) string {
 	return source + FileCursorSeparator + name
 }
 
@@ -147,15 +147,8 @@ type ScanPosition struct {
 
 // ScanResult is one bounded scan slice of one file. Next is set when the scan
 // stopped early (match limit or budget); scanning from Next has no gaps.
-type ScanSummary struct {
-	Count     int
-	FirstLine int64
-	LastLine  int64
-}
-
 type ScanResult struct {
 	FileIdentity string         `json:"-"`
-	Summary      *ScanSummary   `json:"summary,omitzero"`
 	Aggregate    *ScanAggregate `json:"aggregate,omitzero"`
 	Hits         []Match        `json:"hits"`
 	More         bool           `json:"more,omitzero"`
@@ -199,28 +192,27 @@ type FileInfo struct {
 	ObjectKey    string    `json:"-"`
 	ObjectSize   int64     `json:"-"`
 	Compressed   bool      `json:"compressed,omitzero"`
+	Bloom        []byte    `json:"-"`
 }
 
-// LocalScanRequest asks an agent to scan one of its local files.
-type LocalScanRequest struct {
-	FileIdentity    string       `json:"-"`
-	SummaryOnly     bool         `json:"summary_only,omitzero"`
-	SkipThroughLine int64        `json:"skip_through_line,omitzero"`
-	Source          string       `json:"source"`
-	Name            string       `json:"name"`
-	Text            string       `json:"text,omitzero"`
-	Regex           string       `json:"regex,omitzero"`
-	Before          int          `json:"before_lines,omitzero"`
-	After           int          `json:"after_lines,omitzero"`
-	MaxMatches      int          `json:"max_matches,omitzero"`
-	MaxBytes        int64        `json:"max_bytes,omitzero"`
-	TimeoutMS       int64        `json:"timeout_ms,omitzero"` // scan slice deadline
-	Start           ScanPosition `json:"start"`
-	Redact          []RedactRule `json:"redact,omitzero"`
-	Fields          []string     `json:"fields,omitzero"`
+// NodeScanRequest asks an agent to scan one of its live files.
+type NodeScanRequest struct {
+	FileIdentity string       `json:"-"`
+	Source       string       `json:"source"`
+	Name         string       `json:"name"`
+	Text         string       `json:"text,omitzero"`
+	Regex        string       `json:"regex,omitzero"`
+	Before       int          `json:"before_lines,omitzero"`
+	After        int          `json:"after_lines,omitzero"`
+	MaxMatches   int          `json:"max_matches,omitzero"`
+	MaxBytes     int64        `json:"max_bytes,omitzero"`
+	TimeoutMS    int64        `json:"timeout_ms,omitzero"` // scan slice deadline
+	Start        ScanPosition `json:"start"`
+	Redact       []RedactRule `json:"redact,omitzero"`
+	Fields       []string     `json:"fields,omitzero"`
 }
 
-// NodeAggregateRequest asks an agent to aggregate matching lines across its local files.
+// NodeAggregateRequest asks an agent to aggregate matching lines across its live files.
 type NodeAggregateRequest struct {
 	Source              string        `json:"source,omitzero"`
 	Name                string        `json:"name,omitzero"`
@@ -250,8 +242,50 @@ type NodeAggregateResult struct {
 	TimedOut     bool   // The agent RPC timed out before returning a page.
 }
 
-// LocalReadRequest asks an agent for a line range or the tail of a local file.
-type LocalReadRequest struct {
+// NodeSearchRequest asks an agent to search matching live files newest-first (modify_time DESC).
+type NodeSearchRequest struct {
+	Source              string
+	Name                string
+	Contains            string
+	TimeRange           TimeRange
+	Text                string
+	Regex               string
+	Before              int
+	After               int
+	MaxMatches          int
+	MaxBytes            int64
+	TimeoutMS           int64
+	Redact              []RedactRule
+	Fields              []string
+	Cursor              string
+	IncludeFingerprints bool
+	ResumeMachine       string
+}
+
+// NodeSearchFile holds hits or an error for one file returned by a node batch search.
+type NodeSearchFile struct {
+	File         FileInfo
+	Hits         []Match
+	More         bool
+	Error        string
+	FileIdentity string
+	Resume       string
+}
+
+// NodeSearchResult holds merged batch search results from one or more agents.
+type NodeSearchResult struct {
+	Files        []NodeSearchFile
+	ScannedFiles int
+	MatchedFiles int
+	ScannedBytes int64
+	Next         string
+	Warnings     []NodeWarning
+	NextMachine  string
+	TimedOut     bool
+}
+
+// NodeReadRequest asks an agent for a line range or the tail of a live file.
+type NodeReadRequest struct {
 	Source string       `json:"source"`
 	Name   string       `json:"name"`
 	From   int64        `json:"from,omitzero"`
@@ -266,8 +300,8 @@ type ReadResult struct {
 	Lines []TextLine `json:"lines"`
 }
 
-// LocalFilesRequest filters an agent's local file listing.
-type LocalFilesRequest struct {
+// NodeFilesRequest filters an agent's live file listing.
+type NodeFilesRequest struct {
 	IncludeFingerprint bool
 	AfterMachine       string // server-side lower bound for Agent fan-out
 	After              string // exclusive source and name key on AfterMachine
@@ -278,8 +312,8 @@ type LocalFilesRequest struct {
 	Contains           string `json:"contains,omitzero"`
 }
 
-// LocalFileListing is the result from one Agent.
-type LocalFileListing struct {
+// LiveFileListing is the result from one Agent.
+type LiveFileListing struct {
 	Files []FileInfo
 }
 

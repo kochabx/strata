@@ -213,7 +213,7 @@ curl -sS http://127.0.0.1:8080/mcp \
 | `list_sources` | 获取凭证允许访问的来源及其在线节点。受限凭证在其他工具中须显式传入允许的 `source` |
 | `list_files` | 按来源、文件名或时间查找文件，包括空文件。默认每页最多 200 条 |
 | `read_file` | 用来源、完整相对路径和机器 ID 读取在线文件，或用归档 ID 读取指定版本。用 `from` / `count` 正向读取，或用 `tail` 读取末尾。正向默认 200 行，尾读省略行号 |
-| `search_content` | 用区分大小写的 `text` 或逐行 RE2 `regex` 搜索正文。宽范围排查可设 `output_mode: "files_only"`（不受 `max_matches` 截断）；JSON 日志可传 `fields` 只返回指定字段 |
+| `search_content` | 用区分大小写的 `text` 或逐行 RE2 `regex` 搜索匹配行；JSON 日志可传 `fields` 只返回指定字段 |
 | `aggregate_content` | 在服务端对匹配行做分组统计、Top-N 与时间分桶聚合（Map-Reduce）。支持 JSON 字段路径（`group_by`，含 `$source`/`$machine`/`$file`）或文本正则命名捕获（`extract_regex`），`text`/`regex` 过滤条件可选 |
 
 `aggregate_content` 遇到扫描截止时间时返回当前页统计和续扫游标。使用相同参数和返回的 `cursor` 继续调用，直到 `cursor` 为 null。总匹配数可将各页的 `total_matched` 相加。分组排名和文件数是每页统计。
@@ -225,8 +225,7 @@ curl -sS http://127.0.0.1:8080/mcp \
   "source": "api",
   "text": "request timed out",
   "scope": "all",
-  "since": "24h",
-  "output_mode": "files_only"
+  "since": "24h"
 }
 ```
 

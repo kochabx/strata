@@ -19,10 +19,10 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-type benchmarkStore struct{ *fs.HotFiles }
+type benchmarkStore struct{ *fs.LiveFiles }
 
-func (s benchmarkStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
-	return s.HotFiles.Open(ctx, source, name)
+func (s benchmarkStore) Open(ctx context.Context, source, name string) (query.LiveFile, error) {
+	return s.LiveFiles.Open(ctx, source, name)
 }
 
 func BenchmarkAgentFiles(b *testing.B) {
@@ -51,9 +51,9 @@ func benchmarkAgentFiles(b *testing.B, count int, continuous bool) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				store := benchmarkStore{fs.NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)}
-				local := query.NewLocal("agent", store)
-				req := strata.LocalFilesRequest{Source: "logs", Limit: pageSize}
+				store := benchmarkStore{fs.NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)}
+				local := query.NewNodeReader("agent", store)
+				req := strata.NodeFilesRequest{Source: "logs", Limit: pageSize}
 				total := 0
 				previous := ""
 				for {
@@ -73,7 +73,7 @@ func benchmarkAgentFiles(b *testing.B, count int, continuous bool) {
 						break
 					}
 					last := files[len(files)-1]
-					req.After = strata.LocalFileCursor(last.Source, last.Name)
+					req.After = strata.LiveFileCursor(last.Source, last.Name)
 				}
 				if (name == "cold-first-page" && total != pageSize) || (name == "continuous-pages" && total != count) {
 					b.Fatalf("listed %d files", total)
@@ -87,14 +87,14 @@ func benchmarkAgentFiles(b *testing.B, count int, continuous bool) {
 // in a single directory. Build the fixture outside the benchmark process so
 // process peak RSS covers the scan and pagination, not fixture creation.
 func BenchmarkFlatMillionPages(b *testing.B) {
-	benchmarkFlatMillion(b, func(local *query.Local) func(context.Context) ([]strata.FileInfo, bool, error) {
-		req := strata.LocalFilesRequest{Source: "logs", Limit: flatPageSize}
+	benchmarkFlatMillion(b, func(local *query.NodeReader) func(context.Context) ([]strata.FileInfo, bool, error) {
+		req := strata.NodeFilesRequest{Source: "logs", Limit: flatPageSize}
 		return func(ctx context.Context) ([]strata.FileInfo, bool, error) {
 			listing, err := local.Files(ctx, req)
 			files := listing.Files
 			more := len(files) == req.Limit
 			if more {
-				req.After = strata.LocalFileCursor("logs", files[len(files)-1].Name)
+				req.After = strata.LiveFileCursor("logs", files[len(files)-1].Name)
 			}
 			return files, more, err
 		}
@@ -104,8 +104,8 @@ func BenchmarkFlatMillionPages(b *testing.B) {
 // BenchmarkFlatMillionQueryPages walks the same fixture through Router.Files
 // and passes its opaque continuation back unchanged.
 func BenchmarkFlatMillionQueryPages(b *testing.B) {
-	benchmarkFlatMillion(b, func(local *query.Local) func(context.Context) ([]strata.FileInfo, bool, error) {
-		router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{Nodes: query.NewLocalNodes(local)})
+	benchmarkFlatMillion(b, func(local *query.NodeReader) func(context.Context) ([]strata.FileInfo, bool, error) {
+		router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{Nodes: query.NewDirectNodes(local)})
 		req := query.FilesRequest{Filter: strata.Filter{SourceName: "logs"}, Limit: flatPageSize}
 		return func(ctx context.Context) ([]strata.FileInfo, bool, error) {
 			page, err := router.Files(ctx, req)
@@ -117,7 +117,7 @@ func BenchmarkFlatMillionQueryPages(b *testing.B) {
 
 const flatPageSize = 512
 
-func benchmarkFlatMillion(b *testing.B, pager func(*query.Local) func(context.Context) ([]strata.FileInfo, bool, error)) {
+func benchmarkFlatMillion(b *testing.B, pager func(*query.NodeReader) func(context.Context) ([]strata.FileInfo, bool, error)) {
 	dir := os.Getenv("STRATA_BENCH_FLAT_DIR")
 	if dir == "" {
 		b.Skip("set STRATA_BENCH_FLAT_DIR to the million-entry fixture")
@@ -130,8 +130,8 @@ func benchmarkFlatMillion(b *testing.B, pager func(*query.Local) func(context.Co
 	b.ReportAllocs()
 	var peakDisk atomic.Int64
 	for b.Loop() {
-		store := benchmarkStore{fs.NewHotFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)}
-		local := query.NewLocal("agent", store)
+		store := benchmarkStore{fs.NewLiveFiles([]strata.SourceConfig{{Name: "logs", Path: dir}}, 0)}
+		local := query.NewNodeReader("agent", store)
 		stop := make(chan struct{})
 		sampled := make(chan struct{})
 		go func() {
@@ -141,9 +141,9 @@ func benchmarkFlatMillion(b *testing.B, pager func(*query.Local) func(context.Co
 			for {
 				select {
 				case <-ticker.C:
-					peakDisk.Store(max(peakDisk.Load(), hotIndexDiskBytes()))
+					peakDisk.Store(max(peakDisk.Load(), liveIndexDiskBytes()))
 				case <-stop:
-					peakDisk.Store(max(peakDisk.Load(), hotIndexDiskBytes()))
+					peakDisk.Store(max(peakDisk.Load(), liveIndexDiskBytes()))
 					return
 				}
 			}
@@ -183,7 +183,7 @@ func benchmarkFlatMillion(b *testing.B, pager func(*query.Local) func(context.Co
 	b.ReportMetric(float64(peakDisk.Load()), "index-disk-B/peak")
 }
 
-func hotIndexDiskBytes() int64 {
+func liveIndexDiskBytes() int64 {
 	entries, _ := os.ReadDir("/proc/self/fd")
 	seen := make(map[[2]uint64]bool)
 	var bytes int64

@@ -46,6 +46,7 @@ func ParseLookbackStartAt(scope string, now time.Time) (int64, error) {
 
 // parseDuration accepts non-negative seconds or compound durations, without overflow.
 func parseDuration(s string) (time.Duration, error) {
+	orig := s
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
 		return 0, errors.New("duration cannot be empty")
@@ -83,7 +84,7 @@ func parseDuration(s string) (time.Duration, error) {
 			}
 		}
 		if !hasDigit || i == len(s) {
-			return 0, fmt.Errorf("invalid duration %q", s)
+			return 0, fmt.Errorf("invalid duration %q", orig)
 		}
 		s = s[i:]
 
@@ -93,7 +94,7 @@ func parseDuration(s string) (time.Duration, error) {
 		}
 		unit, ok := durationUnits[s[:unitEnd]]
 		if !ok {
-			return 0, fmt.Errorf("invalid duration %q", s)
+			return 0, fmt.Errorf("invalid duration %q", orig)
 		}
 		s = s[unitEnd:]
 

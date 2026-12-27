@@ -13,14 +13,14 @@ func BenchmarkMultiNodeFiles(b *testing.B) {
 			nodes := make(staticNodes, 0, count)
 			for i := range count {
 				id := fmt.Sprintf("node-%02d", i)
-				nodes = append(nodes, strata.NodeLease{MachineID: id, InstanceID: id, AdvertiseURL: agent(b, &fakeLocal{name: "app.log"}), Sources: []string{"api"}})
+				nodes = append(nodes, strata.NodeLease{MachineID: id, InstanceID: id, AdvertiseURL: agent(b, &fakeNodeReader{name: "app.log"}), Sources: []string{"api"}})
 			}
 			client, err := NewClient(ClientConfig{Token: token, Concurrency: 8}, nodes)
 			if err != nil {
 				b.Fatal(err)
 			}
 			b.Cleanup(func() { _ = client.Close() })
-			req := strata.LocalFilesRequest{Source: "api", Limit: 32}
+			req := strata.NodeFilesRequest{Source: "api", Limit: 32}
 			call := func() {
 				listing, err := client.Files(b.Context(), "", req)
 				files, warnings := listing.Files, listing.Warnings

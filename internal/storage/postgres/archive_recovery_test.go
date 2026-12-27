@@ -65,7 +65,7 @@ func TestArchiveReclaimRecoveryAcrossServiceRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := first.Run(ctx, &ingest.Command{Mode: strata.ArchiveModeOnDemand, SourceName: "global"})
+	summary, err := first.Run(ctx, &ingest.Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "global"})
 	first.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestStoreGroupControlsQueryRestoreAndMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.Close()
-	if _, err := service.Run(ctx, &ingest.Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"}); err != nil {
+	if _, err := service.Run(ctx, &ingest.Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"}); err != nil {
 		t.Fatal(err)
 	}
 	criteria := strata.Filter{SourceName: "logs", Name: "merged/app.log"}

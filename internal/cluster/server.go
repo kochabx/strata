@@ -23,11 +23,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Local executes hot reads on this agent, inside the source sandbox.
-type Local interface {
-	Files(context.Context, strata.LocalFilesRequest) (strata.LocalFileListing, error)
-	Scan(context.Context, strata.LocalScanRequest) (strata.ScanResult, error)
-	Read(context.Context, strata.LocalReadRequest) (strata.ReadResult, error)
+// NodeReader executes live reads on this agent, inside the source sandbox.
+type NodeReader interface {
+	Files(context.Context, strata.NodeFilesRequest) (strata.LiveFileListing, error)
+	Scan(context.Context, strata.NodeScanRequest) (strata.ScanResult, error)
+	Read(context.Context, strata.NodeReadRequest) (strata.ReadResult, error)
 	Aggregate(context.Context, strata.NodeAggregateRequest) (strata.NodeAggregateResult, error)
 }
 
@@ -57,7 +57,7 @@ type Server struct {
 	grpc *kitgrpc.Server
 }
 
-func NewServer(cfg ServerConfig, local Local) (*Server, error) {
+func NewServer(cfg ServerConfig, reader NodeReader) (*Server, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("cluster server: internal token is empty")
 	}
@@ -93,9 +93,10 @@ func NewServer(cfg ServerConfig, local Local) (*Server, error) {
 		cfg.InstanceID = uuid.NewV7().String()
 	}
 	pb.RegisterAgentServiceServer(server.GRPCServer(), agentService{
-		local: local,
-		info:  &pb.InfoResponse{MachineId: cfg.MachineID, InstanceId: cfg.InstanceID, Sources: slices.Clone(cfg.Sources), Version: cfg.Version},
-		sem:   make(chan struct{}, 32),
+		reader:  reader,
+		info:    &pb.InfoResponse{MachineId: cfg.MachineID, InstanceId: cfg.InstanceID, Sources: slices.Clone(cfg.Sources), Version: cfg.Version},
+		sem:     make(chan struct{}, 24),
+		fastSem: make(chan struct{}, 16),
 	})
 	return &Server{grpc: server}, nil
 }
@@ -152,30 +153,47 @@ func streamAuth(token string) grpc.StreamServerInterceptor {
 	}
 }
 
-// agentService adapts Local to the generated service; Follow stays
+// agentService adapts NodeReader to the generated service; Follow stays
 // unimplemented until tail -f ships.
 type agentService struct {
 	pb.UnimplementedAgentServiceServer
-	local Local
-	info  *pb.InfoResponse
-	sem   chan struct{}
+	reader NodeReader
+	info    *pb.InfoResponse
+	sem     chan struct{} // heavy Scan / Search / Aggregate
+	fastSem chan struct{} // lightweight ListFiles / Read
 }
 
 func (s agentService) acquire(ctx context.Context) error {
-	if s.sem == nil {
+	return acquireSem(ctx, s.sem)
+}
+
+func (s agentService) release() {
+	releaseSem(s.sem)
+}
+
+func (s agentService) acquireFast(ctx context.Context) error {
+	return acquireSem(ctx, s.fastSem)
+}
+
+func (s agentService) releaseFast() {
+	releaseSem(s.fastSem)
+}
+
+func acquireSem(ctx context.Context, sem chan struct{}) error {
+	if sem == nil {
 		return nil
 	}
 	select {
-	case s.sem <- struct{}{}:
+	case sem <- struct{}{}:
 		return nil
 	case <-ctx.Done():
 		return toFault(ctx.Err())
 	}
 }
 
-func (s agentService) release() {
-	if s.sem != nil {
-		<-s.sem
+func releaseSem(sem chan struct{}) {
+	if sem != nil {
+		<-sem
 	}
 }
 
@@ -190,11 +208,11 @@ const (
 )
 
 func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (*pb.ListFilesResponse, error) {
-	if err := s.acquire(ctx); err != nil {
+	if err := s.acquireFast(ctx); err != nil {
 		return nil, err
 	}
-	defer s.release()
-	request := strata.LocalFilesRequest{
+	defer s.releaseFast()
+	request := strata.NodeFilesRequest{
 		Source:    req.GetSource(),
 		Name:      req.GetName(),
 		Contains:  req.GetContains(),
@@ -206,13 +224,13 @@ func (s agentService) ListFiles(ctx context.Context, req *pb.ListFilesRequest) (
 	if pageSize > 0 {
 		request.Limit = pageSize + 1
 	}
-	page, err := s.local.Files(ctx, request)
+	page, err := s.reader.Files(ctx, request)
 	files := page.Files
 	var next []byte
 	if pageSize > 0 && len(files) > pageSize {
 		files = files[:pageSize]
 		last := files[len(files)-1]
-		next = []byte(strata.LocalFileCursor(last.Source, last.Name))
+		next = []byte(strata.LiveFileCursor(last.Source, last.Name))
 	}
 	if errors.Is(err, strata.ErrIncompleteFileList) {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(fileListWarningTrailer, err.Error()))
@@ -231,19 +249,40 @@ func (s agentService) Scan(ctx context.Context, req *pb.ScanRequest) (*pb.ScanRe
 		return nil, err
 	}
 	defer s.release()
-	result, err := s.local.Scan(ctx, scanRequestFromPB(req))
+	result, err := s.reader.Scan(ctx, scanRequestFromPB(req))
 	if err != nil {
 		return nil, toFault(err)
 	}
 	return scanResultToPB(result), nil
 }
 
-func (s agentService) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
+func (s agentService) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
+	searcher, ok := s.reader.(interface {
+		Search(context.Context, strata.NodeSearchRequest) (strata.NodeSearchResult, error)
+	})
+	if !ok {
+		return nil, status.Error(codes.Unimplemented, "batch search is not supported")
+	}
 	if err := s.acquire(ctx); err != nil {
 		return nil, err
 	}
 	defer s.release()
-	result, err := s.local.Read(ctx, readRequestFromPB(req))
+	result, err := searcher.Search(ctx, nodeSearchRequestFromPB(req))
+	if err != nil {
+		return nil, toFault(err)
+	}
+	if len(result.Warnings) > 0 {
+		_ = grpc.SetTrailer(ctx, metadata.Pairs(aggregateWarningTrailer, result.Warnings[0].Error))
+	}
+	return nodeSearchResponseToPB(result), nil
+}
+
+func (s agentService) Read(ctx context.Context, req *pb.ReadRequest) (*pb.ReadResponse, error) {
+	if err := s.acquireFast(ctx); err != nil {
+		return nil, err
+	}
+	defer s.releaseFast()
+	result, err := s.reader.Read(ctx, readRequestFromPB(req))
 	if err != nil {
 		return nil, toFault(err)
 	}
@@ -255,7 +294,7 @@ func (s agentService) Aggregate(ctx context.Context, req *pb.AggregateRequest) (
 		return nil, err
 	}
 	defer s.release()
-	result, err := s.local.Aggregate(ctx, aggregateRequestFromPB(req))
+	result, err := s.reader.Aggregate(ctx, aggregateRequestFromPB(req))
 	if err != nil {
 		return nil, toFault(err)
 	}

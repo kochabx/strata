@@ -249,14 +249,15 @@ func (e *ResultEncoder) reclaim(row strata.ReclaimRecord) error {
 		status = badge(status, secondary)
 	}
 	var out strings.Builder
+	width := TerminalWidth(e.out)
 	fmt.Fprintf(&out, "%s  %s\n", SourceName(displayText(row.ID)), status)
-	writeAlignedResultField(&out, "来源", row.SourceName, 2, TerminalWidth(e.out), 4)
-	writeAlignedResultField(&out, "阶段", row.Phase, 2, TerminalWidth(e.out), 4)
-	writeResultField(&out, "路径", row.Path, 2, TerminalWidth(e.out))
-	writeAlignedResultField(&out, "原因", string(row.Reason), 2, TerminalWidth(e.out), 4)
-	writeAlignedResultField(&out, "尝试", fmt.Sprint(row.Attempts), 2, TerminalWidth(e.out), 4)
+	writeAlignedResultField(&out, "来源", row.SourceName, 2, width, 4)
+	writeAlignedResultField(&out, "阶段", row.Phase, 2, width, 4)
+	writeResultField(&out, "路径", row.Path, 2, width)
+	writeAlignedResultField(&out, "原因", string(row.Reason), 2, width, 4)
+	writeAlignedResultField(&out, "尝试", fmt.Sprint(row.Attempts), 2, width, 4)
 	if row.Error != "" {
-		writeResultField(&out, "错误", row.Error, 2, TerminalWidth(e.out))
+		writeResultField(&out, "错误", row.Error, 2, width)
 	}
 	out.WriteByte('\n')
 	return Text(e.out, out.String())

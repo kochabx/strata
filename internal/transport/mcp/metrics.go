@@ -48,7 +48,7 @@ func (m *Metrics) middleware(next mcpsdk.MethodHandler) mcpsdk.MethodHandler {
 		}
 		name := tool.Params.Name
 		switch name {
-		case toolListSources, toolListFiles, toolReadFile, toolSearchContent:
+		case toolListSources, toolListFiles, toolReadFile, toolSearchContent, toolAggregateContent:
 		default:
 			return next(ctx, method, req)
 		}

@@ -26,10 +26,13 @@ type MCP struct {
 	MaxResultBytes ByteSize `json:"maxResultBytes" default:"128KiB" validate:"min=0"`
 }
 
-// QueryCache bounds the in-memory frame cache; zero bytes disables it.
+// QueryCache bounds the L1 in-memory frame cache and optional L2 ephemeral
+// local disk cache; zero bytes disables the respective tier.
 type QueryCache struct {
-	MaxBytes ByteSize      `json:"maxBytes" default:"256MiB" validate:"min=0"`
-	TTL      time.Duration `json:"ttl" default:"10m" validate:"min=0"`
+	MaxBytes     ByteSize      `json:"maxBytes" default:"256MiB" validate:"min=0"`
+	TTL          time.Duration `json:"ttl" default:"10m" validate:"min=0"`
+	DiskPath     string        `json:"diskPath"`
+	DiskMaxBytes ByteSize      `json:"diskMaxBytes" validate:"min=0"`
 }
 
 // Redact masks secrets in search and read results; archives are never modified.

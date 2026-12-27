@@ -40,9 +40,20 @@ func NewHTTPServer(cfg Config, fileHandler *FileHandler) *kithttp.Server {
 	if maxConcurrent <= 0 {
 		maxConcurrent = 32
 	}
-	sem := make(chan struct{}, maxConcurrent)
+	querySem := make(chan struct{}, maxConcurrent)
+	fastSem := make(chan struct{}, max(16, maxConcurrent/2))
 	v1Wrap := func(next http.Handler) http.Handler {
-		h := timeoutHandler(timeout, concurrencyLimitHandler(sem, next))
+		heavy := concurrencyLimitHandler(querySem, next)
+		fast := concurrencyLimitHandler(fastSem, next)
+		split := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case SearchPath, AggregatePath:
+				heavy.ServeHTTP(w, r)
+			default:
+				fast.ServeHTTP(w, r)
+			}
+		})
+		h := timeoutHandler(timeout, split)
 		if cfg.Auth.Enabled {
 			h = keys.requireAuth("strata")(h)
 		}

@@ -9,7 +9,7 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// cursor resumes a search or listing: the phase (local files first, then
+// cursor resumes a search or listing: the phase (live files first, then
 // archives), the last finished item, and an optional file being scanned.
 // A search cursor is self-contained so any server replica can continue it:
 // it freezes the time window and binds the query by hash.
@@ -28,6 +28,7 @@ type cursor struct {
 	Query            string              `json:"q,omitzero"` // searchHash of the request
 	AggregateMachine string              `json:"am,omitzero"`
 	AggregateDedup   bool                `json:"ad,omitzero"`
+	SearchNodeCursor string              `json:"sc,omitzero"`
 }
 
 const maxCursorBytes = 2048
@@ -35,7 +36,7 @@ const cursorVersion = 1
 
 func (c cursor) encode() string {
 	c.Version = cursorVersion
-	// A local in-file continuation advances from File after it finishes.
+	// A live in-file continuation advances from File after it finishes.
 	if c.Phase == strata.LocationLive && c.File != "" &&
 		(c.FileIdentity != "" || c.Pos != (strata.ScanPosition{}) || c.Skip > 0) {
 		c.After = ""
@@ -84,15 +85,15 @@ func decodeCursor(value string) (cursor, error) {
 	return c, nil
 }
 
-func localKey(f strata.FileInfo) string {
-	return strata.LocalFileCursor(f.MachineID, strata.LocalFileCursor(f.Source, f.Name))
+func liveKey(f strata.FileInfo) string {
+	return strata.LiveFileCursor(f.MachineID, strata.LiveFileCursor(f.Source, f.Name))
 }
 
 func compareNodeFiles(a, b strata.FileInfo) int {
 	return cmp.Or(cmp.Compare(a.MachineID, b.MachineID), cmp.Compare(a.Source, b.Source), cmp.Compare(a.Name, b.Name))
 }
 
-func compareLocalCursor(f strata.FileInfo, after string) int {
+func compareLiveCursor(f strata.FileInfo, after string) int {
 	machine, rest, _ := strata.CutFileCursor(after)
 	source, name, _ := strata.CutFileCursor(rest)
 	return cmp.Or(cmp.Compare(f.MachineID, machine), cmp.Compare(f.Source, source), cmp.Compare(f.Name, name))

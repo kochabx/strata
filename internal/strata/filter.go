@@ -79,9 +79,17 @@ func (c Filter) Validate() error {
 	return c.TimeRange.Validate()
 }
 
+// BloomProbe tests that all bits in Mask are set at byte Offset of an archive's
+// 4-gram Bloom filter.
+type BloomProbe struct {
+	Offset int
+	Mask   byte
+}
+
 type PageRequest struct {
-	Limit  int
-	Cursor string
+	Limit       int
+	Cursor      string
+	BloomProbes []BloomProbe
 }
 
 func (p PageRequest) Validate() error {

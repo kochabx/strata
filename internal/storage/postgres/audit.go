@@ -272,13 +272,14 @@ func (r *Repository) LoadReclaim(ctx context.Context, id string) (*strata.Reclai
 
 const auditPruneBatchSize = 500
 
+// Keep status/outcome literals so PostgreSQL matches the partial prune indexes.
 const pruneJobsSQL = `
 WITH batch AS (
     SELECT id
     FROM archive_jobs
-    WHERE updated_at < $1 AND status = ANY($2::text[])
+    WHERE updated_at < $1 AND status IN ('` + string(strata.JobComplete) + `','` + string(strata.JobFailed) + `','` + string(strata.JobCanceled) + `')
     ORDER BY updated_at, id
-    LIMIT $3
+    LIMIT $2
     FOR UPDATE SKIP LOCKED
 )
 DELETE FROM archive_jobs AS jobs
@@ -290,9 +291,11 @@ const pruneReclaimSQL = `
 WITH batch AS (
     SELECT id
     FROM reclaim_records
-    WHERE updated_at < $1 AND (phase = '` + strata.ReclaimPhaseExcluded + `' OR outcome = ANY($2::text[]))
+    WHERE updated_at < $1 AND (phase = '` + strata.ReclaimPhaseExcluded + `' OR outcome IN ('` +
+	string(strata.ReclaimDeleted) + `','` + string(strata.ReclaimMissing) + `','` +
+	string(strata.ReclaimChanged) + `','` + string(strata.ReclaimRetained) + `'))
     ORDER BY updated_at, id
-    LIMIT $3
+    LIMIT $2
     FOR UPDATE SKIP LOCKED
 )
 DELETE FROM reclaim_records AS reclaim
@@ -302,30 +305,25 @@ WHERE reclaim.id = batch.id
 
 // PruneAudit deletes terminal audit records older than `before` in bounded batches.
 func (r *Repository) PruneAudit(ctx context.Context, before time.Time) error {
-	terminalStatuses := []string{string(strata.JobComplete), string(strata.JobFailed), string(strata.JobCanceled)}
-	if err := r.pruneAuditBatches(ctx, pruneJobsSQL, before, terminalStatuses); err != nil {
+	if err := r.pruneAuditBatches(ctx, pruneJobsSQL, before); err != nil {
 		return err
 	}
-	reclaimOutcomes := []string{
-		string(strata.ReclaimDeleted), string(strata.ReclaimMissing),
-		string(strata.ReclaimChanged), string(strata.ReclaimRetained),
-	}
-	return r.pruneAuditBatches(ctx, pruneReclaimSQL, before, reclaimOutcomes)
+	return r.pruneAuditBatches(ctx, pruneReclaimSQL, before)
 }
 
-func (r *Repository) pruneAuditBatches(ctx context.Context, query string, before time.Time, states []string) error {
+func (r *Repository) pruneAuditBatches(ctx context.Context, query string, before time.Time) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		tag, err := r.pool.Exec(ctx, query, before, states, auditPruneBatchSize)
+		tag, err := r.pool.Exec(ctx, query, before, auditPruneBatchSize)
 		if err != nil {
 			return queryError(ctx, err)
 		}
 		if r.onPruneBatch != nil {
 			r.onPruneBatch(tag.RowsAffected())
 		}
-		if tag.RowsAffected() == 0 {
+		if tag.RowsAffected() < auditPruneBatchSize {
 			return nil
 		}
 	}

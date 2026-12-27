@@ -63,7 +63,7 @@ func TestReclaimAuditFailurePreventsDeletion(t *testing.T) {
 		reclaim:   map[string]strata.ReclaimRecord{},
 		createErr: errors.New("database unavailable"),
 	}
-	if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}); err != nil {
+	if _, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -82,7 +82,7 @@ func TestReclaimRetryUsesCommittedSnapshot(t *testing.T) {
 			service.audit = audit
 			original := service.processor
 			service.processor = failingCleaner{original}
-			summary, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}})
+			summary, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -152,7 +152,7 @@ func TestAuditFailureCancelsDiscoveryBeforeDraining(t *testing.T) {
 		done <- ctx.Err()
 	}()
 	stream := strata.NewFileStream(files, func() error { return <-done })
-	if _, err := service.startArchiveTask(ctx, job.ID(), stream, &Command{Mode: strata.ArchiveModeScheduled}, cancel); err == nil {
+	if _, err := service.startArchiveTask(ctx, job.ID(), stream, &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy()}, cancel); err == nil {
 		t.Fatal("audit failure ignored")
 	}
 	if ctx.Err() == nil {

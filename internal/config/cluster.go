@@ -10,7 +10,7 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// Cluster configures agent registration and the internal hot-read RPC.
+// Cluster configures agent registration and the internal live-read RPC.
 type Cluster struct {
 	Enabled bool          `json:"enabled"`
 	Token   string        `json:"token"`
@@ -47,6 +47,9 @@ type ClusterDiscovery struct {
 }
 
 func (c Cluster) validate(agent bool) error {
+	if !c.Enabled {
+		return nil
+	}
 	for _, endpoint := range c.Server.Discovery.Endpoints {
 		address := strings.TrimPrefix(endpoint, strata.AgentDNSTargetPrefix)
 		host, port, err := net.SplitHostPort(address)
@@ -54,9 +57,6 @@ func (c Cluster) validate(agent bool) error {
 		if err != nil || host == "" || strings.ContainsAny(host, "/?# \t\r\n") || portErr != nil || number < 1 || number > 65535 {
 			return fmt.Errorf("%w: invalid cluster.server.discovery.endpoints entry %q, expected host:port or %shost:port", strata.ErrInvalidInput, endpoint, strata.AgentDNSTargetPrefix)
 		}
-	}
-	if !c.Enabled {
-		return nil
 	}
 	if c.Token == "" || !bearerTokenPattern.MatchString(c.Token) {
 		return fmt.Errorf("%w: cluster.token must be a Bearer token with at least 32 characters when cluster is enabled", strata.ErrInvalidInput)

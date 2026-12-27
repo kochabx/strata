@@ -29,7 +29,7 @@ var pushCmd = &cobra.Command{
 				app.PreviewPush(
 					cmd.Context(),
 					path,
-					&app.PushCommand{Mode: strata.ArchiveModeOnDemand, Paths: args, SourceName: source},
+					&app.PushCommand{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: args, SourceName: source},
 					func(entry app.PreviewEntry) error { return encoder.Encode(entry) },
 				),
 			)
@@ -37,7 +37,8 @@ var pushCmd = &cobra.Command{
 
 		return withPushRuntime(cmd, func(runtime *app.PushRuntime) error {
 			summary, err := runtime.Service.Run(cmd.Context(), &app.PushCommand{
-				Mode:       strata.ArchiveModeOnDemand,
+				Trigger:    strata.TriggerManual,
+				Policy:     strata.ManualPolicy(),
 				Paths:      args,
 				SourceName: source,
 			})

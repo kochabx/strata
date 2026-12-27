@@ -96,7 +96,7 @@ func linesFromPB(lines []*pb.TextLine) []strata.TextLine {
 	return out
 }
 
-func scanRequestToPB(req strata.LocalScanRequest) *pb.ScanRequest {
+func scanRequestToPB(req strata.NodeScanRequest) *pb.ScanRequest {
 	return &pb.ScanRequest{
 		Source:          req.Source,
 		Name:            req.Name,
@@ -107,32 +107,28 @@ func scanRequestToPB(req strata.LocalScanRequest) *pb.ScanRequest {
 		MaxMatches:      int32(req.MaxMatches),
 		MaxBytes:        req.MaxBytes,
 		TimeoutMs:       req.TimeoutMS,
-		Start:           positionToPB(req.Start),
-		Redact:          rulesToPB(req.Redact),
-		SummaryOnly:     req.SummaryOnly,
-		SkipThroughLine: req.SkipThroughLine,
-		FileIdentity:    req.FileIdentity,
-		Fields:          req.Fields,
+		Start:        positionToPB(req.Start),
+		Redact:       rulesToPB(req.Redact),
+		FileIdentity: req.FileIdentity,
+		Fields:       req.Fields,
 	}
 }
 
-func scanRequestFromPB(req *pb.ScanRequest) strata.LocalScanRequest {
-	return strata.LocalScanRequest{
-		Source:          req.GetSource(),
-		Name:            req.GetName(),
-		Text:            req.GetText(),
-		Regex:           req.GetRegex(),
-		Before:          int(req.GetBeforeLines()),
-		After:           int(req.GetAfterLines()),
-		MaxMatches:      int(req.GetMaxMatches()),
-		MaxBytes:        req.GetMaxBytes(),
-		TimeoutMS:       req.GetTimeoutMs(),
-		Start:           positionFromPB(req.GetStart()),
-		Redact:          rulesFromPB(req.GetRedact()),
-		SummaryOnly:     req.GetSummaryOnly(),
-		SkipThroughLine: req.GetSkipThroughLine(),
-		FileIdentity:    req.GetFileIdentity(),
-		Fields:          req.GetFields(),
+func scanRequestFromPB(req *pb.ScanRequest) strata.NodeScanRequest {
+	return strata.NodeScanRequest{
+		Source:       req.GetSource(),
+		Name:         req.GetName(),
+		Text:         req.GetText(),
+		Regex:        req.GetRegex(),
+		Before:       int(req.GetBeforeLines()),
+		After:        int(req.GetAfterLines()),
+		MaxMatches:   int(req.GetMaxMatches()),
+		MaxBytes:     req.GetMaxBytes(),
+		TimeoutMS:    req.GetTimeoutMs(),
+		Start:        positionFromPB(req.GetStart()),
+		Redact:       rulesFromPB(req.GetRedact()),
+		FileIdentity: req.GetFileIdentity(),
+		Fields:       req.GetFields(),
 	}
 }
 
@@ -151,9 +147,6 @@ func scanResultToPB(r strata.ScanResult) *pb.ScanResponse {
 			After:      linesToPB(m.After),
 			FieldsJson: fieldsJSON,
 		}
-	}
-	if r.Summary != nil {
-		out.Summary = &pb.ScanSummary{Count: int32(r.Summary.Count), FirstLine: r.Summary.FirstLine, LastLine: r.Summary.LastLine}
 	}
 	if r.Next != nil {
 		out.Next = positionToPB(*r.Next)
@@ -177,9 +170,6 @@ func scanResultFromPB(r *pb.ScanResponse) strata.ScanResult {
 			After:     linesFromPB(m.GetAfter()),
 		}
 	}
-	if summary := r.GetSummary(); summary != nil {
-		out.Summary = &strata.ScanSummary{Count: int(summary.GetCount()), FirstLine: summary.GetFirstLine(), LastLine: summary.GetLastLine()}
-	}
 	if r.GetNext() != nil {
 		next := positionFromPB(r.GetNext())
 		out.Next = &next
@@ -187,7 +177,7 @@ func scanResultFromPB(r *pb.ScanResponse) strata.ScanResult {
 	return out
 }
 
-func readRequestToPB(req strata.LocalReadRequest) *pb.ReadRequest {
+func readRequestToPB(req strata.NodeReadRequest) *pb.ReadRequest {
 	return &pb.ReadRequest{
 		Source: req.Source,
 		Name:   req.Name,
@@ -198,8 +188,8 @@ func readRequestToPB(req strata.LocalReadRequest) *pb.ReadRequest {
 	}
 }
 
-func readRequestFromPB(req *pb.ReadRequest) strata.LocalReadRequest {
-	return strata.LocalReadRequest{
+func readRequestFromPB(req *pb.ReadRequest) strata.NodeReadRequest {
+	return strata.NodeReadRequest{
 		Source: req.GetSource(),
 		Name:   req.GetName(),
 		From:   req.GetFrom(),
@@ -316,6 +306,119 @@ func aggregateResponseFromPB(r *pb.AggregateResponse, machineID string) strata.N
 			SourceName:  fp.GetSource(),
 			Name:        fp.GetName(),
 			Fingerprint: fp.GetFingerprint(),
+		}
+	}
+	return out
+}
+
+func nodeSearchRequestToPB(req strata.NodeSearchRequest) *pb.SearchRequest {
+	return &pb.SearchRequest{
+		Source:              req.Source,
+		Name:                req.Name,
+		Contains:            req.Contains,
+		StartUnix:           req.TimeRange.Start,
+		EndUnix:             req.TimeRange.End,
+		Text:                req.Text,
+		Regex:               req.Regex,
+		BeforeLines:         int32(req.Before),
+		AfterLines:          int32(req.After),
+		MaxMatches:          int32(req.MaxMatches),
+		MaxBytes:            req.MaxBytes,
+		TimeoutMs:           req.TimeoutMS,
+		Redact:              rulesToPB(req.Redact),
+		Fields:              req.Fields,
+		After:               req.Cursor,
+		IncludeFingerprints: req.IncludeFingerprints,
+	}
+}
+
+func nodeSearchRequestFromPB(req *pb.SearchRequest) strata.NodeSearchRequest {
+	return strata.NodeSearchRequest{
+		Source:              req.GetSource(),
+		Name:                req.GetName(),
+		Contains:            req.GetContains(),
+		TimeRange:           strata.TimeRange{Start: req.GetStartUnix(), End: req.GetEndUnix()},
+		Text:                req.GetText(),
+		Regex:               req.GetRegex(),
+		Before:              int(req.GetBeforeLines()),
+		After:               int(req.GetAfterLines()),
+		MaxMatches:          int(req.GetMaxMatches()),
+		MaxBytes:            req.GetMaxBytes(),
+		TimeoutMS:           req.GetTimeoutMs(),
+		Redact:              rulesFromPB(req.GetRedact()),
+		Fields:              req.GetFields(),
+		Cursor:              req.GetAfter(),
+		IncludeFingerprints: req.GetIncludeFingerprints(),
+	}
+}
+
+func nodeSearchResponseToPB(r strata.NodeSearchResult) *pb.SearchResponse {
+	out := &pb.SearchResponse{
+		Files:        make([]*pb.SearchFileResult, len(r.Files)),
+		ScannedFiles: int32(r.ScannedFiles),
+		MatchedFiles: int32(r.MatchedFiles),
+		ScannedBytes: r.ScannedBytes,
+		Next:         r.Next,
+	}
+	for i, f := range r.Files {
+		hits := make([]*pb.Match, len(f.Hits))
+		for j, m := range f.Hits {
+			var fieldsJSON []byte
+			if len(m.Fields) > 0 {
+				fieldsJSON, _ = json.Marshal(m.Fields)
+			}
+			hits[j] = &pb.Match{
+				Line:       m.Line,
+				Text:       m.Text,
+				Truncated:  m.Truncated,
+				Before:     linesToPB(m.Before),
+				After:      linesToPB(m.After),
+				FieldsJson: fieldsJSON,
+			}
+		}
+		out.Files[i] = &pb.SearchFileResult{
+			File:         fileToPB(f.File),
+			Hits:         hits,
+			More:         f.More,
+			Error:        f.Error,
+			FileIdentity: f.FileIdentity,
+			Resume:       f.Resume,
+		}
+	}
+	return out
+}
+
+func nodeSearchResponseFromPB(r *pb.SearchResponse, machineID string) strata.NodeSearchResult {
+	out := strata.NodeSearchResult{
+		Files:        make([]strata.NodeSearchFile, len(r.GetFiles())),
+		ScannedFiles: int(r.GetScannedFiles()),
+		MatchedFiles: int(r.GetMatchedFiles()),
+		ScannedBytes: r.GetScannedBytes(),
+		Next:         r.GetNext(),
+	}
+	for i, f := range r.GetFiles() {
+		hits := make([]strata.Match, len(f.GetHits()))
+		for j, m := range f.GetHits() {
+			var fields map[string]any
+			if raw := m.GetFieldsJson(); len(raw) > 0 {
+				_ = json.Unmarshal(raw, &fields)
+			}
+			hits[j] = strata.Match{
+				Line:      m.GetLine(),
+				Text:      m.GetText(),
+				Fields:    fields,
+				Truncated: m.GetTruncated(),
+				Before:    linesFromPB(m.GetBefore()),
+				After:     linesFromPB(m.GetAfter()),
+			}
+		}
+		out.Files[i] = strata.NodeSearchFile{
+			File:         fileFromPB(f.GetFile(), machineID),
+			Hits:         hits,
+			More:         f.GetMore(),
+			Error:        f.GetError(),
+			FileIdentity: f.GetFileIdentity(),
+			Resume:       f.GetResume(),
 		}
 	}
 	return out

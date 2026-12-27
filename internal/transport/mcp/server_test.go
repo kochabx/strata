@@ -146,7 +146,7 @@ func TestToolSetIsReadOnlyByDefault(t *testing.T) {
 		}
 	}
 	// Status and thaw are CLI operations, never agent tools.
-	if got := strings.Join(names, ","); got != "aggregate_content,inspect_schema,list_files,list_sources,read_file,search_content" {
+	if got := strings.Join(names, ","); got != "aggregate_content,list_files,list_sources,read_file,search_content" {
 		t.Fatalf("tools=%s", got)
 	}
 }
@@ -602,57 +602,6 @@ func TestDefaultLimitsAndBudget(t *testing.T) {
 	}
 }
 
-func TestSearchFilesOnlyMode(t *testing.T) {
-	resume1 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"live","f":"m1:api:a.log"}`))
-	resume2 := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"p":"live","f":"m1:api:b.log"}`))
-	reader := &captureReader{
-		searchFn: func(req query.SearchRequest) query.SearchResult {
-			if req.OnProgress != nil {
-				req.OnProgress(2, 3)
-			}
-			return query.SearchResult{
-				Files: []query.SearchedFile{
-					{
-						FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "a.log"},
-						Summary:  &strata.ScanSummary{Count: 2, FirstLine: 10, LastLine: 25},
-						Resume:   resume1,
-					},
-					{
-						FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "a.log"},
-						Summary:  &strata.ScanSummary{Count: 1, FirstLine: 40, LastLine: 40},
-						Resume:   resume1,
-					},
-					{
-						FileInfo: strata.FileInfo{Location: strata.LocationLive, MachineID: "m1", Source: "api", Name: "b.log"},
-						Summary:  &strata.ScanSummary{Count: 1, FirstLine: 5, LastLine: 5},
-						Resume:   resume2,
-					},
-				},
-			}
-		},
-	}
-	session := connect(t, New(reader, Options{MaxResultBytes: 128 << 10}))
-	var result SearchContentResult
-	raw := call(t, session, "search_content", map[string]any{
-		"source": "api", "text": "err", "since": "1h",
-		"output_mode": "files_only", "before_lines": 3, "after_lines": 3,
-	}, &result).StructuredContent
-
-	if !reader.search.SummaryOnly || reader.search.Before != 0 || reader.search.After != 0 || reader.search.MaxBytes != 0 {
-		t.Fatalf("files_only must force before/after/maxBytes=0, got %+v", reader.search)
-	}
-	if len(result.Files) != 2 {
-		t.Fatalf("expected 2 aggregated files, got %+v", result.Files)
-	}
-	if result.Files[0].MatchCount != 3 || result.Files[0].FirstLine != 10 || result.Files[0].LastLine != 40 {
-		t.Fatalf("unexpected aggregated summary for a.log: %+v", result.Files[0])
-	}
-	wire, _ := json.Marshal(raw)
-	if strings.Contains(string(wire), `"matches"`) || strings.Contains(string(wire), `"more_matches"`) {
-		t.Fatalf("files_only output leaked matches/more_matches: %s", wire)
-	}
-}
-
 func TestReadFileReturnsLeanMetadata(t *testing.T) {
 	reader := &captureReader{
 		readRes: strata.ReadResult{
@@ -801,8 +750,8 @@ func TestToolSchemasAndDescriptions(t *testing.T) {
 					}
 				}
 			}
-			if len(byName) != 6 {
-				t.Fatalf("got %d tools, want 6", len(byName))
+			if len(byName) != 5 {
+				t.Fatalf("got %d tools, want 5", len(byName))
 			}
 
 			for _, filterTool := range []string{"list_files", "search_content", "aggregate_content"} {
@@ -831,7 +780,7 @@ func TestToolSchemasAndDescriptions(t *testing.T) {
 				}
 			}
 
-			for _, locTool := range []string{"read_file", "inspect_schema"} {
+			for _, locTool := range []string{"read_file"} {
 				s := parseSchema(t, byName[locTool])
 				if onlineOnly {
 					for _, hidden := range []string{"location", "archive_id"} {

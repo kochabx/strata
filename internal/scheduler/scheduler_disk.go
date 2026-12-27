@@ -154,7 +154,8 @@ func (t *DiskTask) detectSourceDiskUsage(ctx context.Context, source strata.Sour
 		return err
 	}
 	summary, err := t.archiveService.Run(ctx, &ingest.Command{
-		Mode:             strata.ArchiveModeDiskPressure,
+		Trigger:          strata.TriggerDiskPressure,
+		Policy:           strata.DiskPressurePolicy(),
 		SourceName:       source.Name,
 		DiskLowWatermark: t.lowThreshold,
 	})

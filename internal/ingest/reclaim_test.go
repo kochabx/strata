@@ -27,7 +27,7 @@ func TestReclaimFailurePreservesCommittedArchiveAndCanRetry(t *testing.T) {
 	service, path := protocolService(t, repo, store, false)
 	processor := service.processor
 	service.processor = failingCleaner{processor}
-	command := &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}}
+	command := &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}}
 	summary, err := service.Run(context.Background(), command)
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestExcludedReclaimFailureIsTrackedSeparately(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.planner.filters["default"] = filter
-	summary, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, Paths: []string{path}})
+	summary, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), Paths: []string{path}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestDiskCleanupContinuesPastFailuresAndStopsAtLowWatermark(t *testing.T) {
 				}
 				return &strata.DiskUsage{UsedPercent: percent, Available: 100}, nil
 			}
-			summary, err := service.Run(t.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "logs", DiskLowWatermark: 70})
+			summary, err := service.Run(t.Context(), &Command{Trigger: strata.TriggerDiskPressure, Policy: strata.DiskPressurePolicy(), SourceName: "logs", DiskLowWatermark: 70})
 			if err != nil {
 				t.Fatal(err)
 			}

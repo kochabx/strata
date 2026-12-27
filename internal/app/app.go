@@ -67,7 +67,7 @@ func RunApp(ctx context.Context, configPath string) error {
 }
 
 // RunAgent runs `strata agent`: archiving, schedules, monitoring and, with
-// cluster.enabled, the internal hot-read RPC and lease heartbeat.
+// cluster.enabled, the internal live-read RPC and lease heartbeat.
 func RunAgent(ctx context.Context, configPath string) error {
 	application, cleanup, err := initializeAgent(ctx, configPath)
 	if err != nil {

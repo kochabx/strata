@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kochabx/strata/internal/content"
@@ -18,7 +19,7 @@ import (
 )
 
 // AggregateRequest configures a distributed Map-Reduce aggregation over
-// matching local and archived files.
+// matching live and archived files.
 type AggregateRequest struct {
 	Scope      strata.Scope
 	Filter     strata.Filter
@@ -43,7 +44,7 @@ type AggregateResult struct {
 	Warnings        []strata.NodeWarning     `json:"warnings,omitzero"`
 }
 
-// Aggregate executes a Map-Reduce aggregation: 1 RPC per agent for local files,
+// Aggregate executes a Map-Reduce aggregation: 1 RPC per agent for live files,
 // concurrent archive scans for committed objects (deduped by fingerprint), and
 // a global Top-N Reduce on the router.
 func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (AggregateResult, error) {
@@ -78,14 +79,14 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 	var extractor *content.Extractor
 	var aggKeys []string
 	if strings.TrimSpace(req.Spec.TimeBucket) != "" && strings.TrimSpace(req.Spec.TimeField) == "" && len(r.cfg.SourceTime) == 0 {
-		localNodes, isLocal := r.deps.Nodes.(*LocalNodes)
-		hasLocalSourceTime := false
-		if isLocal {
-			if stp, ok := localNodes.local.store.(sourceTimeProvider); ok && len(stp.SourceTimes()) > 0 {
-				hasLocalSourceTime = true
+		directNodes, isDirect := r.deps.Nodes.(*DirectNodes)
+		hasDirectSourceTime := false
+		if isDirect {
+			if stp, ok := directNodes.reader.store.(sourceTimeProvider); ok && len(stp.SourceTimes()) > 0 {
+				hasDirectSourceTime = true
 			}
 		}
-		if r.deps.Nodes == nil || (isLocal && !hasLocalSourceTime) || req.Scope.Includes(strata.LocationArchived) {
+		if r.deps.Nodes == nil || (isDirect && !hasDirectSourceTime) || req.Scope.Includes(strata.LocationArchived) {
 			return AggregateResult{}, fmt.Errorf("%w: time_bucket requires time_field (specify time_field or configure time.field on the source)", strata.ErrInvalidInput)
 		}
 		var err error
@@ -142,7 +143,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 	var nextCursor *cursor
 	if c.Phase == strata.LocationLive {
 		if r.deps.Nodes == nil {
-			return AggregateResult{}, errLocalUnavailable
+			return AggregateResult{}, errLiveUnavailable
 		}
 		nodeCtx := r.withNodeSnapshot(ctx)
 		var agentCursor string
@@ -183,7 +184,7 @@ func (r *Router) Aggregate(ctx context.Context, req AggregateRequest) (Aggregate
 		}
 		agg.Merge(nodeRes.Aggregate)
 		if req.OnProgress != nil {
-			req.OnProgress(stats.ScannedFiles, int(agg.Snapshot(0).TotalMatched))
+			req.OnProgress(stats.ScannedFiles, int(agg.TotalMatched()))
 		}
 		switch {
 		case nodeRes.Next != "" || nodeRes.NextMachine != "":
@@ -258,13 +259,46 @@ func (r *Router) aggregateArchived(
 	warnings *[]strata.NodeWarning,
 ) (*cursor, PageStopReason, error) {
 	redactor := r.redactor(req.Raw)
+	var bloomProbes []strata.BloomProbe
+	if query != nil {
+		bloomProbes = content.BloomByteProbes(query.Literal())
+	}
+	prefetchCtx, cancelPrefetch := context.WithCancel(ctx)
+	defer cancelPrefetch()
+	type prefetchedPage struct {
+		page strata.Page
+		err  error
+	}
+	var prefetchCh chan prefetchedPage
+	startPrefetch := func(cursor string) chan prefetchedPage {
+		if cursor == "" {
+			return nil
+		}
+		ch := make(chan prefetchedPage, 1)
+		go func() {
+			p, e := r.archives().Query(prefetchCtx, req.Filter, strata.PageRequest{Limit: archiveQueryBatch, Cursor: cursor, BloomProbes: bloomProbes})
+			ch <- prefetchedPage{page: p, err: e}
+		}()
+		return ch
+	}
 	for {
 		if !softDeadline.IsZero() && !time.Now().Before(softDeadline) {
 			return &c, PageStopDeadline, nil
 		}
-		page, err := r.archives().Query(ctx, req.Filter, strata.PageRequest{Limit: archiveQueryBatch, Cursor: c.Archive})
+		var page strata.Page
+		var err error
+		if prefetchCh != nil {
+			pf := <-prefetchCh
+			page, err = pf.page, pf.err
+			prefetchCh = nil
+		} else {
+			page, err = r.archives().Query(ctx, req.Filter, strata.PageRequest{Limit: archiveQueryBatch, Cursor: c.Archive, BloomProbes: bloomProbes})
+		}
 		if err != nil {
 			return nil, "", err
+		}
+		if page.NextCursor != "" && (softDeadline.IsZero() || time.Now().Before(softDeadline)) {
+			prefetchCh = startPrefetch(page.NextCursor)
 		}
 		var targets []*strata.File
 		after := c.Archive
@@ -279,6 +313,12 @@ func (r *Router) aggregateArchived(
 			positions[f.ID] = after
 			after = strata.EncodeCursor(f)
 			if f.Metadata.Size == 0 && f.Object.Size == 0 {
+				continue
+			}
+			// Level 1 Bloom pruning: skip archives guaranteed not to contain the literal (0 S3 requests).
+			if key != c.File && query != nil && !content.BloomMayContainLiteral(f.Object.Bloom, query.Literal()) {
+				r.bloomSkippedFiles.Add(1)
+				stats.ScannedFiles++
 				continue
 			}
 			id := strata.ArchiveIdentity{
@@ -303,8 +343,7 @@ func (r *Router) aggregateArchived(
 		results := make([]archiveOut, len(targets))
 		if len(targets) > 0 {
 			workers := min(r.cfg.SearchConcurrency, len(targets))
-			var mu sync.Mutex
-			idx := 0
+			var idx atomic.Int64
 			var wg sync.WaitGroup
 			for range workers {
 				wg.Go(func() {
@@ -312,10 +351,7 @@ func (r *Router) aggregateArchived(
 						if ctx.Err() != nil || (!softDeadline.IsZero() && !time.Now().Before(softDeadline)) {
 							return
 						}
-						mu.Lock()
-						i := idx
-						idx++
-						mu.Unlock()
+						i := int(idx.Add(1) - 1)
 						if i >= len(targets) {
 							return
 						}
@@ -326,17 +362,11 @@ func (r *Router) aggregateArchived(
 							deadline = softDeadline
 						}
 						fileCtx, cancel := context.WithDeadline(ctx, deadline)
-						reader, openErr := r.openArchived(fileCtx, info)
-						if openErr != nil {
-							cancel()
-							results[i] = archiveOut{done: true, err: openErr}
-							continue
-						}
 						var pos strata.ScanPosition
 						if strconv.FormatInt(f.ID, 10) == c.File {
 							pos = c.Pos
 						}
-						scan, scanErr := reader.ScanAggregateFrom(fileCtx, pos, content.ScanOptions{
+						scanOpts := content.ScanOptions{
 							Query:         query,
 							Source:        f.SourceName,
 							Redactor:      redactor,
@@ -346,7 +376,30 @@ func (r *Router) aggregateArchived(
 							AggregateMeta: content.ExtractMeta{Source: f.SourceName, Machine: f.MachineID, File: f.Name},
 							MaxGroups:     req.Spec.MaxGroups,
 							IncludeSample: req.Spec.IncludeSample,
-						})
+						}
+						var scan strata.ScanResult
+						var scanErr error
+						if pos.Offset == 0 && (r.cache == nil || info.ObjectSize > cacheBlockBytes) {
+							if opener, ok := r.deps.Objects.(ObjectStreamOpener); ok {
+								rc, openErr := opener.Open(fileCtx, info.ObjectKey)
+								if openErr != nil {
+									cancel()
+									results[i] = archiveOut{done: true, err: openErr}
+									continue
+								}
+								scan, scanErr = content.ScanAggregateStream(fileCtx, rc, info.Compressed, scanOpts)
+								cancel()
+								results[i] = archiveOut{done: true, scan: scan, err: scanErr}
+								continue
+							}
+						}
+						reader, openErr := r.openArchived(fileCtx, info)
+						if openErr != nil {
+							cancel()
+							results[i] = archiveOut{done: true, err: openErr}
+							continue
+						}
+						scan, scanErr = reader.ScanAggregateFrom(fileCtx, pos, scanOpts)
 						cancel()
 						results[i] = archiveOut{done: true, scan: scan, err: scanErr}
 					}
@@ -392,7 +445,7 @@ func (r *Router) aggregateArchived(
 			}
 		}
 		if req.OnProgress != nil {
-			req.OnProgress(stats.ScannedFiles, int(agg.Snapshot(0).TotalMatched))
+			req.OnProgress(stats.ScannedFiles, int(agg.TotalMatched()))
 		}
 		if page.NextCursor == "" {
 			return nil, PageStopComplete, nil
@@ -405,7 +458,7 @@ func (r *Router) aggregateArchived(
 func (r *Router) aggregateLiveCopies(ctx context.Context, req AggregateRequest, warnings *[]strata.NodeWarning) (map[strata.ArchiveIdentity]struct{}, error) {
 	copies := make(map[strata.ArchiveIdentity]struct{})
 	for after := ""; ; {
-		list, more, err := r.localCandidates(ctx, req.Filter, req.Scope, after, warnings)
+		list, more, err := r.liveCandidates(ctx, req.Filter, req.Scope, after, warnings)
 		if err != nil {
 			return nil, err
 		}
@@ -413,7 +466,7 @@ func (r *Router) aggregateLiveCopies(ctx context.Context, req AggregateRequest, 
 			if f.Fingerprint != "" {
 				copies[archiveIdentity(f)] = struct{}{}
 			}
-			after = localKey(f)
+			after = liveKey(f)
 		}
 		if !more || len(list.Files) == 0 {
 			return copies, nil

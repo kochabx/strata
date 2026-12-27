@@ -13,11 +13,11 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// Files lists local files across agents. Unreachable agents become warnings.
+// Files lists live files across agents. Unreachable agents become warnings.
 func (c *Client) Files(
 	ctx context.Context,
 	machineID string,
-	req strata.LocalFilesRequest,
+	req strata.NodeFilesRequest,
 ) (strata.NodeFileListing, error) {
 	nodes, err := c.Targets(ctx, machineID, req.Source)
 	if err != nil {
@@ -71,7 +71,7 @@ func (c *Client) Files(
 				answers[i].warn = &strata.NodeWarning{MachineID: node.MachineID, Error: warnings[0], IncompleteFileList: true}
 			}
 			for _, f := range resp.GetFiles() {
-				if strata.LocalFileCursor(f.GetSource(), f.GetName()) <= after {
+				if strata.LiveFileCursor(f.GetSource(), f.GetName()) <= after {
 					continue
 				}
 				answers[i].files = append(answers[i].files, fileFromPB(f, node.MachineID))

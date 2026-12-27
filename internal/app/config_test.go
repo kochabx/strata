@@ -206,7 +206,7 @@ func TestStdioQueryProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(result.Tools) != 6 {
+	if err != nil || len(result.Tools) != 5 {
 		t.Errorf("stdio tools=%+v err=%v", result, err)
 	}
 	if err := session.Close(); err != nil {

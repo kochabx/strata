@@ -17,18 +17,38 @@ import (
 func diskGauges(sources []config.Source) func(context.Context) (map[string]float64, error) {
 	return func(ctx context.Context) (map[string]float64, error) {
 		values := map[string]float64{}
+		if len(sources) == 0 {
+			return values, nil
+		}
+		type diskResult struct {
+			avail uint64
+			err   error
+		}
+		results := make([]diskResult, len(sources))
+		var wg sync.WaitGroup
+		for i, source := range sources {
+			wg.Go(func() {
+				if err := ctx.Err(); err != nil {
+					results[i].err = err
+					return
+				}
+				disk, err := fs.GetDiskUsage(source.Path)
+				if err != nil {
+					results[i].err = fmt.Errorf("source disk: %w", err)
+					return
+				}
+				results[i].avail = disk.Available
+			})
+		}
+		wg.Wait()
 		// Minimum available bytes across source volumes avoids path-valued labels.
 		var available uint64
-		for i, source := range sources {
-			if err := ctx.Err(); err != nil {
-				return values, err
+		for i, r := range results {
+			if r.err != nil {
+				return values, r.err
 			}
-			disk, err := fs.GetDiskUsage(source.Path)
-			if err != nil {
-				return values, fmt.Errorf("source disk: %w", err)
-			}
-			if i == 0 || disk.Available < available {
-				available = disk.Available
+			if i == 0 || r.avail < available {
+				available = r.avail
 			}
 		}
 		values["strata_source_min_available_bytes"] = float64(available)

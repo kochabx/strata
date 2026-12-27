@@ -11,7 +11,7 @@ const hotWalkBatch = 128
 
 // Index builds sort their own output. ReadDir in batches so a flat directory
 // does not have to fit in memory before the first file is processed.
-func walkHotIndex(tree iofs.FS, name string, visit iofs.WalkDirFunc) error {
+func walkLiveIndex(tree iofs.FS, name string, visit iofs.WalkDirFunc) error {
 	file, err := tree.Open(name)
 	if err != nil {
 		return visit(name, nil, err)
@@ -29,7 +29,7 @@ func walkHotIndex(tree iofs.FS, name string, visit iofs.WalkDirFunc) error {
 				return err
 			}
 			if entry.IsDir() {
-				if err := walkHotIndex(tree, child, visit); err != nil {
+				if err := walkLiveIndex(tree, child, visit); err != nil {
 					return err
 				}
 			}

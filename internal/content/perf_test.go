@@ -180,7 +180,7 @@ func TestFrameStreamCloseEarlyAndErrors(t *testing.T) {
 	src.Close()
 
 	// A failing range read surfaces as a read error.
-	failing := failAfter{r: bytes.NewReader(object), limit: int64(len(object)) / 2}
+	failing := failAfter{r: bytes.NewReader(object), limit: reader.Frames()[len(reader.Frames())/2].Offset}
 	reader.ra = failing
 	src, err = reader.OpenAt(0)
 	if err != nil {

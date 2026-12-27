@@ -72,7 +72,7 @@ func TestConcurrentSearchPagesMatchSerial(t *testing.T) {
 			Object:   strata.ArchivedObject{Key: key, Size: int64(len(objects.data[key])), Compressed: true},
 		})
 	}
-	nodes := NewLocalNodes(NewLocal("m1", dirStore{"api": dir}))
+	nodes := NewDirectNodes(NewNodeReader("m1", dirStore{"api": dir}))
 	for _, chunk := range []int64{150, 400, 0} {
 		for _, limit := range []int{1, 3, 10} {
 			req := SearchRequest{Scope: strata.ScopeAll, Filter: strata.Filter{SourceName: "api", TimeRange: strata.TimeRange{Start: 1}}, Text: "ERROR", MaxMatches: limit}
@@ -178,7 +178,7 @@ func (s slowCounting) ReadAt(p []byte, off int64) (int, error) {
 
 // The agent compiles each distinct rule set once and reuses it.
 func TestLocalReusesCompiledRedactors(t *testing.T) {
-	local := NewLocal("m1", dirStore{})
+	local := NewNodeReader("m1", dirStore{})
 	rules := []strata.RedactRule{{Name: "phone", Pattern: `1[3-9]\d{9}`, KeepPrefix: 3, KeepSuffix: 4, Searchable: true}}
 	first, err := local.redactor(rules)
 	if err != nil || first == nil {

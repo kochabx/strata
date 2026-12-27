@@ -5,7 +5,8 @@ import (
 )
 
 type Command struct {
-	Mode             strata.ArchiveMode
+	Trigger          strata.ArchiveTrigger
+	Policy           strata.ArchivePolicy
 	Paths            []string
 	SourceName       string
 	DiskLowWatermark float64

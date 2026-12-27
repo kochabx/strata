@@ -77,7 +77,7 @@ func TestStoreGroupDefinesArchiveNameAndKeepsFingerprint(t *testing.T) {
 				cfg,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
-				&Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"},
+				&Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"},
 				func(entry strata.PreviewEntry) error {
 					preview = entry
 					return nil
@@ -100,7 +100,7 @@ func TestStoreGroupDefinesArchiveNameAndKeepsFingerprint(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer service.Close()
-			if _, err := service.Run(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"}); err != nil {
+			if _, err := service.Run(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"}); err != nil {
 				t.Fatal(err)
 			}
 			if repo.entry == nil || repo.entry.Name != tc.want || repo.entry.Fingerprint != fingerprint || repo.entry.Object.Key != expected || repo.entry.DisplayGroup != expectedDisplay {
@@ -140,7 +140,7 @@ func TestInvalidExpandedStoreGroupRetainsSourceAndReleasesLock(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream, err := planner.Discover(context.Background(), &Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"})
+			stream, err := planner.Discover(context.Background(), &Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +194,7 @@ func TestDefaultStoreStripsSourcePathWhileCustomRuleControlsFullPath(t *testing.
 				cfg,
 				fs.NewScanner(fs.ScannerConfig{}, locker),
 				fs.NewProcessor(locker),
-				&Command{Mode: strata.ArchiveModeOnDemand, SourceName: "logs"},
+				&Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "logs"},
 				func(entry strata.PreviewEntry) error {
 					entries = append(entries, entry)
 					return nil

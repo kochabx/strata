@@ -61,44 +61,20 @@ func ProjectJSON(line string, fields []string) (map[string]any, bool) {
 }
 
 func projectJSONStatus(line string, fields []string) (map[string]any, jsonParseStatus) {
-	trimmed := strings.TrimSpace(line)
-	idx := strings.IndexByte(trimmed, '{')
-	if len(fields) == 0 || idx < 0 {
+	if len(fields) == 0 {
 		return nil, jsonParseFailed
 	}
-	tree := buildFieldTree(fields)
-	dec := jsontext.NewDecoder(strings.NewReader(trimmed[idx:]))
-	out := make(map[string]any, len(fields))
-	err := projectObject(dec, tree, out, nil, "")
-	if err == nil {
-		return out, jsonParseComplete
-	}
-	if len(out) > 0 {
-		return out, jsonParsePartial
-	}
-	return nil, jsonParseFailed
+	return projectJSONTreeStatus(line, buildFieldTree(fields), len(fields), nil, "")
 }
 
-func projectJSONWithRedactor(out, rawText string, fields []string, redactor *Redactor, source string) (map[string]any, bool) {
-	projected, status := projectJSONStatus(out, fields)
-	if status != jsonParseComplete && redactor != nil && rawText != "" && rawText != out {
-		rawOut, rawStatus := projectJSONRedactedStatus(rawText, fields, redactor, source)
-		if rawStatus > status || (rawStatus == status && len(rawOut) > len(projected)) {
-			return rawOut, rawStatus != jsonParseFailed
-		}
-	}
-	return projected, status != jsonParseFailed
-}
-
-func projectJSONRedactedStatus(line string, fields []string, redactor *Redactor, source string) (map[string]any, jsonParseStatus) {
+func projectJSONTreeStatus(line string, tree *fieldNode, fieldCount int, redactor *Redactor, source string) (map[string]any, jsonParseStatus) {
 	trimmed := strings.TrimSpace(line)
 	idx := strings.IndexByte(trimmed, '{')
-	if len(fields) == 0 || idx < 0 {
+	if tree == nil || idx < 0 {
 		return nil, jsonParseFailed
 	}
-	tree := buildFieldTree(fields)
 	dec := jsontext.NewDecoder(strings.NewReader(trimmed[idx:]))
-	out := make(map[string]any, len(fields))
+	out := make(map[string]any, fieldCount)
 	err := projectObject(dec, tree, out, redactor, source)
 	if err == nil {
 		return out, jsonParseComplete
@@ -107,6 +83,17 @@ func projectJSONRedactedStatus(line string, fields []string, redactor *Redactor,
 		return out, jsonParsePartial
 	}
 	return nil, jsonParseFailed
+}
+
+func projectJSONWithRedactor(out, rawText string, tree *fieldNode, fieldCount int, redactor *Redactor, source string) (map[string]any, bool) {
+	projected, status := projectJSONTreeStatus(out, tree, fieldCount, nil, "")
+	if status != jsonParseComplete && redactor != nil && rawText != "" && rawText != out {
+		rawOut, rawStatus := projectJSONTreeStatus(rawText, tree, fieldCount, redactor, source)
+		if rawStatus > status || (rawStatus == status && len(rawOut) > len(projected)) {
+			return rawOut, rawStatus != jsonParseFailed
+		}
+	}
+	return projected, status != jsonParseFailed
 }
 
 func projectObject(dec *jsontext.Decoder, node *fieldNode, out map[string]any, redactor *Redactor, source string) error {

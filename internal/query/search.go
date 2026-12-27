@@ -26,8 +26,6 @@ type SearchRequest struct {
 	Cursor     string
 	Raw        bool // skip redaction; transports allow it only for trusted callers
 
-	SummaryOnly bool // return per-slice match counts and line bounds
-
 	// Runtime-only controls (not part of cursor hash).
 	CompactPage bool                            // skip empty results and continue across scan chunks
 	MaxBytes    int                             // optional approximate match-content byte budget; 0 = unlimited
@@ -63,10 +61,9 @@ type SearchWindow struct {
 
 type SearchedFile struct {
 	strata.FileInfo
-	Summary     *strata.ScanSummary `json:"-"`
-	Matches     []strata.Match      `json:"matches"`
-	MoreMatches bool                `json:"more_matches,omitzero"`
-	Error       string              `json:"error,omitzero"`
+	Matches     []strata.Match `json:"matches"`
+	MoreMatches bool           `json:"more_matches,omitzero"`
+	Error       string         `json:"error,omitzero"`
 	// Resume restarts the search at this file's slice of the page; pass it
 	// to ResumeAfter to continue after a match that was returned.
 	Resume string `json:"-"`
@@ -178,14 +175,13 @@ func searchHash(req SearchRequest) string {
 	filter := req.Filter
 	filter.TimeRange = strata.TimeRange{}
 	data, _ := json.Marshal(struct {
-		Scope       strata.Scope
-		Filter      strata.Filter
-		Text        string
-		Regex       string
-		Fields      []string `json:",omitzero"`
-		Raw         bool
-		SummaryOnly bool `json:",omitzero"`
-	}{req.Scope, filter, req.Text, req.Regex, req.Fields, req.Raw, req.SummaryOnly})
+		Scope  strata.Scope
+		Filter strata.Filter
+		Text   string
+		Regex  string
+		Fields []string `json:",omitzero"`
+		Raw    bool
+	}{req.Scope, filter, req.Text, req.Regex, req.Fields, req.Raw})
 	sum := sha256.Sum256(data)
 	return base64.RawURLEncoding.EncodeToString(sum[:12])
 }

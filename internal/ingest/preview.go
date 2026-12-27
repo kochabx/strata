@@ -18,7 +18,7 @@ func Preview(
 	req *Command,
 	emit func(strata.PreviewEntry) error,
 ) error {
-	if req == nil || req.Mode != strata.ArchiveModeOnDemand || scanner == nil || processor == nil || emit == nil {
+	if req == nil || req.Trigger != strata.TriggerManual || scanner == nil || processor == nil || emit == nil {
 		return fmt.Errorf("%w: invalid preview request", strata.ErrInvalidInput)
 	}
 	planner, err := NewPlanner(PlannerConfig{Sources: cfg.Sources, Buffer: cfg.FileBuffer}, scanner)

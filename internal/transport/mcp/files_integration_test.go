@@ -19,14 +19,14 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-type testHotStore struct{ *fs.HotFiles }
+type testLiveStore struct{ *fs.LiveFiles }
 
-func (s testHotStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
-	return s.HotFiles.Open(ctx, source, name)
+func (s testLiveStore) Open(ctx context.Context, source, name string) (query.LiveFile, error) {
+	return s.LiveFiles.Open(ctx, source, name)
 }
 
-func (s testHotStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
-	return s.HotFiles.OpenLeased(ctx, source, name, identity)
+func (s testLiveStore) OpenLeased(ctx context.Context, source, name, identity string) (query.LiveFile, error) {
+	return s.LiveFiles.OpenLeased(ctx, source, name, identity)
 }
 
 type countingFileReader struct {
@@ -51,9 +51,9 @@ func TestFileToolsWithRealOnlineLogs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat(strings.Repeat("x", 180)+"\n", 8)+"needle\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 	reader := &countingFileReader{Router: router}
 	session := connect(t, New(reader, Options{OnlineOnly: true, MaxResultBytes: 1100}))
@@ -149,9 +149,9 @@ func TestReadFileTailRespectsMaxResultBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 	session := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: 1100}))
 
@@ -224,52 +224,6 @@ func TestFitReadResultTailOmitsLineNumbersEvenWhenPresent(t *testing.T) {
 	}
 }
 
-func TestFilesOnlyAcrossChunksAndResponsePages(t *testing.T) {
-	dir := t.TempDir()
-	expected := make(map[string]bool)
-	for i := range 10 {
-		name := fmt.Sprintf("service-%02d-%s.log", i, strings.Repeat("n", 100))
-		expected[name] = true
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("needle\nmiss\nneedle\nmiss\nneedle\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
-	t.Cleanup(func() { _ = store.Close() })
-	router := query.NewRouter(query.Config{Mode: strata.ModeOnline, ScanChunkBytes: 8, SearchConcurrency: 4}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
-	})
-	const budget = 1100
-	session := connect(t, New(router, Options{OnlineOnly: true, MaxResultBytes: budget}))
-	args := map[string]any{"source": "api", "text": "needle", "output_mode": "files_only", "max_matches": 50}
-	for page := 1; ; page++ {
-		if page > 10 {
-			t.Fatal("response cursor did not advance")
-		}
-		var result SearchContentResult
-		if response := call(t, session, "search_content", args, &result); response.IsError {
-			t.Fatalf("page %d: %s", page, errorText(response))
-		}
-		encoded, err := json.Marshal(result)
-		if err != nil || len(encoded) > budget || len(result.Files) == 0 || result.Coverage != coverageComplete {
-			t.Fatalf("page %d: size=%d result=%+v err=%v", page, len(encoded), result, err)
-		}
-		for _, file := range result.Files {
-			if !expected[file.Name] || file.MatchCount != 3 || file.FirstLine != 1 || file.LastLine != 5 || len(file.Matches) != 0 {
-				t.Fatalf("unexpected summary: %+v", file)
-			}
-			delete(expected, file.Name)
-		}
-		if result.Cursor == nil {
-			if len(expected) != 0 || page == 1 {
-				t.Fatalf("expected response pagination with no missing files, page=%d missing=%v", page, expected)
-			}
-			break
-		}
-		args["cursor"] = *result.Cursor
-	}
-}
-
 func BenchmarkMCPOnlineSearch(b *testing.B) {
 	dir := b.TempDir()
 	const files = 96
@@ -279,10 +233,10 @@ func BenchmarkMCPOnlineSearch(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	b.Cleanup(func() { _ = store.Close() })
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline, SearchConcurrency: 4}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 	for _, term := range []string{"rare marker", "INFO"} {
 		b.Run(term, func(b *testing.B) {
@@ -291,7 +245,7 @@ func BenchmarkMCPOnlineSearch(b *testing.B) {
 			var calls, size int64
 			for b.Loop() {
 				start := time.Now()
-				args := map[string]any{"source": "api", "text": term, "output_mode": "files_only", "max_matches": 1000}
+				args := map[string]any{"source": "api", "text": term, "max_matches": 1000}
 				for {
 					var page SearchContentResult
 					result := call(b, session, "search_content", args, &page)
@@ -321,24 +275,28 @@ func BenchmarkMCPOnlineSearch(b *testing.B) {
 }
 
 func TestLiveSearchContinuesAfterRotation(t *testing.T) {
-	for _, mode := range []string{"content"} {
+	for _, mode := range []string{"default"} {
 		for _, leased := range []bool{true, false} {
 			for _, replacement := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/leased=%t/replacement=%t", mode, leased, replacement), func(t *testing.T) {
 					dir := t.TempDir()
 					original := filepath.Join(dir, "a.log")
-					for _, name := range []string{original, filepath.Join(dir, "b.log")} {
+					for _, name := range []string{filepath.Join(dir, "b.log"), original} {
 						if err := os.WriteFile(name, []byte("needle first\nneedle second\n"), 0600); err != nil {
 							t.Fatal(err)
 						}
 					}
-					store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+					past := time.Now().Add(-time.Minute)
+					if err := os.Chtimes(filepath.Join(dir, "b.log"), past, past); err != nil {
+						t.Fatal(err)
+					}
+					store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 					t.Cleanup(func() { _ = store.Close() })
 					router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
-						Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+						Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 					})
 					session := connect(t, New(router, Options{OnlineOnly: true}))
-					args := map[string]any{"source": "api", "text": "needle", "output_mode": mode, "max_matches": 1}
+					args := map[string]any{"source": "api", "text": "needle", "max_matches": 1}
 					var first SearchContentResult
 					if response := call(t, session, "search_content", args, &first); response.IsError ||
 						first.Cursor == nil || first.Coverage != coverageComplete || len(first.Files) != 1 || first.Files[0].Name != "a.log" {
@@ -401,10 +359,10 @@ func TestLiveSearchCursorWithoutIdentityRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	t.Cleanup(func() { _ = store.Close() })
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 	session := connect(t, New(router, Options{OnlineOnly: true}))
 	args := map[string]any{"source": "api", "text": "needle", "max_matches": 1}
@@ -447,7 +405,7 @@ func TestLiveSearchCursorWithoutIdentityRejected(t *testing.T) {
 	}
 }
 
-func TestMCPAggregateFieldsAndSinglePageFilesOnly(t *testing.T) {
+func TestMCPAggregateAndSearchFields(t *testing.T) {
 	dir := t.TempDir()
 	var body strings.Builder
 	for i := range 1200 {
@@ -456,10 +414,10 @@ func TestMCPAggregateFieldsAndSinglePageFilesOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "app.log"), []byte(body.String()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	t.Cleanup(func() { _ = store.Close() })
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline, SearchConcurrency: 4, ScanChunkBytes: 1024}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 	session := connect(t, New(router, Options{OnlineOnly: true}))
 
@@ -476,21 +434,7 @@ func TestMCPAggregateFieldsAndSinglePageFilesOnly(t *testing.T) {
 		t.Fatalf("unexpected aggregate result: %+v", agg)
 	}
 
-	// 2. search_content with output_mode=files_only returns all 1200 matches in 1 page despite max_matches=10.
-	var summary SearchContentResult
-	if resp := call(t, session, "search_content", map[string]any{
-		"source":      "api",
-		"text":        "500",
-		"output_mode": "files_only",
-		"max_matches": 10,
-	}, &summary); resp.IsError {
-		t.Fatalf("files_only error: %s", errorText(resp))
-	}
-	if summary.Cursor != nil || len(summary.Files) != 1 || summary.Files[0].MatchCount != 1200 || summary.Stats.ReturnedMatches != 1200 {
-		t.Fatalf("expected 1-page files_only with 1200 matches, got %+v", summary)
-	}
-
-	// 3. search_content with fields projects only requested JSON fields.
+	// 2. search_content with fields projects only requested JSON fields.
 	var detail SearchContentResult
 	if resp := call(t, session, "search_content", map[string]any{
 		"source":      "api",
@@ -513,16 +457,16 @@ func TestMCPAggregateFieldsAndSinglePageFilesOnly(t *testing.T) {
 }
 
 type timedAggregateStore struct {
-	testHotStore
+	testLiveStore
 	blocked *atomic.Bool
 }
 
-func (s timedAggregateStore) Open(ctx context.Context, source, name string) (query.HotFile, error) {
+func (s timedAggregateStore) Open(ctx context.Context, source, name string) (query.LiveFile, error) {
 	return s.OpenLeased(ctx, source, name, "")
 }
 
-func (s timedAggregateStore) OpenLeased(ctx context.Context, source, name, identity string) (query.HotFile, error) {
-	f, err := s.HotFiles.OpenLeased(ctx, source, name, identity)
+func (s timedAggregateStore) OpenLeased(ctx context.Context, source, name, identity string) (query.LiveFile, error) {
+	f, err := s.LiveFiles.OpenLeased(ctx, source, name, identity)
 	if err != nil {
 		return nil, err
 	}
@@ -530,12 +474,12 @@ func (s timedAggregateStore) OpenLeased(ctx context.Context, source, name, ident
 }
 
 type timedAggregateFile struct {
-	*fs.HotFile
+	*fs.LiveFile
 	blocked *atomic.Bool
 }
 
 func (f timedAggregateFile) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	if off >= 64<<10 && f.blocked.CompareAndSwap(false, true) {
+	if off >= 256<<10 && f.blocked.CompareAndSwap(false, true) {
 		<-ctx.Done()
 		return 0, ctx.Err()
 	}
@@ -544,18 +488,18 @@ func (f timedAggregateFile) ReadAtContext(ctx context.Context, p []byte, off int
 
 func TestMCPAggregateResumesAfterTimeoutAndRotation(t *testing.T) {
 	dir := t.TempDir()
-	const count = 9000
+	const count = 18000
 	body := strings.Repeat("{\"status\":\"error\"}\n", count)
 	name := filepath.Join(dir, "live.log")
 	if err := os.WriteFile(name, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	t.Cleanup(func() { _ = store.Close() })
 	router := query.NewRouter(query.Config{
 		Mode: strata.ModeOnline, ScanChunkBytes: 16 << 10, ScanChunkTimeout: 200 * time.Millisecond,
 	}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", timedAggregateStore{testHotStore{store}, &atomic.Bool{}})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", timedAggregateStore{testLiveStore{store}, &atomic.Bool{}})),
 	})
 	session := connect(t, New(router, Options{OnlineOnly: true}))
 	args := map[string]any{"source": "api", "group_by": []string{"status"}}
@@ -600,10 +544,10 @@ func TestMCPListFilesSinceAndBudgetFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	t.Cleanup(func() { _ = store.Close() })
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 
 	// 1. list_files with since must forward the time window start (future since filters out existing files).
@@ -666,7 +610,7 @@ func TestMCPListFilesSinceAndBudgetFallbacks(t *testing.T) {
 	}
 }
 
-func TestMCPInspectSchemaAndFailFastTimeBucket(t *testing.T) {
+func TestMCPFailFastTimeBucket(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "gateway.log")
 	body := strings.Join([]string{
@@ -677,29 +621,14 @@ func TestMCPInspectSchemaAndFailFastTimeBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := fs.NewHotFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
+	store := fs.NewLiveFiles([]strata.SourceConfig{{Name: "api", Path: dir}}, 0)
 	t.Cleanup(func() { _ = store.Close() })
 	router := query.NewRouter(query.Config{Mode: strata.ModeOnline}, query.Deps{
-		Nodes: query.NewLocalNodes(query.NewLocal("m1", testHotStore{store})),
+		Nodes: query.NewDirectNodes(query.NewNodeReader("m1", testLiveStore{store})),
 	})
 	session := connect(t, New(router, Options{OnlineOnly: true}))
 
-	// 1. inspect_schema discovers fields and REQUEST_DATE without mistaking numeric "time" for a timestamp.
-	var inspected InspectSchemaResult
-	if resp := call(t, session, "inspect_schema", map[string]any{
-		"source": "api",
-		"name":   "gateway.log",
-	}, &inspected); resp.IsError {
-		t.Fatalf("inspect_schema error: %s", errorText(resp))
-	}
-	if inspected.Schema.Format != "json" || inspected.Schema.JSONLines != 2 {
-		t.Fatalf("unexpected inspect schema: %+v", inspected.Schema)
-	}
-	if len(inspected.Schema.TimeCandidates) != 1 || inspected.Schema.TimeCandidates[0].Field != "REQUEST_DATE" {
-		t.Fatalf("expected REQUEST_DATE candidate, got %+v", inspected.Schema.TimeCandidates)
-	}
-
-	// 2. aggregate_content with time_bucket and no time_field fails fast.
+	// aggregate_content with time_bucket and no time_field fails fast.
 	if resp := call(t, session, "aggregate_content", map[string]any{
 		"source":      "api",
 		"group_by":    []string{"URL"},

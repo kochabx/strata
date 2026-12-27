@@ -17,9 +17,11 @@ type Config struct {
 	Mode             strata.Mode
 	ScanChunkBytes   int64
 	ScanChunkTimeout time.Duration
-	CacheBytes       int64
-	CacheTTL         time.Duration
-	Redactor         *content.Redactor
+	CacheBytes        int64
+	CacheTTL          time.Duration
+	CacheDiskPath     string
+	CacheDiskMaxBytes int64
+	Redactor          *content.Redactor
 	// SearchConcurrency bounds files scanned at once in one search page.
 	SearchConcurrency int
 	// SourceTime configures per-source default timestamp fields and layouts.
@@ -36,13 +38,14 @@ type Deps struct {
 	Jobs     JobReader
 }
 
-// Router answers hot and cold reads behind one model: local files on live
+// Router answers live and archived reads behind one model: live files on
 // agents, and committed archives in object storage.
 type Router struct {
 	cfg                        Config
 	deps                       Deps
 	cache                      *FrameCache
-	scannedFiles, scannedBytes atomic.Int64
+	scannedFiles, scannedBytes           atomic.Int64
+	bloomSkippedFiles, bloomSkippedFrames atomic.Int64
 }
 
 func NewRouter(cfg Config, deps Deps) *Router {
@@ -55,7 +58,7 @@ func NewRouter(cfg Config, deps Deps) *Router {
 	cfg.ScanChunkBytes = cmp.Or(cfg.ScanChunkBytes, defaultScanBytes)
 	cfg.ScanChunkTimeout = cmp.Or(cfg.ScanChunkTimeout, defaultScanTimeout)
 	cfg.SearchConcurrency = max(cmp.Or(cfg.SearchConcurrency, defaultSearchConcurrency), 1)
-	return &Router{cfg: cfg, deps: deps, cache: NewFrameCache(cfg.CacheBytes, cfg.CacheTTL)}
+	return &Router{cfg: cfg, deps: deps, cache: NewFrameCacheWithDisk(cfg.CacheBytes, cfg.CacheTTL, cfg.CacheDiskPath, cfg.CacheDiskMaxBytes)}
 }
 
 // Cache exposes the frame cache (nil when disabled).
@@ -64,6 +67,11 @@ func (r *Router) Cache() *FrameCache { return r.cache }
 // ScanStats reports files and bytes read by content searches in this process.
 func (r *Router) ScanStats() (files, bytes int64) {
 	return r.scannedFiles.Load(), r.scannedBytes.Load()
+}
+
+// BloomStats reports archive files and compressed frames skipped by 4-gram Bloom pruning.
+func (r *Router) BloomStats() (files, frames int64) {
+	return r.bloomSkippedFiles.Load(), r.bloomSkippedFrames.Load()
 }
 
 func (r *Router) ArchiveRangeReads() int64 {
@@ -83,14 +91,14 @@ func (r *Router) redactor(raw bool) *content.Redactor {
 	return r.cfg.Redactor
 }
 
-// localApplies reports whether the filter can match local files, which have
+// liveApplies reports whether the filter can match live files, which have
 // no archive group, fingerprint or path pattern.
-func localApplies(scope strata.Scope, f strata.Filter) bool {
+func liveApplies(scope strata.Scope, f strata.Filter) bool {
 	return scope.Includes(strata.LocationLive) && f.DisplayGroup == "" && f.Fingerprint == "" && f.Pattern == ""
 }
 
 func (r *Router) startPhase(scope strata.Scope, filter strata.Filter) strata.Location {
-	if r.deps.Nodes != nil && localApplies(scope, filter) {
+	if r.deps.Nodes != nil && liveApplies(scope, filter) {
 		return strata.LocationLive
 	}
 	return strata.LocationArchived
@@ -104,9 +112,9 @@ func (r *Router) withNodeSnapshot(ctx context.Context) context.Context {
 	return ctx
 }
 
-// localFiles lists live files sorted by (machine, source, name).
-func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope strata.Scope, after string, limit int) (strata.NodeFileListing, error) {
-	req := strata.LocalFilesRequest{Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
+// liveFiles lists live files sorted by (machine, source, name).
+func (r *Router) liveFiles(ctx context.Context, filter strata.Filter, scope strata.Scope, after string, limit int) (strata.NodeFileListing, error) {
+	req := strata.NodeFilesRequest{Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
 	req.AfterMachine, req.After, _ = strata.CutFileCursor(after)
 	req.Limit = limit
 	listing, err := r.deps.Nodes.Files(ctx, filter.MachineID, req)
@@ -120,33 +128,40 @@ func (r *Router) localFiles(ctx context.Context, filter strata.Filter, scope str
 	return listing, nil
 }
 
-const localCandidateBatch = 64
+const liveCandidateBatch = 64
 
-// localCandidates reads a bounded batch, leaving one lookahead entry to
+// liveCandidates reads a bounded batch, leaving one lookahead entry to
 // distinguish a full final batch from one that needs another listing.
-func (r *Router) localCandidates(ctx context.Context, filter strata.Filter, scope strata.Scope, after string, warnings *[]strata.NodeWarning) (strata.NodeFileListing, bool, error) {
-	listing, err := r.localFiles(ctx, filter, scope, after, localCandidateBatch+1)
+func (r *Router) liveCandidates(ctx context.Context, filter strata.Filter, scope strata.Scope, after string, warnings *[]strata.NodeWarning) (strata.NodeFileListing, bool, error) {
+	req := strata.NodeFilesRequest{Source: filter.SourceName, Name: filter.Name, Contains: filter.Contains, TimeRange: filter.TimeRange, IncludeFingerprint: scope.Includes(strata.LocationArchived) && r.ArchivesEnabled()}
+	req.AfterMachine, req.After, _ = strata.CutFileCursor(after)
+	req.Limit = liveCandidateBatch + 1
+	listing, err := r.deps.Nodes.Files(ctx, filter.MachineID, req)
 	if err != nil {
 		return listing, false, err
 	}
+	slices.SortFunc(listing.Files, compareNodeFiles)
 	for _, warning := range listing.Warnings {
 		if !slices.Contains(*warnings, warning) {
 			*warnings = append(*warnings, warning)
 		}
 	}
-	listing.Files = listing.Files[skipLocal(listing.Files, after):]
-	more := len(listing.Files) > localCandidateBatch
-	listing.Files = listing.Files[:min(len(listing.Files), localCandidateBatch)]
+	listing.Files = listing.Files[skipLive(listing.Files, after):]
+	more := len(listing.Files) > liveCandidateBatch
+	listing.Files = listing.Files[:min(len(listing.Files), liveCandidateBatch)]
+	if window := filter.TimeRange; window.Start != 0 || window.End != 0 {
+		listing.Files = slices.DeleteFunc(listing.Files, func(f strata.FileInfo) bool { return !window.Overlaps(f.BirthTime, f.ModifyTime.Unix()) })
+	}
 	return listing, more, nil
 }
 
-// skipLocal returns the index of the first local file after the cursor.
-func skipLocal(files []strata.FileInfo, after string) int {
+// skipLive returns the index of the first live file after the cursor.
+func skipLive(files []strata.FileInfo, after string) int {
 	if after == "" {
 		return 0
 	}
-	i, _ := slices.BinarySearchFunc(files, after, compareLocalCursor)
-	if i < len(files) && compareLocalCursor(files[i], after) == 0 {
+	i, _ := slices.BinarySearchFunc(files, after, compareLiveCursor)
+	if i < len(files) && compareLiveCursor(files[i], after) == 0 {
 		i++
 	}
 	return i
@@ -184,6 +199,7 @@ func FileInfoOf(f *strata.File) strata.FileInfo {
 		ObjectKey:    f.Object.Key,
 		ObjectSize:   f.Object.Size,
 		Compressed:   f.Object.Compressed,
+		Bloom:        f.Object.Bloom,
 	}
 	if f.Metadata.ModifyTime > 0 {
 		info.ModifyTime = time.Unix(f.Metadata.ModifyTime, 0).UTC()
@@ -197,8 +213,8 @@ func (r *Router) ArchivesEnabled() bool {
 func (r *Router) OnlineEnabled() bool { return r.cfg.Mode != strata.ModeArchive }
 
 var errArchivesDisabled = fmt.Errorf("%w: archives require mode: archive or hybrid", strata.ErrInvalidInput)
-var errOnlineDisabled = fmt.Errorf("%w: local files require mode: online or hybrid", strata.ErrInvalidInput)
-var errLocalUnavailable = fmt.Errorf("%w: local files are not available in this mode", strata.ErrInvalidInput)
+var errOnlineDisabled = fmt.Errorf("%w: live files require mode: online or hybrid", strata.ErrInvalidInput)
+var errLiveUnavailable = fmt.Errorf("%w: live files are not available in this mode", strata.ErrInvalidInput)
 
 func (r *Router) scope(scope strata.Scope) (strata.Scope, error) {
 	switch r.cfg.Mode {

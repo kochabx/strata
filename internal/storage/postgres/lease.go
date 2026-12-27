@@ -122,12 +122,12 @@ func (d *Repository) MarkUploaded(ctx context.Context, entry *strata.ArchiveRese
 		return strata.ErrInvalidInput
 	}
 	tag, err := d.pool.Exec(ctx,
-		`UPDATE archives SET state = $1, object_size = $2, updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
+		`UPDATE archives SET state = $1, object_size = $2, bloom = $8, updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
 		 WHERE id = $3 AND lease_token = $4 AND state <> $5 AND lease_until > clock_timestamp()
 		   AND object_key = $6 AND object_compressed = $7`,
 		string(strata.ArchiveUploaded), entry.Object.Size,
 		entry.ID, entry.LeaseToken, string(strata.ArchiveCommitted),
-		entry.Object.Key, entry.Object.Compressed,
+		entry.Object.Key, entry.Object.Compressed, entry.Object.Bloom,
 	)
 	return checkLeaseUpdate(ctx, tag, err)
 }
@@ -141,6 +141,28 @@ func (d *Repository) Commit(ctx context.Context, id int64, token string) error {
 		 WHERE id = $3 AND lease_token = $4 AND state = $5 AND lease_until > clock_timestamp()`,
 		string(strata.ArchiveCommitted), string(strata.ObjectAvailable),
 		id, token, string(strata.ArchiveUploaded),
+	)
+	return checkLeaseUpdate(ctx, tag, err)
+}
+
+// CommitUploaded atomically records the uploaded object metadata (size, bloom)
+// and transitions the archive to committed in a single database round-trip.
+func (d *Repository) CommitUploaded(ctx context.Context, entry *strata.ArchiveReservation) error {
+	if entry == nil || entry.Object.Size < 0 {
+		return strata.ErrInvalidInput
+	}
+	tag, err := d.pool.Exec(ctx,
+		`UPDATE archives
+		 SET state = $1, object_size = $2, bloom = $8,
+		     lease_token = '', lease_until = NULL,
+		     object_availability = $9, object_checked_at = clock_timestamp(), object_expires_at = NULL,
+		     updated_at = EXTRACT(EPOCH FROM clock_timestamp())::bigint
+		 WHERE id = $3 AND lease_token = $4 AND state <> $5 AND lease_until > clock_timestamp()
+		   AND object_key = $6 AND object_compressed = $7`,
+		string(strata.ArchiveCommitted), entry.Object.Size,
+		entry.ID, entry.LeaseToken, string(strata.ArchiveCommitted),
+		entry.Object.Key, entry.Object.Compressed, entry.Object.Bloom,
+		string(strata.ObjectAvailable),
 	)
 	return checkLeaseUpdate(ctx, tag, err)
 }

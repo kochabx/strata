@@ -59,9 +59,7 @@ func newAggregateCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				for _, w := range res.Warnings {
-					_ = output.Warn(cmd.ErrOrStderr(), "节点 %s 未响应：%s", w.MachineID, w.Error)
-				}
+				warnNodes(cmd, res.Warnings)
 				if asJSON {
 					return encoder.Encode(res)
 				}

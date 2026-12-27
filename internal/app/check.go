@@ -36,7 +36,7 @@ type checkPlan struct {
 	mode    strata.Mode
 	sources []config.Source
 	cluster config.Cluster
-	agent   bool // registers and serves hot reads
+	agent   bool // registers and serves live reads
 }
 
 func loadCheckPlan(ctx context.Context, path, role string) (checkPlan, error) {
@@ -212,7 +212,7 @@ func checkClientNodes(ctx context.Context, client *cluster.Client, nodes []strat
 	results := make([]CheckResult, 0, len(nodes))
 	for _, node := range nodes {
 		result := CheckResult{Name: "cluster.node." + node.MachineID, Detail: node.AdvertiseURL}
-		listing, err := client.Files(ctx, node.MachineID, strata.LocalFilesRequest{Limit: 1})
+		listing, err := client.Files(ctx, node.MachineID, strata.NodeFilesRequest{Limit: 1})
 		switch {
 		case err != nil:
 			result.Detail = err.Error()

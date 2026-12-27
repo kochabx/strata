@@ -28,7 +28,7 @@ func TestPreviewPushNeedsNoRemoteSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	var plans []strata.PreviewEntry
-	err := PreviewPush(context.Background(), cfg, &ingest.Command{Mode: strata.ArchiveModeOnDemand, SourceName: "pictures"}, func(p strata.PreviewEntry) error {
+	err := PreviewPush(context.Background(), cfg, &ingest.Command{Trigger: strata.TriggerManual, Policy: strata.ManualPolicy(), SourceName: "pictures"}, func(p strata.PreviewEntry) error {
 		plans = append(plans, p)
 		return nil
 	})

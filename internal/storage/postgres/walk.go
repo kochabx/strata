@@ -15,7 +15,7 @@ func (d *Repository) Walk(ctx context.Context, criteria strata.Filter, visit fun
 		func(w *whereBuilder, last *strata.File) {
 			w.add("(source_name, name, meta_birth_time, id) > ($1, $2, $3, $4)", last.SourceName, last.Name, last.Metadata.BirthTime, last.ID)
 		},
-		"SELECT "+archiveColumns+" FROM archives WHERE %s ORDER BY source_name, name, meta_birth_time, id LIMIT $%d",
+		"SELECT "+archiveColumnsNoBloom+" FROM archives WHERE %s ORDER BY source_name, name, meta_birth_time, id LIMIT $%d",
 	)
 }
 
@@ -26,7 +26,7 @@ func (d *Repository) WalkLatest(ctx context.Context, criteria strata.Filter, vis
 		func(w *whereBuilder, last *strata.File) {
 			w.add("(source_name, name) > ($1, $2)", last.SourceName, last.Name)
 		},
-		"SELECT DISTINCT ON (source_name, name) "+archiveColumns+" FROM archives WHERE %s ORDER BY source_name, name, id DESC LIMIT $%d",
+		"SELECT DISTINCT ON (source_name, name) "+archiveColumnsNoBloom+" FROM archives WHERE %s ORDER BY source_name, name, id DESC LIMIT $%d",
 	)
 }
 

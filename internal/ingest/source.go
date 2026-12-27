@@ -16,7 +16,7 @@ func withinRoot(root, name string) bool {
 func (s *Planner) sourceFilter(
 	source *strata.SourceConfig,
 	scanPath string,
-	mode strata.ArchiveMode,
+	policy strata.ArchivePolicy,
 ) *strata.DiscoveryFilter {
 	f := &strata.DiscoveryFilter{
 		Path:               scanPath,
@@ -39,8 +39,8 @@ func (s *Planner) sourceFilter(
 		},
 	}
 	f.EnforceTimeConstraints = strata.EnforceTimeConstraints{
-		CreationAge:     mode == strata.ArchiveModeScheduled,
-		ModificationAge: mode != strata.ArchiveModeOnDemand,
+		CreationAge:     policy.RequireCreationAge,
+		ModificationAge: policy.RequireModificationAge,
 	}
 	return f
 }

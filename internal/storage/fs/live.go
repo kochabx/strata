@@ -12,55 +12,75 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kochabx/strata/internal/strata"
 	"golang.org/x/sys/unix"
 )
 
-// HotFiles serves read-only access to source trees through os.Root, which
+const maxFPCacheEntries = 16384
+
+type fpCacheKey struct {
+	source    string
+	name      string
+	devMajor  uint32
+	devMinor  uint32
+	ino       uint64
+	size      int64
+	birth     int64
+	mtimeSec  int64
+	mtimeNsec uint32
+	ctimeSec  int64
+	ctimeNsec uint32
+}
+
+// LiveFiles serves read-only access to source trees through os.Root, which
 // rejects ".." and symlinks that escape the source directory.
-type HotFiles struct {
+type LiveFiles struct {
 	sources      map[string]strata.SourceConfig
 	sourceNames  []string
 	limiter      *ByteLimiter
-	indexes      map[string]*hotIndex
-	leases       *hotLeases
+	indexes      map[string]*liveIndex
+	leases       *liveLeases
 	now          func() time.Time
-	newDiskIndex func() (*hotDiskIndex, error)
+	newDiskIndex func() (*liveDiskIndex, error)
 	baseCtx      context.Context
 	baseCancel   context.CancelFunc
+
+	fpMu    sync.Mutex
+	fpCache map[fpCacheKey]string
 }
 
-// NewHotFiles serves the given sources; readBytesPerSecond 0 disables limiting.
-func NewHotFiles(sources []strata.SourceConfig, readBytesPerSecond int64) *HotFiles {
+// NewLiveFiles serves the given sources; readBytesPerSecond 0 disables limiting.
+func NewLiveFiles(sources []strata.SourceConfig, readBytesPerSecond int64) *LiveFiles {
 	byName := make(map[string]strata.SourceConfig, len(sources))
 	names := make([]string, 0, len(sources))
-	indexes := make(map[string]*hotIndex, len(sources))
+	indexes := make(map[string]*liveIndex, len(sources))
 	baseCtx, baseCancel := context.WithCancel(context.Background())
-	h := &HotFiles{
+	h := &LiveFiles{
 		sources:      byName,
 		limiter:      NewByteLimiter(readBytesPerSecond),
 		indexes:      indexes,
 		now:          time.Now,
-		newDiskIndex: newHotDiskIndex,
+		newDiskIndex: newLiveDiskIndex,
 		baseCtx:      baseCtx,
 		baseCancel:   baseCancel,
 	}
 	for _, source := range sources {
 		byName[source.Name] = source
 		names = append(names, source.Name)
-		indexes[source.Name] = &hotIndex{now: h.now}
+		indexes[source.Name] = &liveIndex{now: h.now}
 	}
 	slices.Sort(names)
 	h.sourceNames = names
-	h.leases = newHotLeases(func() time.Time { return h.now() })
+	h.leases = newLiveLeases(func() time.Time { return h.now() })
 	return h
 }
 
 // Close cancels background snapshot builds and releases any retained disk-index
 // timers and temporary file descriptors.
-func (h *HotFiles) Close() error {
+func (h *LiveFiles) Close() error {
 	if h == nil {
 		return nil
 	}
@@ -78,12 +98,12 @@ func (h *HotFiles) Close() error {
 }
 
 // Sources lists served source names in sorted order.
-func (h *HotFiles) Sources() []string {
+func (h *LiveFiles) Sources() []string {
 	return slices.Clone(h.sourceNames)
 }
 
 // SourceTime returns the configured time schema for source, if any.
-func (h *HotFiles) SourceTime(source string) strata.TimeConfig {
+func (h *LiveFiles) SourceTime(source string) strata.TimeConfig {
 	cfg, ok := h.sources[source]
 	if !ok {
 		return strata.TimeConfig{}
@@ -93,7 +113,7 @@ func (h *HotFiles) SourceTime(source string) strata.TimeConfig {
 
 // SourceTimes returns the configured time schemas keyed by source name for all
 // sources with a non-empty time field.
-func (h *HotFiles) SourceTimes() map[string]strata.TimeConfig {
+func (h *LiveFiles) SourceTimes() map[string]strata.TimeConfig {
 	var out map[string]strata.TimeConfig
 	for name, cfg := range h.sources {
 		if cfg.Time.Field == "" {
@@ -108,10 +128,10 @@ func (h *HotFiles) SourceTimes() map[string]strata.TimeConfig {
 }
 
 // openRoot returns the sandbox root and, for single-file sources, the file name.
-func (h *HotFiles) openRoot(source string) (*os.Root, string, error) {
+func (h *LiveFiles) openRoot(source string) (*os.Root, string, error) {
 	config, ok := h.sources[source]
 	if !ok {
-		return nil, "", fmt.Errorf("%w: unknown local source %q", strata.ErrNotFound, source)
+		return nil, "", fmt.Errorf("%w: unknown live source %q", strata.ErrNotFound, source)
 	}
 	info, err := os.Stat(config.Path)
 	if err != nil {
@@ -126,7 +146,7 @@ func (h *HotFiles) openRoot(source string) (*os.Root, string, error) {
 }
 
 // List iterates regular files in sorted source order.
-func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+func (h *LiveFiles) List(ctx context.Context, req strata.NodeFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		remaining := req.Limit
 		for _, name := range h.sourceNames {
@@ -162,11 +182,11 @@ func (h *HotFiles) List(ctx context.Context, req strata.LocalFilesRequest) iter.
 
 var errStop = errors.New("stop")
 
-func (h *HotFiles) listSource(ctx context.Context, source string, req strata.LocalFilesRequest, yield func(strata.FileInfo, error) bool) bool {
+func (h *LiveFiles) listSource(ctx context.Context, source string, req strata.NodeFilesRequest, yield func(strata.FileInfo, error) bool) bool {
 	return h.listSourceWithWalk(ctx, source, req, yield, iofs.WalkDir)
 }
 
-func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req strata.LocalFilesRequest, yield func(strata.FileInfo, error) bool, walk func(iofs.FS, string, iofs.WalkDirFunc) error) bool {
+func (h *LiveFiles) listSourceWithWalk(ctx context.Context, source string, req strata.NodeFilesRequest, yield func(strata.FileInfo, error) bool, walk func(iofs.FS, string, iofs.WalkDirFunc) error) bool {
 	root, single, err := h.openRoot(source)
 	if err != nil {
 		return yield(strata.FileInfo{}, err)
@@ -180,7 +200,7 @@ func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req st
 		}
 	}()
 	emit := func(name string) bool {
-		if (req.After != "" && strata.LocalFileCursor(source, name) <= req.After) || !strings.Contains(name, req.Contains) {
+		if (req.After != "" && strata.LiveFileCursor(source, name) <= req.After) || !strings.Contains(name, req.Contains) {
 			return true
 		}
 		if err := ctx.Err(); err != nil {
@@ -263,7 +283,7 @@ func (h *HotFiles) listSourceWithWalk(ctx context.Context, source string, req st
 
 // SnapshotFingerprint samples an open sandboxed file only if its listing
 // metadata still describes the same snapshot. Uncertain files remain visible.
-func (h *HotFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) string {
+func (h *LiveFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) string {
 	file, err := h.Open(ctx, f.Source, f.Name)
 	if err != nil {
 		return ""
@@ -279,6 +299,26 @@ func (h *HotFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) s
 		return ""
 	}
 	initial := raw
+	key := fpCacheKey{
+		source:    f.Source,
+		name:      f.Name,
+		devMajor:  raw.Dev_major,
+		devMinor:  raw.Dev_minor,
+		ino:       raw.Ino,
+		size:      before.Size,
+		birth:     before.BirthTime,
+		mtimeSec:  raw.Mtime.Sec,
+		mtimeNsec: raw.Mtime.Nsec,
+		ctimeSec:  raw.Ctime.Sec,
+		ctimeNsec: raw.Ctime.Nsec,
+	}
+	h.fpMu.Lock()
+	if cached, ok := h.fpCache[key]; ok {
+		h.fpMu.Unlock()
+		return cached
+	}
+	h.fpMu.Unlock()
+
 	sourcePath := h.sources[f.Source].Path
 	if info, statErr := os.Stat(sourcePath); statErr == nil && info.IsDir() {
 		sourcePath = filepath.Join(sourcePath, filepath.FromSlash(f.Name))
@@ -292,5 +332,21 @@ func (h *HotFiles) SnapshotFingerprint(ctx context.Context, f strata.FileInfo) s
 	if err != nil || before.Size != after.Size || initial.Ctime != raw.Ctime || initial.Mtime != raw.Mtime {
 		return ""
 	}
+	h.fpMu.Lock()
+	if h.fpCache == nil {
+		h.fpCache = make(map[fpCacheKey]string)
+	} else if len(h.fpCache) >= maxFPCacheEntries {
+		// Evict a quarter of entries rather than wiping the entire cache at once.
+		evict := maxFPCacheEntries / 4
+		for k := range h.fpCache {
+			delete(h.fpCache, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
+	}
+	h.fpCache[key] = fingerprint
+	h.fpMu.Unlock()
 	return fingerprint
 }

@@ -52,7 +52,7 @@ func BenchmarkArchivePipeline(b *testing.B) {
 				b.SetBytes(int64(size.files * size.bytes))
 				b.ReportAllocs()
 				for b.Loop() {
-					result, err := service.Run(b.Context(), &Command{Mode: strata.ArchiveModeScheduled, SourceName: "logs"})
+					result, err := service.Run(b.Context(), &Command{Trigger: strata.TriggerScheduled, Policy: strata.ScheduledPolicy(), SourceName: "logs"})
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -91,7 +91,7 @@ func BenchmarkDiskPressureArchive(b *testing.B) {
 	b.SetBytes(files * fileBytes)
 	b.ReportAllocs()
 	for b.Loop() {
-		result, err := service.Run(b.Context(), &Command{Mode: strata.ArchiveModeDiskPressure, SourceName: "logs", DiskLowWatermark: 70})
+		result, err := service.Run(b.Context(), &Command{Trigger: strata.TriggerDiskPressure, Policy: strata.DiskPressurePolicy(), SourceName: "logs", DiskLowWatermark: 70})
 		if err != nil || result.Stats.Pushed != files {
 			b.Fatalf("archive result=%+v err=%v", result, err)
 		}

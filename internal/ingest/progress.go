@@ -4,9 +4,10 @@ import "github.com/kochabx/strata/internal/strata"
 
 type archiveProgress struct {
 	strata.Stats
-	Mode      strata.ArchiveMode
-	Total     int64
-	Completed int64
+	Trigger        strata.ArchiveTrigger
+	SkipEmptyAudit bool
+	Total          int64
+	Completed      int64
 }
 
 func (p archiveProgress) stats() strata.Stats {

@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS archives (
     object_key text NOT NULL,
     object_size bigint NOT NULL,
     object_compressed boolean NOT NULL DEFAULT false,
+    bloom bytea,
     object_availability text NOT NULL DEFAULT 'unknown'
         CHECK (object_availability IN ('unknown','available','missing','expired')),
     object_checked_at timestamptz,
@@ -27,7 +28,12 @@ CREATE TABLE IF NOT EXISTS archives (
     CONSTRAINT archives_state_check CHECK (state IN ('pending','uploaded','committed'))
 );
 
+-- High-entropy 4 KiB Bloom filters do not compress well; EXTERNAL lets
+-- PostgreSQL serve byte offsets directly without decompressing TOAST pages.
+ALTER TABLE archives ALTER COLUMN bloom SET STORAGE EXTERNAL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_archives_identity ON archives(machine_id,source_name,name,fingerprint);
+CREATE INDEX IF NOT EXISTS idx_archives_machine_birth_id ON archives(machine_id,meta_birth_time DESC,id DESC) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_source_birth_id ON archives(source_name,meta_birth_time DESC,id DESC) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_birth_id ON archives(meta_birth_time DESC,id DESC) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_name_birth_id ON archives(name,meta_birth_time DESC,id DESC) WHERE state='committed';
@@ -39,8 +45,8 @@ CREATE INDEX IF NOT EXISTS idx_archives_latest_size ON archives(machine_id,sourc
 CREATE INDEX IF NOT EXISTS idx_archives_object_key ON archives(object_key COLLATE "C",id);
 CREATE INDEX IF NOT EXISTS idx_archives_name_trgm ON archives USING gin (name gin_trgm_ops) WHERE state='committed';
 CREATE INDEX IF NOT EXISTS idx_archives_runtime ON archives(state,lease_until) WHERE state<>'committed';
-CREATE INDEX IF NOT EXISTS archives_committed_source_window ON archives(source_name,GREATEST(meta_modify_time,meta_birth_time) DESC) WHERE state='committed';
-CREATE INDEX IF NOT EXISTS archives_committed_window ON archives(GREATEST(meta_modify_time,meta_birth_time) DESC) WHERE state='committed';
+CREATE INDEX IF NOT EXISTS archives_committed_source_window ON archives(source_name,GREATEST(meta_modify_time,meta_birth_time) DESC,meta_birth_time DESC,id DESC) WHERE state='committed';
+CREATE INDEX IF NOT EXISTS archives_committed_window ON archives(GREATEST(meta_modify_time,meta_birth_time) DESC,meta_birth_time DESC,id DESC) WHERE state='committed';
 
 CREATE TABLE IF NOT EXISTS archive_jobs (
     id text PRIMARY KEY,
@@ -78,8 +84,6 @@ CREATE INDEX IF NOT EXISTS reclaim_records_retry ON reclaim_records(machine_id,n
     WHERE phase='archived' AND outcome IN ('pending','failed','canceled');
 CREATE INDEX IF NOT EXISTS reclaim_records_due ON reclaim_records(next_attempt_at,id)
     WHERE phase='archived' AND outcome IN ('pending','failed','canceled');
-CREATE INDEX IF NOT EXISTS reclaim_records_next_attempt ON reclaim_records(next_attempt_at,id);
-CREATE INDEX IF NOT EXISTS reclaim_records_updated ON reclaim_records(updated_at);
 CREATE INDEX IF NOT EXISTS reclaim_records_prune ON reclaim_records(updated_at,id)
     WHERE phase='excluded' OR outcome IN ('deleted','missing','changed','retained');
 

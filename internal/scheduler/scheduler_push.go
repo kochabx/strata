@@ -31,7 +31,8 @@ func (t *PushTask) Schedule() TaskSchedule { return t.schedule }
 
 func (t *PushTask) Run(ctx context.Context) error {
 	_, err := t.archiveService.Run(ctx, &ingest.Command{
-		Mode: strata.ArchiveModeScheduled,
+		Trigger: strata.TriggerScheduled,
+		Policy:  strata.ScheduledPolicy(),
 	})
 	return err
 }

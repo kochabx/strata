@@ -37,22 +37,22 @@ import (
 
 const token = "0123456789abcdef0123456789abcdef"
 
-type fakeLocal struct {
+type fakeNodeReader struct {
 	name  string
-	scan  strata.LocalScanRequest
+	scan  strata.NodeScanRequest
 	mu    sync.Mutex
 	calls int
 }
 
-func (f *fakeLocal) Files(ctx context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+func (f *fakeNodeReader) Files(ctx context.Context, req strata.NodeFilesRequest) (strata.LiveFileListing, error) {
 	f.mu.Lock()
 	f.calls++
 	f.mu.Unlock()
 	modified := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	return strata.LocalFileListing{Files: []strata.FileInfo{{Source: cmpOr(req.Source, "api"), Name: f.name, Size: 3, ModifyTime: modified}}}, nil
+	return strata.LiveFileListing{Files: []strata.FileInfo{{Source: cmpOr(req.Source, "api"), Name: f.name, Size: 3, ModifyTime: modified}}}, nil
 }
 
-func (f *fakeLocal) Scan(_ context.Context, req strata.LocalScanRequest) (strata.ScanResult, error) {
+func (f *fakeNodeReader) Scan(_ context.Context, req strata.NodeScanRequest) (strata.ScanResult, error) {
 	f.mu.Lock()
 	f.scan = req
 	f.mu.Unlock()
@@ -61,9 +61,6 @@ func (f *fakeLocal) Scan(_ context.Context, req strata.LocalScanRequest) (strata
 		return strata.ScanResult{}, strata.ErrNotFound
 	case "bad":
 		return strata.ScanResult{}, strata.ErrInvalidInput
-	}
-	if req.SummaryOnly {
-		return strata.ScanResult{Summary: &strata.ScanSummary{Count: 2, FirstLine: 7, LastLine: 10}}, nil
 	}
 	return strata.ScanResult{
 		FileIdentity: req.FileIdentity,
@@ -79,14 +76,14 @@ func (f *fakeLocal) Scan(_ context.Context, req strata.LocalScanRequest) (strata
 	}, nil
 }
 
-func (f *fakeLocal) Read(_ context.Context, req strata.LocalReadRequest) (strata.ReadResult, error) {
+func (f *fakeNodeReader) Read(_ context.Context, req strata.NodeReadRequest) (strata.ReadResult, error) {
 	return strata.ReadResult{
 		File:  strata.FileInfo{Source: req.Source, Name: req.Name, Size: 10},
 		Lines: []strata.TextLine{{Number: 1, Text: "x"}},
 	}, nil
 }
 
-func (f *fakeLocal) Aggregate(_ context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+func (f *fakeNodeReader) Aggregate(_ context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
 	f.mu.Lock()
 	f.calls++
 	f.mu.Unlock()
@@ -123,7 +120,7 @@ type staticNodes []strata.NodeLease
 func (n staticNodes) ListActiveNodes(context.Context) ([]strata.NodeLease, error) { return n, nil }
 
 // agent starts a real agent gRPC server on a loopback port.
-func agent(t testing.TB, local Local, mutate ...func(*ServerConfig)) string {
+func agent(t testing.TB, local NodeReader, mutate ...func(*ServerConfig)) string {
 	t.Helper()
 	cfg := ServerConfig{Address: "127.0.0.1:0", Token: token}
 	for _, m := range mutate {
@@ -162,7 +159,7 @@ func newClient(t *testing.T, cfg ClientConfig, nodes NodeLister) *Client {
 }
 
 func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
-	a, b := &fakeLocal{name: "a.log"}, &fakeLocal{name: "b.log"}
+	a, b := &fakeNodeReader{name: "a.log"}, &fakeNodeReader{name: "b.log"}
 	nodes := staticNodes{
 		{MachineID: "m-a", InstanceID: "1", AdvertiseURL: agent(t, a), Sources: []string{"api"}},
 		{MachineID: "m-b", InstanceID: "1", AdvertiseURL: agent(t, b), Sources: []string{"web"}},
@@ -170,7 +167,7 @@ func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
 	}
 	client := newClient(t, ClientConfig{Token: token}, nodes)
 	start := time.Now()
-	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"})
+	listing, err := client.Files(t.Context(), "", strata.NodeFilesRequest{Source: "api"})
 	files, warnings := listing.Files, listing.Warnings
 	if err != nil {
 		t.Fatal(err)
@@ -188,13 +185,13 @@ func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
 		t.Fatal("node without the source was called")
 	}
 	// The dead node is skipped during the cooldown, then retried.
-	listing, _ = client.Files(t.Context(), "m-dead", strata.LocalFilesRequest{})
+	listing, _ = client.Files(t.Context(), "m-dead", strata.NodeFilesRequest{})
 	warnings = listing.Warnings
 	if len(warnings) != 1 || !strings.Contains(warnings[0].Error, ErrNodeCoolingDown.Error()) {
 		t.Fatalf("expected cooldown, warnings=%+v", warnings)
 	}
 	client.breaker.now = func() time.Time { return time.Now().Add(time.Minute) }
-	listing, _ = client.Files(t.Context(), "m-dead", strata.LocalFilesRequest{})
+	listing, _ = client.Files(t.Context(), "m-dead", strata.NodeFilesRequest{})
 	warnings = listing.Warnings
 	if len(warnings) != 1 || strings.Contains(warnings[0].Error, ErrNodeCoolingDown.Error()) {
 		t.Fatalf("cooldown not lifted, warnings=%+v", warnings)
@@ -205,10 +202,10 @@ func TestFanOutPrunesBySourceAndToleratesDeadNodes(t *testing.T) {
 }
 
 func TestUnicastScanCarriesRequestAndMapsErrors(t *testing.T) {
-	local := &fakeLocal{name: "a.log"}
+	local := &fakeNodeReader{name: "a.log"}
 	client := newClient(t, ClientConfig{Token: token}, staticNodes{{MachineID: "m", AdvertiseURL: agent(t, local)}})
 	rules := []strata.RedactRule{{Name: "phone", Searchable: true, Pattern: `\d+`, KeepPrefix: 3, KeepSuffix: 4, Sources: []string{"api"}}}
-	req := strata.LocalScanRequest{
+	req := strata.NodeScanRequest{
 		Source: "api", Name: "a.log", Text: "ERR", FileIdentity: "open-file-checkpoint", Before: 2, After: 3, MaxMatches: 5,
 		Redact: rules, TimeoutMS: 30000, MaxBytes: 1 << 20, Start: strata.ScanPosition{Offset: 10, Line: 2},
 	}
@@ -229,16 +226,16 @@ func TestUnicastScanCarriesRequestAndMapsErrors(t *testing.T) {
 		!got.Redact[0].Searchable {
 		t.Fatalf("request not delivered intact: %+v", got)
 	}
-	if _, err := client.Scan(t.Context(), "m", strata.LocalScanRequest{Name: "missing"}); !errors.Is(err, strata.ErrNotFound) {
+	if _, err := client.Scan(t.Context(), "m", strata.NodeScanRequest{Name: "missing"}); !errors.Is(err, strata.ErrNotFound) {
 		t.Fatalf("not found err=%v", err)
 	}
-	if _, err := client.Scan(t.Context(), "m", strata.LocalScanRequest{Name: "bad"}); !errors.Is(err, strata.ErrInvalidInput) {
+	if _, err := client.Scan(t.Context(), "m", strata.NodeScanRequest{Name: "bad"}); !errors.Is(err, strata.ErrInvalidInput) {
 		t.Fatalf("invalid err=%v", err)
 	}
-	if _, err := client.Scan(t.Context(), "other", strata.LocalScanRequest{}); !errors.Is(err, strata.ErrNotFound) {
+	if _, err := client.Scan(t.Context(), "other", strata.NodeScanRequest{}); !errors.Is(err, strata.ErrNotFound) {
 		t.Fatalf("unknown machine err=%v", err)
 	}
-	read, err := client.Read(t.Context(), "m", strata.LocalReadRequest{Source: "api", Name: "x"})
+	read, err := client.Read(t.Context(), "m", strata.NodeReadRequest{Source: "api", Name: "x"})
 	if err != nil || read.File.MachineID != "m" || read.File.Location != strata.LocationLive || read.Lines[0].Text != "x" {
 		t.Fatalf("read=%+v err=%v", read, err)
 	}
@@ -249,9 +246,9 @@ func TestUnicastScanCarriesRequestAndMapsErrors(t *testing.T) {
 }
 
 func TestInternalRPCRequiresToken(t *testing.T) {
-	addr := agent(t, &fakeLocal{})
+	addr := agent(t, &fakeNodeReader{})
 	client := newClient(t, ClientConfig{Token: strings.Repeat("x", 32)}, staticNodes{{MachineID: "m", AdvertiseURL: addr}})
-	if _, err := client.Scan(t.Context(), "m", strata.LocalScanRequest{}); err == nil || !strings.Contains(err.Error(), "Unauthenticated") {
+	if _, err := client.Scan(t.Context(), "m", strata.NodeScanRequest{}); err == nil || !strings.Contains(err.Error(), "Unauthenticated") {
 		t.Fatalf("wrong token accepted: %v", err)
 	}
 	// Streams are guarded too, and Follow is reserved.
@@ -285,28 +282,12 @@ func TestInternalRPCRequiresToken(t *testing.T) {
 	}
 }
 
-func TestUnicastScanSummary(t *testing.T) {
-	local := &fakeLocal{name: "a.log"}
-	client := newClient(t, ClientConfig{Token: token}, staticNodes{{MachineID: "m", AdvertiseURL: agent(t, local)}})
-	req := strata.LocalScanRequest{Source: "api", Name: "a.log", Text: "ERR", SummaryOnly: true, SkipThroughLine: 6}
-	result, err := client.Scan(t.Context(), "m", req)
-	want := strata.ScanSummary{Count: 2, FirstLine: 7, LastLine: 10}
-	if err != nil || len(result.Hits) != 0 || result.Summary == nil || *result.Summary != want {
-		t.Fatalf("result=%+v err=%v", result, err)
-	}
-	local.mu.Lock()
-	defer local.mu.Unlock()
-	if !local.scan.SummaryOnly || local.scan.SkipThroughLine != 6 {
-		t.Fatalf("request=%+v", local.scan)
-	}
-}
-
 func TestClientReusesConnectionPerInstance(t *testing.T) {
-	addr := agent(t, &fakeLocal{name: "a.log"})
+	addr := agent(t, &fakeNodeReader{name: "a.log"})
 	nodes := staticNodes{{MachineID: "m", InstanceID: "1", AdvertiseURL: addr}}
 	client := newClient(t, ClientConfig{Token: token}, nodes)
 	for range 3 {
-		if _, err := client.Read(t.Context(), "m", strata.LocalReadRequest{Source: "api", Name: "a.log"}); err != nil {
+		if _, err := client.Read(t.Context(), "m", strata.NodeReadRequest{Source: "api", Name: "a.log"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -316,7 +297,7 @@ func TestClientReusesConnectionPerInstance(t *testing.T) {
 	first := client.conns["m"].client
 	// A restarted agent (new instance) replaces the old connection.
 	client.nodes = staticNodes{{MachineID: "m", InstanceID: "2", AdvertiseURL: addr}}
-	if _, err := client.Read(t.Context(), "m", strata.LocalReadRequest{Source: "api", Name: "a.log"}); err != nil {
+	if _, err := client.Read(t.Context(), "m", strata.NodeReadRequest{Source: "api", Name: "a.log"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(client.conns) != 1 || client.conns["m"].instance != "2" || client.conns["m"].client == first || first.GetState() != connectivity.Shutdown {
@@ -447,9 +428,9 @@ func TestNodeSnapshotSharesRegistryLookup(t *testing.T) {
 	}
 }
 
-type largeFileStore struct{ query.HotStore }
+type largeFileStore struct{ query.LiveStore }
 
-func (largeFileStore) List(_ context.Context, _ strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error] {
+func (largeFileStore) List(_ context.Context, _ strata.NodeFilesRequest) iter.Seq2[strata.FileInfo, error] {
 	return func(yield func(strata.FileInfo, error) bool) {
 		for i := 10024; i >= 0; i-- {
 			if !yield(strata.FileInfo{Source: "api", Name: fmt.Sprintf("%05d.log", i)}, nil) {
@@ -460,10 +441,10 @@ func (largeFileStore) List(_ context.Context, _ strata.LocalFilesRequest) iter.S
 }
 
 func TestAgentFilePagesCoverMoreThanLegacyLimit(t *testing.T) {
-	local := query.NewLocal("m1", largeFileStore{})
+	local := query.NewNodeReader("m1", largeFileStore{})
 	nodes := staticNodes{{MachineID: "m1", InstanceID: "1", AdvertiseURL: agent(t, local), Sources: []string{"api"}}}
 	client := newClient(t, ClientConfig{Token: token}, nodes)
-	listing, err := client.Files(t.Context(), "m1", strata.LocalFilesRequest{Source: "api"})
+	listing, err := client.Files(t.Context(), "m1", strata.NodeFilesRequest{Source: "api"})
 	files, warnings := listing.Files, listing.Warnings
 	if err != nil || len(warnings) != 0 || len(files) != 10025 {
 		t.Fatalf("listed %d files with warnings %v: %v", len(files), warnings, err)
@@ -476,14 +457,14 @@ func TestAgentFilePagesCoverMoreThanLegacyLimit(t *testing.T) {
 }
 
 func TestFileContinuationSkipsEarlierNodesAndBoundsTransfers(t *testing.T) {
-	earlier := &fakeLocal{name: "old.log"}
-	active := query.NewLocal("m2", largeFileStore{})
+	earlier := &fakeNodeReader{name: "old.log"}
+	active := query.NewNodeReader("m2", largeFileStore{})
 	nodes := staticNodes{
 		{MachineID: "m1", InstanceID: "1", AdvertiseURL: agent(t, earlier), Sources: []string{"api"}},
 		{MachineID: "m2", InstanceID: "1", AdvertiseURL: agent(t, active), Sources: []string{"api"}},
 	}
 	client := newClient(t, ClientConfig{Token: token}, nodes)
-	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{
+	listing, err := client.Files(t.Context(), "", strata.NodeFilesRequest{
 		Source: "api", AfterMachine: "m2", After: "api\x0000999.log", Limit: 2,
 	})
 	files, warnings := listing.Files, listing.Warnings
@@ -497,15 +478,15 @@ func TestFileContinuationSkipsEarlierNodesAndBoundsTransfers(t *testing.T) {
 	}
 }
 
-type changedFileAgent struct{ fakeLocal }
+type changedFileAgent struct{ fakeNodeReader }
 
-func (f *changedFileAgent) Scan(_ context.Context, _ strata.LocalScanRequest) (strata.ScanResult, error) {
+func (f *changedFileAgent) Scan(_ context.Context, _ strata.NodeScanRequest) (strata.ScanResult, error) {
 	return strata.ScanResult{}, strata.ErrOnlineFileChanged
 }
 
-type pagedKeysetAgent struct{ fakeLocal }
+type pagedKeysetAgent struct{ fakeNodeReader }
 
-func (f *pagedKeysetAgent) Files(_ context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+func (f *pagedKeysetAgent) Files(_ context.Context, req strata.NodeFilesRequest) (strata.LiveFileListing, error) {
 	all := []strata.FileInfo{
 		{Source: "api", Name: "a.log"},
 		{Source: "logs", Name: "b.log"},
@@ -513,11 +494,11 @@ func (f *pagedKeysetAgent) Files(_ context.Context, req strata.LocalFilesRequest
 	}
 	var out []strata.FileInfo
 	for _, file := range all {
-		if strata.LocalFileCursor(file.Source, file.Name) > req.After {
+		if strata.LiveFileCursor(file.Source, file.Name) > req.After {
 			out = append(out, file)
 		}
 	}
-	return strata.LocalFileListing{Files: out}, nil
+	return strata.LiveFileListing{Files: out}, nil
 }
 
 func TestListFilesKeysetAndOnlineFileChangedThroughGRPC(t *testing.T) {
@@ -542,7 +523,7 @@ func TestListFilesKeysetAndOnlineFileChangedThroughGRPC(t *testing.T) {
 		t.Fatalf("second page: %+v, %v", second, err)
 	}
 
-	_, err = client.Scan(t.Context(), "m2", strata.LocalScanRequest{Source: "api", Name: "a.log", FileIdentity: "prev"})
+	_, err = client.Scan(t.Context(), "m2", strata.NodeScanRequest{Source: "api", Name: "a.log", FileIdentity: "prev"})
 	if !errors.Is(err, strata.ErrOnlineFileChanged) {
 		t.Fatalf("Scan error = %v, want ErrOnlineFileChanged", err)
 	}
@@ -550,7 +531,7 @@ func TestListFilesKeysetAndOnlineFileChangedThroughGRPC(t *testing.T) {
 		t.Fatalf("ErrOnlineFileChanged counted as node failure: failures=%d", failures)
 	}
 	// Node breaker must not trip on ErrOnlineFileChanged.
-	if _, err := client.Read(t.Context(), "m2", strata.LocalReadRequest{Source: "api", Name: "a.log"}); err != nil {
+	if _, err := client.Read(t.Context(), "m2", strata.NodeReadRequest{Source: "api", Name: "a.log"}); err != nil {
 		t.Fatalf("Read after ErrOnlineFileChanged failed: %v", err)
 	}
 }
@@ -620,7 +601,7 @@ func TestClusterMTLS(t *testing.T) {
 	srvCert, srvKey := writeLeaf("server", x509.ExtKeyUsageServerAuth)
 	cliCert, cliKey := writeLeaf("client", x509.ExtKeyUsageClientAuth)
 
-	local := &fakeLocal{name: "tls.log"}
+	local := &fakeNodeReader{name: "tls.log"}
 	addr := agent(t, local, func(cfg *ServerConfig) {
 		cfg.TLS = TLSConfig{Enabled: true, CertFile: srvCert, KeyFile: srvKey, CAFile: caFile}
 	})
@@ -629,20 +610,20 @@ func TestClusterMTLS(t *testing.T) {
 		Token: token,
 		TLS:   TLSConfig{Enabled: true, CertFile: cliCert, KeyFile: cliKey, CAFile: caFile},
 	}, nodes)
-	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"})
+	listing, err := client.Files(t.Context(), "", strata.NodeFilesRequest{Source: "api"})
 	if err != nil || len(listing.Files) != 1 || listing.Files[0].Name != "tls.log" {
 		t.Fatalf("mTLS Files = %+v, err=%v", listing, err)
 	}
 }
 
-type countingLocal struct {
-	fakeLocal
+type countingNodeReader struct {
+	fakeNodeReader
 	filesCalls atomic.Int32
 }
 
-func (c *countingLocal) Files(ctx context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+func (c *countingNodeReader) Files(ctx context.Context, req strata.NodeFilesRequest) (strata.LiveFileListing, error) {
 	c.filesCalls.Add(1)
-	return c.fakeLocal.Files(ctx, req)
+	return c.fakeNodeReader.Files(ctx, req)
 }
 
 type mutableNodes struct {
@@ -657,8 +638,8 @@ func (m *mutableNodes) ListActiveNodes(context.Context) ([]strata.NodeLease, err
 }
 
 func TestClientFilesPropagatesCancelAndStopsAtLimitInMachineOrder(t *testing.T) {
-	l1 := &countingLocal{fakeLocal: fakeLocal{name: "a.log"}}
-	l2 := &countingLocal{fakeLocal: fakeLocal{name: "b.log"}}
+	l1 := &countingNodeReader{fakeNodeReader: fakeNodeReader{name: "a.log"}}
+	l2 := &countingNodeReader{fakeNodeReader: fakeNodeReader{name: "b.log"}}
 	a1 := agent(t, l1)
 	a2 := agent(t, l2)
 	nodes := staticNodes{
@@ -668,7 +649,7 @@ func TestClientFilesPropagatesCancelAndStopsAtLimitInMachineOrder(t *testing.T) 
 	client := newClient(t, ClientConfig{Token: token, Concurrency: 4}, nodes)
 
 	// Limit=1 should be satisfied by m1 and never call m2.
-	listing, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api", Limit: 1})
+	listing, err := client.Files(t.Context(), "", strata.NodeFilesRequest{Source: "api", Limit: 1})
 	if err != nil || len(listing.Files) != 1 || listing.Files[0].MachineID != "m1" {
 		t.Fatalf("Files(Limit=1) = %+v, err=%v", listing, err)
 	}
@@ -679,20 +660,20 @@ func TestClientFilesPropagatesCancelAndStopsAtLimitInMachineOrder(t *testing.T) 
 	// Canceled context must return ctx.Err() rather than swallowing into warnings.
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := client.Files(ctx, "", strata.LocalFilesRequest{Source: "api"}); !errors.Is(err, context.Canceled) {
+	if _, err := client.Files(ctx, "", strata.NodeFilesRequest{Source: "api"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Files(canceled) err = %v, want context.Canceled", err)
 	}
 }
 
 func TestClientPrunesRemovedNodeConnections(t *testing.T) {
-	a1 := agent(t, &fakeLocal{name: "a.log"})
-	a2 := agent(t, &fakeLocal{name: "b.log"})
+	a1 := agent(t, &fakeNodeReader{name: "a.log"})
+	a2 := agent(t, &fakeNodeReader{name: "b.log"})
 	reg := &mutableNodes{nodes: []strata.NodeLease{
 		{MachineID: "m1", InstanceID: "i1", AdvertiseURL: a1, Sources: []string{"api"}},
 		{MachineID: "m2", InstanceID: "i2", AdvertiseURL: a2, Sources: []string{"api"}},
 	}}
 	client := newClient(t, ClientConfig{Token: token}, reg)
-	if _, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"}); err != nil {
+	if _, err := client.Files(t.Context(), "", strata.NodeFilesRequest{Source: "api"}); err != nil {
 		t.Fatal(err)
 	}
 	client.mu.Lock()
@@ -706,7 +687,7 @@ func TestClientPrunesRemovedNodeConnections(t *testing.T) {
 	reg.nodes = reg.nodes[:1]
 	reg.mu.Unlock()
 
-	if _, err := client.Files(t.Context(), "", strata.LocalFilesRequest{Source: "api"}); err != nil {
+	if _, err := client.Files(t.Context(), "", strata.NodeFilesRequest{Source: "api"}); err != nil {
 		t.Fatal(err)
 	}
 	client.mu.Lock()
@@ -719,8 +700,8 @@ func TestClientPrunesRemovedNodeConnections(t *testing.T) {
 }
 
 func TestClientAggregateNodeLevelMapReduce(t *testing.T) {
-	l1 := &fakeLocal{name: "a.log"}
-	l2 := &fakeLocal{name: "b.log"}
+	l1 := &fakeNodeReader{name: "a.log"}
+	l2 := &fakeNodeReader{name: "b.log"}
 	a1 := agent(t, l1)
 	a2 := agent(t, l2)
 	nodes := staticNodes{
@@ -748,7 +729,7 @@ func TestClientAggregateNodeLevelMapReduce(t *testing.T) {
 }
 
 type splitAggregateAgent struct {
-	fakeLocal
+	fakeNodeReader
 	timedOut atomic.Bool
 }
 
@@ -756,7 +737,7 @@ func (f *splitAggregateAgent) Aggregate(ctx context.Context, req strata.NodeAggr
 	if f.timedOut.CompareAndSwap(false, true) {
 		return strata.NodeAggregateResult{}, context.DeadlineExceeded
 	}
-	result, err := f.fakeLocal.Aggregate(ctx, req)
+	result, err := f.fakeNodeReader.Aggregate(ctx, req)
 	switch req.After {
 	case "":
 		result.Next = "agent-resume"
@@ -768,9 +749,9 @@ func (f *splitAggregateAgent) Aggregate(ctx context.Context, req strata.NodeAggr
 }
 
 func TestClientAggregateResumesOrderedAgentPrefix(t *testing.T) {
-	first := &fakeLocal{name: "first"}
-	middle := &splitAggregateAgent{fakeLocal: fakeLocal{name: "middle"}}
-	last := &fakeLocal{name: "last"}
+	first := &fakeNodeReader{name: "first"}
+	middle := &splitAggregateAgent{fakeNodeReader: fakeNodeReader{name: "middle"}}
+	last := &fakeNodeReader{name: "last"}
 	client := newClient(t, ClientConfig{Token: token, Concurrency: 3}, staticNodes{
 		{MachineID: "m3", AdvertiseURL: agent(t, last), Sources: []string{"api"}},
 		{MachineID: "m2", AdvertiseURL: agent(t, middle), Sources: []string{"api"}},

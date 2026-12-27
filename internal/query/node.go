@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -22,18 +24,18 @@ import (
 	"github.com/kochabx/strata/internal/strata"
 )
 
-// HotFile is an open local file with a size snapshot taken at open; reads
+// LiveFile is an open local file with a size snapshot taken at open; reads
 // never go past that size, so a growing file reads consistently.
-type HotFile interface {
+type LiveFile interface {
 	io.ReaderAt
 	Size() int64
 	Close() error
 }
 
-// HotStore reads local source trees inside their sandbox.
-type HotStore interface {
-	List(ctx context.Context, req strata.LocalFilesRequest) iter.Seq2[strata.FileInfo, error]
-	Open(ctx context.Context, source, name string) (HotFile, error)
+// LiveStore reads live source trees inside their sandbox.
+type LiveStore interface {
+	List(ctx context.Context, req strata.NodeFilesRequest) iter.Seq2[strata.FileInfo, error]
+	Open(ctx context.Context, source, name string) (LiveFile, error)
 	Sources() []string
 }
 
@@ -41,33 +43,33 @@ type sourceTimeProvider interface {
 	SourceTimes() map[string]strata.TimeConfig
 }
 
-// Local defaults bound one hot scan slice when the caller sends none.
+// NodeReader defaults bound one live scan slice when the caller sends none.
 const (
 	defaultScanBytes   = 256 << 20
 	defaultScanTimeout = 30 * time.Second
-	maxLocalFiles      = 10000
+	maxLiveFiles      = 10000
 	MaxReadLines       = 1000
 
 	defaultSearchConcurrency = 4
 )
 
-// Local executes hot reads on this machine. Agents serve it over the internal
+// NodeReader executes live reads on this machine. Agents serve it over the internal
 // RPC; standalone mode calls it in process.
-type Local struct {
+type NodeReader struct {
 	machineID string
-	store     HotStore
+	store     LiveStore
 
 	mu        sync.Mutex
 	redactors map[uint64]cachedRedactor
-	regex     []cachedLocalQuery
+	regex     []cachedNodeQuery
 }
 
 // maxCachedRedactors bounds distinct rule sets kept compiled; the server
 // normally sends the same rules with every request.
 const maxCachedRedactors = 16
 
-func NewLocal(machineID string, store HotStore) *Local {
-	return &Local{machineID: machineID, store: store, redactors: make(map[uint64]cachedRedactor)}
+func NewNodeReader(machineID string, store LiveStore) *NodeReader {
+	return &NodeReader{machineID: machineID, store: store, redactors: make(map[uint64]cachedRedactor)}
 }
 
 type cachedRedactor struct {
@@ -75,7 +77,7 @@ type cachedRedactor struct {
 	compiled *content.Redactor
 }
 
-type cachedLocalQuery struct {
+type cachedNodeQuery struct {
 	regex string
 	query *content.Query
 }
@@ -111,7 +113,7 @@ func equalRule(a, b strata.RedactRule) bool {
 }
 
 // redactor returns the compiled rules, compiling each distinct set once.
-func (l *Local) redactor(rules []strata.RedactRule) (*content.Redactor, error) {
+func (l *NodeReader) redactor(rules []strata.RedactRule) (*content.Redactor, error) {
 	if len(rules) == 0 {
 		return nil, nil
 	}
@@ -139,7 +141,7 @@ func (l *Local) redactor(rules []strata.RedactRule) (*content.Redactor, error) {
 	return redactor, nil
 }
 
-func (l *Local) matcher(m content.Matcher) (*content.Query, error) {
+func (l *NodeReader) matcher(m content.Matcher) (*content.Query, error) {
 	if m.Regex == "" || m.Text != "" {
 		return m.Compile()
 	}
@@ -170,22 +172,22 @@ func (l *Local) matcher(m content.Matcher) (*content.Query, error) {
 	}
 	const limit = 32
 	if len(l.regex) < limit {
-		l.regex = append(l.regex, cachedLocalQuery{})
+		l.regex = append(l.regex, cachedNodeQuery{})
 	}
 	copy(l.regex[1:], l.regex)
-	l.regex[0] = cachedLocalQuery{regex: m.Regex, query: query}
+	l.regex[0] = cachedNodeQuery{regex: m.Regex, query: query}
 	return query, nil
 }
 
-// Files lists local files sorted by source and name.
-func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata.LocalFileListing, error) {
+// Files lists live files sorted by source and name.
+func (l *NodeReader) Files(ctx context.Context, req strata.NodeFilesRequest) (strata.LiveFileListing, error) {
 	files := []strata.FileInfo{}
-	var page localFileHeap
+	var page liveFileHeap
 	var incomplete error
 	for file, err := range l.store.List(ctx, req) {
 		if err != nil {
 			if ctx.Err() != nil {
-				return strata.LocalFileListing{}, ctx.Err()
+				return strata.LiveFileListing{}, ctx.Err()
 			}
 			incomplete = fmt.Errorf("%w: one or more paths could not be listed", strata.ErrIncompleteFileList)
 			continue
@@ -193,12 +195,12 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata
 		if req.Name != "" && file.Name != req.Name || req.Contains != "" && !strings.Contains(file.Name, req.Contains) {
 			continue
 		}
-		if req.Limit == 0 && len(files) == maxLocalFiles {
+		if req.Limit == 0 && len(files) == maxLiveFiles {
 			incomplete = fmt.Errorf("%w: file limit reached", strata.ErrIncompleteFileList)
 			break
 		}
 		file.MachineID, file.Location = l.machineID, strata.LocationLive
-		if strata.LocalFileCursor(file.Source, file.Name) <= req.After {
+		if strata.LiveFileCursor(file.Source, file.Name) <= req.After {
 			continue
 		}
 		if req.Limit <= 0 || len(files) < req.Limit {
@@ -208,26 +210,42 @@ func (l *Local) Files(ctx context.Context, req strata.LocalFilesRequest) (strata
 		// Indexed listings already yield at most one page. Initialize a heap
 		// only when a streaming fallback actually exceeds the page size.
 		if page == nil {
-			page = localFileHeap(files)
+			page = liveFileHeap(files)
 			heap.Init(&page)
 		}
 		page.keep(file)
 	}
-	if !slices.IsSortedFunc(files, compareLocalFiles) {
-		slices.SortFunc(files, compareLocalFiles)
+	if !slices.IsSortedFunc(files, compareLiveFiles) {
+		slices.SortFunc(files, compareLiveFiles)
 	}
 	if req.IncludeFingerprint {
 		if store, ok := l.store.(FingerprintProvider); ok {
-			for i := range files {
-				files[i].Fingerprint = store.SnapshotFingerprint(ctx, files[i])
+			if len(files) == 1 {
+				files[0].Fingerprint = store.SnapshotFingerprint(ctx, files[0])
+			} else if len(files) > 1 {
+				workers := min(8, len(files))
+				var wg sync.WaitGroup
+				var next atomic.Int64
+				for range workers {
+					wg.Go(func() {
+						for ctx.Err() == nil {
+							i := int(next.Add(1) - 1)
+							if i >= len(files) {
+								return
+							}
+							files[i].Fingerprint = store.SnapshotFingerprint(ctx, files[i])
+						}
+					})
+				}
+				wg.Wait()
 			}
 		}
 	}
-	return strata.LocalFileListing{Files: files}, incomplete
+	return strata.LiveFileListing{Files: files}, incomplete
 }
 
 type leasedOpener interface {
-	OpenLeased(ctx context.Context, source, name, identity string) (HotFile, error)
+	OpenLeased(ctx context.Context, source, name, identity string) (LiveFile, error)
 }
 
 type leasedFile interface {
@@ -235,8 +253,8 @@ type leasedFile interface {
 	Release(identity string)
 }
 
-// Scan scans one bounded slice of a local file starting at req.Start.
-func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.ScanResult, error) {
+// Scan scans one bounded slice of a live file starting at req.Start.
+func (l *NodeReader) Scan(ctx context.Context, req strata.NodeScanRequest) (strata.ScanResult, error) {
 	query, err := l.matcher(content.Matcher{Text: req.Text, Regex: req.Regex})
 	if err != nil {
 		return strata.ScanResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
@@ -271,20 +289,18 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 		return strata.ScanResult{}, fmt.Errorf("online file shrank since the search started")
 	}
 	scan, err := reader.ScanFrom(ctx, req.Start, content.ScanOptions{
-		Query:           query,
-		SummaryOnly:     req.SummaryOnly,
-		SkipThroughLine: req.SkipThroughLine,
-		Source:          req.Source,
-		Redactor:        redactor,
-		Before:          req.Before,
-		After:           req.After,
-		MaxMatches:      req.MaxMatches,
-		MaxBytes:        cmp.Or(req.MaxBytes, defaultScanBytes),
-		Deadline:        time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
-		Fields:          req.Fields,
+		Query:      query,
+		Source:     req.Source,
+		Redactor:   redactor,
+		Before:     req.Before,
+		After:      req.After,
+		MaxMatches: req.MaxMatches,
+		MaxBytes:   cmp.Or(req.MaxBytes, defaultScanBytes),
+		Deadline:   time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout)),
+		Fields:     req.Fields,
 	})
 	if err == nil && isLeasable && identity != "" {
-		if scan.More || scan.Next != nil || len(scan.Hits) > 0 || (scan.Summary != nil && scan.Summary.Count > 0) {
+		if scan.More || scan.Next != nil || len(scan.Hits) > 0 {
 			leasable.Retain(identity)
 		} else if req.FileIdentity != "" {
 			leasable.Release(identity)
@@ -294,8 +310,8 @@ func (l *Local) Scan(ctx context.Context, req strata.LocalScanRequest) (strata.S
 	return scan, err
 }
 
-// Read returns a line range or the tail of a local file.
-func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.ReadResult, error) {
+// Read returns a line range or the tail of a live file.
+func (l *NodeReader) Read(ctx context.Context, req strata.NodeReadRequest) (strata.ReadResult, error) {
 	redactor, err := l.redactor(req.Redact)
 	if err != nil {
 		return strata.ReadResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
@@ -322,8 +338,8 @@ func (l *Local) Read(ctx context.Context, req strata.LocalReadRequest) (strata.R
 	}, nil
 }
 
-func (l *Local) openContent(ctx context.Context, source, name, identity string) (HotFile, *content.Reader, error) {
-	var file HotFile
+func (l *NodeReader) openContent(ctx context.Context, source, name, identity string) (LiveFile, *content.Reader, error) {
+	var file LiveFile
 	var err error
 	if opener, ok := l.store.(leasedOpener); ok && identity != "" {
 		file, err = opener.OpenLeased(ctx, source, name, identity)
@@ -358,35 +374,35 @@ func redactLines(redactor *content.Redactor, source string, lines []strata.TextL
 	}
 }
 
-// LocalNodes routes hot reads to this process (standalone mode): the same
+// DirectNodes routes live reads to this process (standalone mode): the same
 // contract as the cluster client, with no network hop.
-type LocalNodes struct {
-	local *Local
-	lease strata.NodeLease
+type DirectNodes struct {
+	reader *NodeReader
+	lease  strata.NodeLease
 }
 
-func NewLocalNodes(local *Local) *LocalNodes {
-	return &LocalNodes{local: local, lease: strata.NodeLease{MachineID: local.machineID, Sources: local.store.Sources()}}
+func NewDirectNodes(reader *NodeReader) *DirectNodes {
+	return &DirectNodes{reader: reader, lease: strata.NodeLease{MachineID: reader.machineID, Sources: reader.store.Sources()}}
 }
 
-func (n *LocalNodes) Nodes(context.Context) ([]strata.NodeLease, error) {
+func (n *DirectNodes) Nodes(context.Context) ([]strata.NodeLease, error) {
 	return []strata.NodeLease{n.lease}, nil
 }
 
-func (n *LocalNodes) check(machineID, source string) error {
+func (n *DirectNodes) check(machineID, source string) error {
 	if machineID != "" && machineID != n.lease.MachineID {
 		return fmt.Errorf("%w: no live agent for machine %q", strata.ErrNotFound, machineID)
 	}
 	if !n.lease.Serves(source) {
-		return fmt.Errorf("%w: unknown local source %q", strata.ErrNotFound, source)
+		return fmt.Errorf("%w: unknown live source %q", strata.ErrNotFound, source)
 	}
 	return nil
 }
 
-func (n *LocalNodes) Files(
+func (n *DirectNodes) Files(
 	ctx context.Context,
 	machineID string,
-	req strata.LocalFilesRequest,
+	req strata.NodeFilesRequest,
 ) (strata.NodeFileListing, error) {
 	if n.check(machineID, req.Source) != nil {
 		return strata.NodeFileListing{}, nil
@@ -400,7 +416,7 @@ func (n *LocalNodes) Files(
 	if req.Limit == 0 {
 		req.Limit = -1 // Standalone queries have no RPC response limit.
 	}
-	page, err := n.local.Files(ctx, req)
+	page, err := n.reader.Files(ctx, req)
 	result := strata.NodeFileListing{Files: page.Files}
 	if errors.Is(err, strata.ErrIncompleteFileList) {
 		result.Warnings = []strata.NodeWarning{{MachineID: n.lease.MachineID, Error: err.Error(), IncompleteFileList: true}}
@@ -409,36 +425,50 @@ func (n *LocalNodes) Files(
 	return result, err
 }
 
-func (n *LocalNodes) Scan(ctx context.Context, machineID string, req strata.LocalScanRequest) (strata.ScanResult, error) {
+func (n *DirectNodes) Scan(ctx context.Context, machineID string, req strata.NodeScanRequest) (strata.ScanResult, error) {
 	if err := n.check(machineID, req.Source); err != nil {
 		return strata.ScanResult{}, err
 	}
-	return n.local.Scan(ctx, req)
+	return n.reader.Scan(ctx, req)
 }
 
-func (n *LocalNodes) Read(ctx context.Context, machineID string, req strata.LocalReadRequest) (strata.ReadResult, error) {
+func (n *DirectNodes) Read(ctx context.Context, machineID string, req strata.NodeReadRequest) (strata.ReadResult, error) {
 	if err := n.check(machineID, req.Source); err != nil {
 		return strata.ReadResult{}, err
 	}
-	return n.local.Read(ctx, req)
+	return n.reader.Read(ctx, req)
 }
 
-func (n *LocalNodes) Aggregate(ctx context.Context, machineID string, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
-	if req.ResumeMachine != "" && (req.ResumeMachine != n.local.machineID || n.check(machineID, req.Source) != nil) {
+func (n *DirectNodes) Aggregate(ctx context.Context, machineID string, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+	if req.ResumeMachine != "" && (req.ResumeMachine != n.reader.machineID || n.check(machineID, req.Source) != nil) {
 		return strata.NodeAggregateResult{}, strata.ErrNotFound
 	}
 	if n.check(machineID, req.Source) != nil {
 		return strata.NodeAggregateResult{}, nil
 	}
-	out, err := n.local.Aggregate(ctx, req)
+	out, err := n.reader.Aggregate(ctx, req)
 	if out.Next != "" {
-		out.NextMachine = n.local.machineID
+		out.NextMachine = n.reader.machineID
 	}
 	return out, err
 }
 
-// Aggregate executes a node-level Map+Combine aggregation across local files.
-func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
+func (n *DirectNodes) Search(ctx context.Context, machineID string, req strata.NodeSearchRequest) (strata.NodeSearchResult, error) {
+	if req.ResumeMachine != "" && (req.ResumeMachine != n.reader.machineID || n.check(machineID, req.Source) != nil) {
+		return strata.NodeSearchResult{}, strata.ErrNotFound
+	}
+	if n.check(machineID, req.Source) != nil {
+		return strata.NodeSearchResult{}, nil
+	}
+	out, err := n.reader.Search(ctx, req)
+	if out.Next != "" {
+		out.NextMachine = n.reader.machineID
+	}
+	return out, err
+}
+
+// Aggregate executes a node-level Map+Combine aggregation across live files.
+func (l *NodeReader) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) (strata.NodeAggregateResult, error) {
 	var q *content.Query
 	if req.Text != "" || req.Regex != "" {
 		var err error
@@ -473,7 +503,7 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 	if next.File != "" {
 		after = next.File
 	}
-	listing, listErr := l.Files(ctx, strata.LocalFilesRequest{
+	listing, listErr := l.Files(ctx, strata.NodeFilesRequest{
 		Source:             req.Source,
 		Name:               req.Name,
 		Contains:           req.Contains,
@@ -558,8 +588,8 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 				MachineID: l.machineID, Error: fmt.Sprintf("%s: %v", f.Name, res.err),
 			})
 		}
-		key := strata.LocalFileCursor(f.Source, f.Name)
-		rotation := localRotationKey(strata.LocalFileCursor(l.machineID, key), res.scan.FileIdentity)
+		key := strata.LiveFileCursor(f.Source, f.Name)
+		rotation := liveRotationKey(strata.LiveFileCursor(l.machineID, key), res.scan.FileIdentity)
 		if i == 0 && next.File != "" {
 			resume.ResumedFiles = appendResumedFile(resume.ResumedFiles, rotation)
 		} else if slices.Contains(resume.ResumedFiles, rotation) {
@@ -590,7 +620,7 @@ func (l *Local) Aggregate(ctx context.Context, req strata.NodeAggregateRequest) 
 	return out, nil
 }
 
-func (l *Local) scanAggregateFile(ctx context.Context, f strata.FileInfo, pos strata.ScanPosition, identity string, opts content.ScanOptions) (strata.ScanResult, error) {
+func (l *NodeReader) scanAggregateFile(ctx context.Context, f strata.FileInfo, pos strata.ScanPosition, identity string, opts content.ScanOptions) (strata.ScanResult, error) {
 	file, reader, err := l.openContent(ctx, f.Source, f.Name, identity)
 	if err != nil {
 		return strata.ScanResult{}, err
@@ -617,3 +647,265 @@ func (l *Local) scanAggregateFile(ctx context.Context, f strata.FileInfo, pos st
 	scan.FileIdentity = current
 	return scan, err
 }
+
+type agentSearchCursor struct {
+	MTime     int64               `json:"m,omitzero"`
+	Key       string              `json:"k,omitzero"`
+	File      string              `json:"f,omitzero"`
+	Pos       strata.ScanPosition `json:"o,omitzero"`
+	FI        string              `json:"fi,omitzero"`
+	Skip      int64               `json:"s,omitzero"`
+	SkipCount int                 `json:"sc,omitzero"`
+}
+
+func encodeAgentSearchCursor(c agentSearchCursor) string {
+	data, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func decodeAgentSearchCursor(s string) (agentSearchCursor, error) {
+	var c agentSearchCursor
+	if s == "" {
+		return c, nil
+	}
+	data, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || json.Unmarshal(data, &c) != nil {
+		return c, fmt.Errorf("%w: invalid agent search cursor", strata.ErrInvalidInput)
+	}
+	return c, nil
+}
+
+func compareLiveDesc(a, b strata.FileInfo) int {
+	return cmp.Or(
+		cmp.Compare(b.ModifyTime.UnixNano(), a.ModifyTime.UnixNano()),
+		cmp.Compare(a.Source, b.Source),
+		cmp.Compare(a.Name, b.Name),
+	)
+}
+
+// Search scans matching live files newest-first (modify_time DESC) in parallel
+// and returns hits in deterministic newest-first order up to req.MaxMatches.
+func (l *NodeReader) Search(ctx context.Context, req strata.NodeSearchRequest) (strata.NodeSearchResult, error) {
+	if _, err := l.matcher(content.Matcher{Text: req.Text, Regex: req.Regex}); err != nil {
+		return strata.NodeSearchResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+	}
+	if _, err := l.redactor(req.Redact); err != nil {
+		return strata.NodeSearchResult{}, fmt.Errorf("%w: %v", strata.ErrInvalidInput, err)
+	}
+	next, err := decodeAgentSearchCursor(req.Cursor)
+	if err != nil {
+		return strata.NodeSearchResult{}, err
+	}
+	listing, listErr := l.Files(ctx, strata.NodeFilesRequest{
+		Source:    req.Source,
+		Name:      req.Name,
+		Contains:  req.Contains,
+		TimeRange: req.TimeRange,
+		Limit:     -1,
+	})
+	var warnings []strata.NodeWarning
+	if errors.Is(listErr, strata.ErrIncompleteFileList) {
+		warnings = append(warnings, strata.NodeWarning{MachineID: l.machineID, Error: listErr.Error(), IncompleteFileList: true})
+	} else if listErr != nil {
+		return strata.NodeSearchResult{}, listErr
+	}
+
+	files := listing.Files
+	if next.File == "" {
+		files = slices.DeleteFunc(files, func(f strata.FileInfo) bool { return f.Size == 0 })
+	}
+	slices.SortFunc(files, compareLiveDesc)
+	if next.Key != "" || next.MTime != 0 {
+		boundary := strata.FileInfo{ModifyTime: time.Unix(0, next.MTime)}
+		boundary.Source, boundary.Name, _ = strata.CutFileCursor(next.Key)
+		files = slices.DeleteFunc(files, func(f strata.FileInfo) bool {
+			return compareLiveDesc(f, boundary) <= 0
+		})
+	}
+	if next.File != "" {
+		source, name, ok := strata.CutFileCursor(next.File)
+		if !ok || source == "" || name == "" {
+			return strata.NodeSearchResult{}, fmt.Errorf("%w: invalid agent search file", strata.ErrInvalidInput)
+		}
+		files = slices.DeleteFunc(files, func(f strata.FileInfo) bool {
+			return f.Source == source && f.Name == name
+		})
+		files = append([]strata.FileInfo{{Location: strata.LocationLive, MachineID: l.machineID, Source: source, Name: name, ModifyTime: time.Unix(0, next.MTime)}}, files...)
+	}
+
+	maxMatches := cmp.Or(req.MaxMatches, DefaultMaxMatches)
+	deadline := time.Now().Add(cmp.Or(time.Duration(req.TimeoutMS)*time.Millisecond, defaultScanTimeout))
+	if soft := softDeadlineOf(ctx); !soft.IsZero() && soft.Before(deadline) {
+		deadline = soft
+	}
+
+	type fileOut struct {
+		file strata.FileInfo
+		scan strata.ScanResult
+		err  error
+		ran  bool
+	}
+	searchCtx, cancelSearch := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelSearch()
+		wg.Wait()
+	}()
+	slots := make([]chan fileOut, len(files))
+	for i := range slots {
+		slots[i] = make(chan fileOut, 1)
+	}
+	workers := min(max(runtime.GOMAXPROCS(0), 2), 8, len(files))
+	var index atomic.Int64
+	for range workers {
+		wg.Go(func() {
+			for searchCtx.Err() == nil && !aggregateDeadlineReached(deadline) {
+				i := int(index.Add(1) - 1)
+				if i >= len(files) {
+					return
+				}
+				f := files[i]
+				var pos strata.ScanPosition
+				var identity string
+				var skip int64
+				scanMaxMatches := maxMatches
+				if i == 0 && next.File != "" {
+					pos, identity, skip = next.Pos, next.FI, next.Skip
+					scanMaxMatches += next.SkipCount
+				}
+				scanReq := strata.NodeScanRequest{
+					Source:       f.Source,
+					Name:         f.Name,
+					Text:         req.Text,
+					Regex:        req.Regex,
+					Before:       req.Before,
+					After:        req.After,
+					MaxMatches:   scanMaxMatches,
+					MaxBytes:     cmp.Or(req.MaxBytes, defaultScanBytes),
+					TimeoutMS:    max(int64(1), time.Until(deadline).Milliseconds()),
+					Start:        pos,
+					FileIdentity: identity,
+					Redact:       req.Redact,
+					Fields:       req.Fields,
+				}
+				scan, scanErr := l.Scan(searchCtx, scanReq)
+				if scanErr == nil && skip > 0 {
+					scan.Hits = slices.DeleteFunc(scan.Hits, func(m strata.Match) bool { return m.Line <= skip })
+				}
+				if scanErr == nil && req.IncludeFingerprints && len(scan.Hits) > 0 && f.Fingerprint == "" {
+					if fp, ok := l.store.(FingerprintProvider); ok {
+						f.Fingerprint = fp.SnapshotFingerprint(searchCtx, f)
+					}
+				}
+				slots[i] <- fileOut{file: f, scan: scan, err: scanErr, ran: true}
+			}
+			// Mark any unassigned slots closed if exited early on deadline/cancel.
+		})
+	}
+
+	out := strata.NodeSearchResult{Warnings: warnings}
+	remaining := maxMatches
+	lastFinished := agentSearchCursor{}
+	if next.Key != "" || next.MTime != 0 {
+		lastFinished = agentSearchCursor{MTime: next.MTime, Key: next.Key}
+	}
+	for i, slot := range slots {
+		f := files[i]
+		var res fileOut
+		select {
+		case res = <-slot:
+		case <-ctx.Done():
+			return strata.NodeSearchResult{}, ctx.Err()
+		case <-time.After(max(time.Until(deadline), 0)):
+			res.ran = false
+		}
+		if err := ctx.Err(); err != nil {
+			return strata.NodeSearchResult{}, err
+		}
+		if !res.ran || errors.Is(res.err, context.DeadlineExceeded) {
+			if lastFinished.Key != "" || lastFinished.MTime != 0 {
+				out.Next = encodeAgentSearchCursor(lastFinished)
+			} else if i == 0 && next.File != "" {
+				out.Next = encodeAgentSearchCursor(next)
+			}
+			cancelSearch()
+			break
+		}
+		if res.err != nil && !errors.Is(res.err, content.ErrBinary) && !errors.Is(res.err, os.ErrNotExist) {
+			out.ScannedFiles++
+			out.Files = append(out.Files, strata.NodeSearchFile{File: f, Error: res.err.Error()})
+			lastFinished = agentSearchCursor{MTime: f.ModifyTime.UnixNano(), Key: strata.LiveFileCursor(f.Source, f.Name)}
+			continue
+		}
+		if res.err != nil {
+			lastFinished = agentSearchCursor{MTime: f.ModifyTime.UnixNano(), Key: strata.LiveFileCursor(f.Source, f.Name)}
+			continue
+		}
+		out.ScannedFiles++
+		out.ScannedBytes += res.scan.Scanned
+		if len(res.scan.Hits) > 0 {
+			out.MatchedFiles++
+			hits := res.scan.Hits
+			more := res.scan.More
+			var truncatedAtLine int64
+			var skipCount int
+			var resumePos strata.ScanPosition
+			if len(hits) > remaining {
+				hits = hits[:remaining]
+				more = true
+				truncatedAtLine = hits[len(hits)-1].Line
+				skipCount = len(hits)
+				if i == 0 && next.File != "" {
+					resumePos = next.Pos
+					skipCount += next.SkipCount
+				}
+			} else if more && res.scan.Next != nil {
+				resumePos = *res.scan.Next
+			}
+			remaining -= len(hits)
+			resume := (cursor{
+				Phase:        strata.LocationLive,
+				File:         liveKey(res.file),
+				FileIdentity: res.scan.FileIdentity,
+			}).encode()
+			out.Files = append(out.Files, strata.NodeSearchFile{
+				File:         res.file,
+				Hits:         hits,
+				More:         more,
+				FileIdentity: res.scan.FileIdentity,
+				Resume:       resume,
+			})
+			if remaining <= 0 {
+				cancelSearch()
+				if more && (truncatedAtLine > 0 || res.scan.Next != nil) {
+					out.Next = encodeAgentSearchCursor(agentSearchCursor{
+						MTime:     f.ModifyTime.UnixNano(),
+						File:      strata.LiveFileCursor(f.Source, f.Name),
+						Pos:       resumePos,
+						FI:        res.scan.FileIdentity,
+						Skip:      truncatedAtLine,
+						SkipCount: skipCount,
+					})
+				} else if i+1 < len(files) {
+					out.Next = encodeAgentSearchCursor(agentSearchCursor{
+						MTime: f.ModifyTime.UnixNano(),
+						Key:   strata.LiveFileCursor(f.Source, f.Name),
+					})
+				}
+				break
+			}
+		}
+		if res.scan.Next != nil {
+			out.Next = encodeAgentSearchCursor(agentSearchCursor{
+				MTime: f.ModifyTime.UnixNano(),
+				File:  strata.LiveFileCursor(f.Source, f.Name),
+				Pos:   *res.scan.Next,
+				FI:    res.scan.FileIdentity,
+			})
+			break
+		}
+		lastFinished = agentSearchCursor{MTime: f.ModifyTime.UnixNano(), Key: strata.LiveFileCursor(f.Source, f.Name)}
+	}
+	return out, nil
+}
+
